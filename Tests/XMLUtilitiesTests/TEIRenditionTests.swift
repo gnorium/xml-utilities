@@ -36,10 +36,17 @@ final class TEIRenditionTests: XCTestCase {
     XCTAssertTrue(TEIRendition.valid(property: "font-stretch", value: "62.5%"))
     XCTAssertFalse(TEIRendition.valid(property: "font-stretch", value: "40%"))
     XCTAssertFalse(TEIRendition.valid(property: "font-stretch", value: "condensed"))
+    XCTAssertTrue(TEIRendition.valid(property: "transform", value: "translatey(-0.1737em)scale(1.4477)"))
     XCTAssertTrue(TEIRendition.valid(property: "transform", value: "translatey(-0.1467em)scale(1.2214,1.3785)"))
-    XCTAssertFalse(TEIRendition.valid(property: "transform", value: "scale(1.2,1.3)"))
+    XCTAssertFalse(TEIRendition.valid(property: "transform", value: "scale(1.2)"))
+    XCTAssertFalse(TEIRendition.valid(property: "transform", value: "translatey(-0.1em)scale()"))
+    XCTAssertFalse(TEIRendition.valid(property: "transform", value: "translatey(-0.1em)scale(9)"))
     XCTAssertFalse(TEIRendition.valid(property: "transform", value: "translatey(-0.1em)scale(9,1)"))
+    XCTAssertFalse(TEIRendition.valid(property: "transform", value: "translatey(-0.1em)scale(1,1,1)"))
     XCTAssertFalse(TEIRendition.valid(property: "transform", value: "translatey(-0.1em)rotate(5deg)"))
+    XCTAssertEqual(
+      TEIRendition.css(from: TEIRendition.tokens("font-stretch:62.5%;transform:translateY(-0.1737em)scale(1.4477)")),
+      "font-stretch:62.5%;transform:translatey(-0.1737em)scale(1.4477);")
     XCTAssertEqual(
       TEIRendition.css(from: TEIRendition.tokens("font-stretch:62.5%;transform:translateY(-0.1467em)scale(1.2214,1.3785)")),
       "font-stretch:62.5%;transform:translatey(-0.1467em)scale(1.2214,1.3785);")

@@ -96,8 +96,8 @@ public enum TEIRendition {
     "inline-size", "block-size", "border-style", "padding", "padding-block", "padding-inline", "padding-block-start",
     "padding-block-end", "padding-inline-start", "padding-inline-end", "background-color",
     // A display line shaped to its print (gnorium-python `base_tei._shape`): the face's width axis, and a
-    // scale about its baseline (`translateY(<em>)scale(x,y)` alone, one token: a rend's tokens part at
-    // white space).
+    // scale about its baseline (`translateY(<em>)scale(<s>)` or `scale(<x>,<y>)`, one token: a rend's
+    // tokens part at white space).
     "font-stretch", "transform",
   ]
 
@@ -153,7 +153,7 @@ public enum TEIRendition {
       return fontStretches.contains(number)
     }
     if property == "transform" {
-      // translateY(<em>)scale(<x>,<y>), as a rend's tokens lowercase it.
+      // translateY(<em>)scale(<s>) or scale(<x>,<y>), as a rend's tokens lowercase it.
       let text = value.lowercased()
       guard text.hasPrefix("translatey("), text.hasSuffix(")"), let close = text.firstIndex(of: ")") else { return false }
       let lift = text[text.index(text.startIndex, offsetBy: 11)..<close]
@@ -165,7 +165,7 @@ public enum TEIRendition {
       else { return false }
       let parts = rest.dropFirst(6).dropLast().split(separator: ",", omittingEmptySubsequences: false).map(String.init)
       let numbers = parts.compactMap(plainNumber)
-      return parts.count == 2 && numbers.count == 2 && numbers.allSatisfy(transformScales.contains)
+      return (1...2).contains(parts.count) && numbers.count == parts.count && numbers.allSatisfy(transformScales.contains)
     }
     guard properties.contains(property), let length = Length(value) else { return false }
     let (number, unit) = (length.value, length.unit)
