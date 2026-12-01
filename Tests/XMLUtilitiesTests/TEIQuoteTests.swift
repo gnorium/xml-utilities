@@ -19,12 +19,12 @@ final class TEIQuoteTests: XCTestCase {
 
   func testSurroundingSentenceExcludesTheAnchorAndReadsOnlyHeldContinuation() throws {
     let pages = TEIRenderer.pages(in: document)
-    let word = TEIWordPosition(line: 2, word: 4, surface: "word")
+    let word = TEIWordPosition(line: 2, word: 5, surface: "word")
     XCTAssertEqual(
       TEIRenderer.surroundingSentence(
         in: pages, frameID: "https://example.org/iiif/p1",
         start: word, end: word), "A split goes on here.")
-    let wrong = TEIWordPosition(line: 2, word: 4, surface: "other")
+    let wrong = TEIWordPosition(line: 2, word: 5, surface: "other")
     XCTAssertNil(
       TEIRenderer.surroundingSentence(
         in: pages, frameID: "https://example.org/iiif/p1",
@@ -63,9 +63,9 @@ final class TEIQuoteTests: XCTestCase {
   func testAPagesWordsAreCountedAsAnAnchorCountsThem() {
     let pages = TEIRenderer.pages(in: document)
     let second = TEIRenderer.words(of: pages[1])
-    XCTAssertEqual(second.map(\.surface), ["First", "sentence", "here", "A", "split", "word"])
-    XCTAssertEqual(second.map(\.place.line), [1, 1, 2, 2, 2, 2])
-    XCTAssertEqual(second.map(\.place.word), [1, 2, 1, 2, 3, 4])
+    XCTAssertEqual(second.map(\.surface), ["First", "sentence", "here", ".", "A", "split", "word"])
+    XCTAssertEqual(second.map(\.place.line), [1, 1, 2, 2, 2, 2, 2])
+    XCTAssertEqual(second.map(\.place.word), [1, 2, 1, 2, 3, 4, 5])
     XCTAssertEqual(TEIRenderer.words(of: pages[2]).first?.surface, "goes")
     // What its <w> says of it; nothing of a token no <w> covers.
     XCTAssertEqual(second.last?.lemma, "word")
@@ -94,7 +94,7 @@ final class TEIQuoteTests: XCTestCase {
   func testARunSaysWhichWordItIsOf() {
     let markup = """
       <p><w lemma="the" class="article" msd="Definite=Def|PronType=Art">The</w> \
-      <w lemma="computer" class="noun" msd="Number=Plur">Compu-<lb break="no"/>tors</w><pc>,</pc> \
+      <w lemma="computer" class="noun" msd="Number=Plur">Compu-<lb break="no"/>tors</w><pc facs="#wz3">,</pc> \
       <w lemma="very" class="adverb">v<supplied>e</supplied>ry</w></p>
       """
     let lines = TEIRenderer.lines(in: markup, marksWords: true)
@@ -103,15 +103,18 @@ final class TEIQuoteTests: XCTestCase {
     XCTAssertEqual(place(of: "The"), .init(line: 1, word: 1))
     XCTAssertEqual(place(of: "Compu-"), .init(line: 1, word: 2))
     XCTAssertEqual(place(of: "tors"), .init(line: 1, word: 2))
-    XCTAssertEqual(place(of: "e"), .init(line: 2, word: 1))
-    XCTAssertEqual(place(of: "ry"), .init(line: 2, word: 1))
-    XCTAssertNil(place(of: ","))
+    XCTAssertEqual(place(of: ","), .init(line: 1, word: 3))
+    XCTAssertEqual(place(of: "e"), .init(line: 1, word: 4))
+    XCTAssertEqual(place(of: "ry"), .init(line: 1, word: 4))
+    XCTAssertNil(place(of: " "))
     let words = TEIRenderer.words(of: .init(label: "", facsimileURL: "", lines: [], markup: markup))
-    XCTAssertEqual(words.map(\.surface), ["The", "Compu-tors", "vry"])
+    XCTAssertEqual(words.map(\.surface), ["The", "Compu-tors", ",", "vry"])
     XCTAssertEqual(words[1].wordClass, "noun")
     XCTAssertEqual(words[1].element, "w")
+    XCTAssertEqual(words[2].element, "pc")
+    XCTAssertEqual(words[2].zones, ["wz3"])
     XCTAssertEqual(words[1].morphology, "Number=Plur")
-    XCTAssertEqual(words.map(\.language), ["", "", ""])
+    XCTAssertEqual(words.map(\.language), ["", "", "", ""])
     XCTAssertFalse(words[1].isFragment)
     let mentioned = TEIRenderer.words(
       of: .init(
@@ -128,8 +131,8 @@ final class TEIQuoteTests: XCTestCase {
 
   func testASplitSentenceIsHighlightedOnBothPagesAndItsWordMoreStrongly() throws {
     let pages = TEIRenderer.pages(in: document)
-    // "word": line 2 (after the <lb/>), after "here", "A" and "split".
-    let word = TEIWordPosition(line: 2, word: 4, surface: "word")
+    // "word": line 2 (after the <lb/>), after "here", ".", "A" and "split".
+    let word = TEIWordPosition(line: 2, word: 5, surface: "word")
     let highlights = try XCTUnwrap(
       TEIRenderer.quote(in: pages, frameID: "https://example.org/iiif/p1", start: word, end: word))
     XCTAssertEqual(highlights["https://example.org/iiif/p1"], [.init(22..<34, kind: .sentence), .init(30..<34, kind: .title)])
@@ -207,7 +210,7 @@ final class TEIQuoteTests: XCTestCase {
     let highlights = try XCTUnwrap(
       TEIRenderer.quote(
         in: pages, frameID: "https://example.org/iiif/p1",
-        start: .init(line: 2, word: 2, surface: "A"), end: .init(line: 2, word: 4, surface: "word")))
+        start: .init(line: 2, word: 3, surface: "A"), end: .init(line: 2, word: 5, surface: "word")))
     XCTAssertEqual(highlights["https://example.org/iiif/p1"]?.last, .init(22..<34, kind: .title))
   }
 
@@ -217,7 +220,7 @@ final class TEIQuoteTests: XCTestCase {
   /// on a page that is not the next, nor where a word reads otherwise.
   func testAQuoteOverTwoFramesIsHighlightedOnBoth() throws {
     let pages = TEIRenderer.pages(in: document)
-    let first = TEIWordPosition(line: 2, word: 2, surface: "A")
+    let first = TEIWordPosition(line: 2, word: 3, surface: "A")
     let last = TEIWordPosition(line: 1, word: 2, surface: "on")
     let highlights = try XCTUnwrap(
       TEIRenderer.quote(
@@ -290,9 +293,9 @@ final class TEIQuoteTests: XCTestCase {
       </body></text></TEI>
       """
     let words = TEIRenderer.words(of: TEIRenderer.pages(in: page)[0])
-    XCTAssertEqual(words.map(\.surface), ["A", "woodcut", "Fig", "of", "the", "hand", "and", "more"])
-    XCTAssertEqual(words.map(\.place.line), [1, 1, 2, 3, 3, 3, 4, 4])
-    XCTAssertEqual(words.map(\.place.word), [1, 2, 1, 1, 2, 3, 1, 2])
+    XCTAssertEqual(words.map(\.surface), ["A", "woodcut", "Fig", ".", "1", "of", "the", "hand", "and", "more"])
+    XCTAssertEqual(words.map(\.place.line), [1, 1, 2, 2, 2, 3, 3, 3, 4, 4])
+    XCTAssertEqual(words.map(\.place.word), [1, 2, 1, 2, 3, 1, 2, 3, 1, 2])
   }
 
   /// A `<figure>` starts a new line and so does what follows it: its caption
@@ -311,7 +314,7 @@ final class TEIQuoteTests: XCTestCase {
       places("<p>see<figure><figDesc>A device</figDesc></figure>it</p>"), ["1.1 see", "2.1 it"])
     XCTAssertEqual(
       places("<p>A cut<lb/><figure><head>Fig. 2<lb/>The hand</head></figure>below</p>"),
-      ["1.1 A", "1.2 cut", "2.1 Fig", "3.1 The", "3.2 hand", "4.1 below"])
+      ["1.1 A", "1.2 cut", "2.1 Fig", "2.2 .", "2.3 2", "3.1 The", "3.2 hand", "4.1 below"])
   }
 
   /// A formula's words are the symbols it prints: each MathML token (mi, mn,
@@ -335,12 +338,12 @@ final class TEIQuoteTests: XCTestCase {
     XCTAssertEqual(
       words.map { "\($0.place.line).\($0.place.word) \($0.surface)" },
       [
-        "1.1 Let", "1.2 sin", "1.3 x", "1.4 =", "1.5 a", "1.6 +", "1.7 b", "1.8 c", "1.9 hold",
+        "1.1 Let", "1.2 sin", "1.3 x", "1.4 =", "1.5 a", "1.6 +", "1.7 b", "1.8 c", "1.9 hold", "1.10 .",
         "2.1 and", "2.2 2", "2.3 ×", "2.4 log", "2.5 y", "2.6 for", "2.7 all", "2.8 so",
       ])
     XCTAssertEqual(
       words.map(\.element),
-      ["w", "mi", "mi", "mo", "mi", "mo", "mi", "mi", "w", "", "mn", "mo", "mi", "mi", "mtext", "mtext", ""])
+      ["w", "mi", "mi", "mo", "mi", "mo", "mi", "mi", "w", "pc", "", "mn", "mo", "mi", "mi", "mtext", "mtext", ""])
     // The text sets a space between two symbols (diplomatic-codepoints-v7):
     // "Let sin\u{2061} x = a + b c hold.", so x is at 9 and = at 11.
     let pages = TEIRenderer.pages(in: page)

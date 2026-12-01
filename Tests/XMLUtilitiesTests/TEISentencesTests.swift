@@ -16,7 +16,7 @@ final class TEISentencesTests: XCTestCase {
     let sentences = TEIRenderer.sentences(of: page)
     let words = TEIRenderer.words(of: page)
     let named = words.map { "\($0.surface)=\(sentences[$0.place].map(String.init) ?? "-")" }
-    XCTAssertEqual(named, ["The=0", "scratchwords=0", "stood=0", "They=1", "fel=1", "Loose=-"])
+    XCTAssertEqual(named, ["The=0", "scratchwords=0", "stood=0", ".=0", "They=1", "fel=1", ".=1", "Loose=-"])
   }
 
   /// A sentence split into parts on its page (verse over two blocks, a
@@ -34,6 +34,10 @@ final class TEISentencesTests: XCTestCase {
     let sentences = TEIRenderer.sentences(of: page)
     let named = TEIRenderer.words(of: page).map { "\($0.surface)=\(sentences[$0.place].map(String.init) ?? "-")" }
     XCTAssertEqual(
-      named, ["Within=0", "O=1", "that=1", "Would=1", "melt=1", "He=2", "said=2", "done=2", "Now=3", "we=3", "goe=3"])
+      named,
+      [
+        "Within=0", "O=1", "that=1", "Would=1", "melt=1", ".=1", "He=2", "said=2", "done=2", ".=2",
+        "Now=3", "we=3", "goe=3",
+      ])
   }
 }

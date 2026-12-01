@@ -156,8 +156,11 @@
     /// document order: a word as anchors count it (`units`; gnorium-python
     /// `Projection.symbols`).
     private(set) var symbols: [Word] = []
+    /// Each `<pc>` outside any `<w>` or `<formula>` whose text has no white
+    /// space (a single mark, never a spaced contents leader), in document order.
+    private(set) var marks: [Word] = []
     /// Where each line after the first starts, in document order
-    /// (`tei-line-word-v5`, gnorium-python `ANCHOR_VERSION`): after each
+    /// (`tei-line-word-v6`, gnorium-python `ANCHOR_VERSION`): after each
     /// `<lb/>` (`break="no"` too) and at the start of each verse line, block
     /// and first child of an `<sp>`, once text has been read since the last
     /// start, so an `<lb/>` at a block's start is the same line.
@@ -301,10 +304,21 @@
           zones: element.attribute("facs").split(whereSeparator: \.isWhitespace).filter { $0.hasPrefix("#") }
             .map { String($0.dropFirst()) }, id: element.attribute("xml:id"))
         if element.name == "w" {
-          // An <m> inside this <w> is part of it (gnorium-python `diplomatic_text`).
+          // An <m> or <pc> inside this <w> is part of it (gnorium-python `diplomatic_text`).
           words.removeAll { $0.element == "m" && word.range.contains($0.range.lowerBound) }
+          marks.removeAll { word.range.contains($0.range.lowerBound) }
         }
         words.append(word)
+      }
+      if element.name == "pc", !inMath, size > start,
+        !scalars[start..<size].contains(where: { $0.properties.isWhitespace })
+      {
+        marks.append(
+          Word(
+            range: start..<size, part: "", element: "pc", lemma: element.attribute("lemma"),
+            msd: element.attribute("msd"), language: languages.last ?? "", wordClass: element.attribute("class"),
+            zones: element.attribute("facs").split(whereSeparator: \.isWhitespace).filter { $0.hasPrefix("#") }
+              .map { String($0.dropFirst()) }, id: element.attribute("xml:id")))
       }
       // A line-starting element (and a speech's first child) ends its line,
       // so its last word never runs into the next line's first.
@@ -349,9 +363,13 @@
       return text
     }
 
-    /// Runs of letters and marks, with apostrophes inside a word
+    /// Every printed Unicode unit in the text: letter runs (with internal
+    /// apostrophes), number runs (with internal decimal/group marks), and each
+    /// punctuation mark, symbol (excluding U+FFFC gap placeholders) or
+    /// standalone combining mark with any trailing combining marks
     /// (gnorium-python `tokens`).
     var tokens: [Range<Int>] {
+      enum Mode { case letter, number, mark }
       func isLetter(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.properties.generalCategory {
         case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: return true
@@ -364,34 +382,86 @@
         default: return false
         }
       }
-      var found: [Range<Int>] = []
-      var start: Int?
-      for (index, scalar) in scalars.enumerated() {
-        let apostrophe =
-          (scalar == "'" || scalar == "\u{2019}") && start != nil && index + 1 < scalars.count
-          && isLetter(scalars[index + 1])
-        if isLetter(scalar) || isMark(scalar) || apostrophe {
-          if start == nil { start = index }
-        } else if let begun = start {
-          found.append(begun..<index)
-          start = nil
+      func isNumber(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .decimalNumber, .letterNumber, .otherNumber: return true
+        default: return false
         }
       }
-      if let begun = start { found.append(begun..<scalars.count) }
+      func isPunctuationOrSymbol(_ scalar: Unicode.Scalar) -> Bool {
+        guard scalar != "\u{FFFC}" else { return false }
+        switch scalar.properties.generalCategory {
+        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+          .initialPunctuation, .finalPunctuation, .otherPunctuation,
+          .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol:
+          return true
+        default: return false
+        }
+      }
+      var found: [Range<Int>] = []
+      var start: Int?
+      var mode: Mode?
+      func flush(_ index: Int) {
+        if let begun = start {
+          found.append(begun..<index)
+          start = nil
+          mode = nil
+        }
+      }
+      for (index, scalar) in scalars.enumerated() {
+        if isMark(scalar) {
+          if start == nil {
+            start = index
+            mode = .mark
+          }
+        } else if isLetter(scalar) {
+          if mode != .letter {
+            flush(index)
+            start = index
+            mode = .letter
+          }
+        } else if isNumber(scalar) {
+          if mode != .number {
+            flush(index)
+            start = index
+            mode = .number
+          }
+        } else if (scalar == "'" || scalar == "\u{2019}") && mode == .letter && index + 1 < scalars.count
+          && isLetter(scalars[index + 1])
+        {
+          continue
+        } else if (scalar == "." || scalar == ",") && mode == .number && index + 1 < scalars.count
+          && isNumber(scalars[index + 1])
+        {
+          continue
+        } else if isPunctuationOrSymbol(scalar) {
+          flush(index)
+          start = index
+          mode = .mark
+        } else {
+          flush(index)
+        }
+      }
+      flush(scalars.count)
       return found
     }
 
-    /// The page's words as anchors count them, in order: its `<w>`s, the
-    /// symbols each `<formula>` prints (`symbols`), and any token of text
-    /// neither covers. The parts of a
+    /// The page's words as anchors count them, in order: its `<w>`s, its
+    /// single-mark `<pc>`s, the symbols each `<formula>` prints (`symbols`),
+    /// and any token of text none of them covers. The parts of a
     /// word broken over lines are one word; a page's leading continuation
     /// (`<w part="M|F">` before any word of its own) is the previous page's
     /// word.
     var units: [Unit] {
-      let covered = words.map(\.range) + formulas
+      let activeMarks = marks.filter { mark in
+        !words.contains { $0.range.lowerBound <= mark.range.lowerBound && mark.range.upperBound <= $0.range.upperBound }
+          && !formulas.contains { $0.overlaps(mark.range) }
+      }
+      let covered = words.map(\.range) + activeMarks.map(\.range) + formulas
       let loose = tokens.filter { token in !covered.contains { $0.overlaps(token) } }
       let items =
         (words.map { ($0.range, Optional($0.part), Optional($0)) }
+        + activeMarks.map { ($0.range, String?.none, Optional($0)) }
         + symbols.map { ($0.range, String?.none, Optional($0)) }
         + loose.map { ($0, String?.none, Word?.none) })
         .sorted { $0.0.lowerBound < $1.0.lowerBound }

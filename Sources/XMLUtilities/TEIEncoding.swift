@@ -88,7 +88,7 @@
       var spans: [ObjectIdentifier: Range<Int>] = [:]
       measure(root, into: &spans)
       let all = elements(of: root)
-      let tokens: Set<String> = ["w", "m", "mi", "mn", "mo", "ms", "mtext"]
+      let tokens: Set<String> = ["w", "m", "pc", "mi", "mn", "mo", "ms", "mtext"]
       var own: Set<ObjectIdentifier> = []
       for entry in all where tokens.contains(entry.element.name) {
         guard let span = spans[ObjectIdentifier(entry.element)], unit.ranges.contains(span),

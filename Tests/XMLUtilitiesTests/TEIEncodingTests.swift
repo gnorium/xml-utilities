@@ -23,47 +23,51 @@ final class TEIEncodingTests: XCTestCase {
   func testAWordReadsEverythingAroundAndWithinIt() throws {
     let page = try XCTUnwrap(TEIRenderer.pages(in: document).first)
     let words = TEIRenderer.words(of: page)
-    XCTAssertEqual(words.map(\.surface), ["Iohn", "yͤ", "wor", "teh"], "what is supplied is not on the surface")
+    XCTAssertEqual(
+      words.map(\.surface), ["12", "Iohn", "yͤ", "wor", "teh", "1611", "."],
+      "what is supplied is not on the surface")
 
-    let john = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[0].place))
+    let john = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[1].place))
     XCTAssertEqual(john.map(\.element), ["p", "s", "persName", "w"])
     XCTAssertEqual(john.first { $0.element == "persName" }?.attribute("ref"), "https://viaf.org/viaf/1")
     XCTAssertEqual(john.first { $0.element == "persName" }?.relation, .around)
     XCTAssertEqual(john.last?.relation, .own)
     XCTAssertEqual(john.first { $0.element == "p" }?.text, "", "a block's text is not the gloss's")
 
-    let the = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[1].place))
+    let the = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[2].place))
     XCTAssertEqual(the.filter { $0.relation == .within }.map(\.element), ["choice", "abbr", "expan"])
     XCTAssertEqual(the.first { $0.element == "expan" }?.text, "the")
 
-    let word = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[2].place))
+    let word = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[3].place))
     XCTAssertEqual(word.filter { $0.relation == .within }.map(\.element), ["hi", "supplied"])
     XCTAssertEqual(word.first { $0.element == "hi" }?.attribute("rend"), "italic")
     XCTAssertEqual(word.first { $0.element == "supplied" }?.text, "d")
     XCTAssertEqual(word.first { $0.element == "w" }?.attribute("ana"), "#x")
 
     // A choice around a word brings its correction with it.
-    let teh = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[3].place))
+    let teh = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[4].place))
     XCTAssertEqual(teh.map(\.element), ["p", "s", "choice", "sic", "w", "corr"])
     XCTAssertEqual(teh.first { $0.element == "corr" }?.text, "the")
+
+    let when = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[5].place))
+    XCTAssertEqual(when.map(\.element), ["p", "s", "date"])
+    XCTAssertEqual(when.last?.attribute("when"), "1611")
   }
 
   func testWhatIsNoWordOpensByItsPlace() throws {
     let page = try XCTUnwrap(TEIRenderer.pages(in: document, marksWords: true).first)
-    // The running head's page number, the date: runs of no word.
     let runs = page.lines.flatMap(\.runs)
-    let folio = try XCTUnwrap(runs.first { $0.text == "12" }?.element)
-    let date = try XCTUnwrap(runs.first { $0.text == "1611" }?.element)
     XCTAssertNil(runs.first { $0.text == "Iohn" }?.element, "a word's runs open the word")
+    XCTAssertNil(runs.first { $0.text == "12" }?.element, "numbers and punctuation are words too")
+    XCTAssertNil(runs.first { $0.text == "1611" }?.element)
+    XCTAssertNil(runs.first { $0.text == "." }?.element)
+    let folio = try XCTUnwrap(page.lines.first { if case .forme = $0.kind { return true } else { return false } }?.element)
     let gap = try XCTUnwrap(page.lines.first { if case .gap = $0.kind { return true } else { return false } }?.element)
 
     let fw = try XCTUnwrap(TEIRenderer.encoding(of: page, element: folio))
     XCTAssertEqual(fw.map(\.element), ["fw"])
     XCTAssertEqual(fw.first?.attribute("type"), "pageNum")
     XCTAssertEqual(fw.first?.text, "12")
-    let when = try XCTUnwrap(TEIRenderer.encoding(of: page, element: date))
-    XCTAssertEqual(when.map(\.element), ["p", "s", "date"])
-    XCTAssertEqual(when.last?.attribute("when"), "1611")
     XCTAssertEqual(TEIRenderer.encoding(of: page, element: gap)?.first?.attribute("reason"), "illegible")
     XCTAssertNil(TEIRenderer.encoding(of: page, element: 999))
   }
@@ -82,10 +86,12 @@ final class TEIEncodingTests: XCTestCase {
     XCTAssertEqual(encoding.map(\.element), ["figure", "head", "figDesc"])
     XCTAssertEqual(encoding.first { $0.element == "head" }?.text, "The Globe, 1612")
     XCTAssertEqual(encoding.first { $0.element == "figDesc" }?.text, "A round playhouse.")
-    // The caption's words open their own glosses; what is no word, the figure's.
+    // Every word, comma and number of the caption opens its own gloss; the white space between them, the figure's.
     let runs = page.lines.flatMap(\.runs)
     XCTAssertNil(runs.first { $0.text == "Globe" }?.element)
-    XCTAssertEqual(runs.first { $0.text.hasPrefix(",") }?.element, figure)
+    XCTAssertNil(runs.first { $0.text == "," }?.element)
+    XCTAssertNil(runs.first { $0.text == "1612" }?.element)
+    XCTAssertEqual(runs.first { $0.text == " " }?.element, figure)
   }
 
   func testSplitWordsKeepTheAncestorsOfEveryOwnedPart() throws {
