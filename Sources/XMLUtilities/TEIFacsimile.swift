@@ -18,10 +18,16 @@
     public let surfaceULY: Double
     public let surfaceLRX: Double
     public let surfaceLRY: Double
+    /// Its `@type` (`figure`, `initial`, `fill`…; "" where none) and
+    /// `@rendition`, and its `<surface>`'s `@rendition` (`#ground-…`).
+    public let type: String
+    public let rendition: String
+    public let surfaceRendition: String
 
     public init(
       id: String, ulx: Double, uly: Double, lrx: Double, lry: Double, surfaceULX: Double = 0,
-      surfaceULY: Double = 0, surfaceLRX: Double = 1000, surfaceLRY: Double = 1000
+      surfaceULY: Double = 0, surfaceLRX: Double = 1000, surfaceLRY: Double = 1000, type: String = "",
+      rendition: String = "", surfaceRendition: String = ""
     ) {
       self.id = id
       self.ulx = ulx
@@ -32,6 +38,9 @@
       self.surfaceULY = surfaceULY
       self.surfaceLRX = surfaceLRX
       self.surfaceLRY = surfaceLRY
+      self.type = type
+      self.rendition = rendition
+      self.surfaceRendition = surfaceRendition
     }
 
     /// The region as percentages of its surface: its left and top edge, its
@@ -100,11 +109,13 @@
     /// `TEIWord.zones`). Kept with the text block wherever its surface is
     /// written; "" where none was measured. Never written by the model.
     public let layout: String
+    /// Its `<surface>`'s `@rendition` (`#ground-…`; "" where none).
+    public let surfaceRendition: String
 
     public init(
       id: String, points: [Double], surfaceULX: Double = 0, surfaceULY: Double = 0, surfaceLRX: Double = 1000,
       surfaceLRY: Double = 1000, frameWidth: Double = 0, frameHeight: Double = 0, frameURL: String = "",
-      label: String = "", body: Double = 0, derived: Bool = false, layout: String = ""
+      label: String = "", body: Double = 0, derived: Bool = false, layout: String = "", surfaceRendition: String = ""
     ) {
       self.id = id
       self.points = points
@@ -119,6 +130,7 @@
       self.body = body
       self.derived = derived
       self.layout = layout
+      self.surfaceRendition = surfaceRendition
     }
 
     /// The corners as fractions of the page, x and y in turn: where they
@@ -243,11 +255,15 @@
     }
 
     /// The same text block under another id (a page's place in a document).
-    func renamed(_ id: String, frameURL: String? = nil, label: String? = nil, layout: String? = nil) -> TEITextBlock {
+    func renamed(
+      _ id: String, frameURL: String? = nil, label: String? = nil, layout: String? = nil,
+      surfaceRendition: String? = nil
+    ) -> TEITextBlock {
       TEITextBlock(
         id: id, points: points, surfaceULX: surfaceULX, surfaceULY: surfaceULY, surfaceLRX: surfaceLRX,
         surfaceLRY: surfaceLRY, frameWidth: frameWidth, frameHeight: frameHeight, frameURL: frameURL ?? self.frameURL,
-        label: label ?? self.label, body: body, derived: derived, layout: layout ?? self.layout)
+        label: label ?? self.label, body: body, derived: derived, layout: layout ?? self.layout,
+        surfaceRendition: surfaceRendition ?? self.surfaceRendition)
     }
   }
 
@@ -267,11 +283,11 @@
         .joined()
     }
 
-    /// Every zone the markup's surfaces hold, by its `xml:id`. A zone of a
-    /// surface that declares no extent (its coordinates in the image's own
+    /// Every box zone the markup's surfaces hold, in surface order. A zone of
+    /// a surface that declares no extent (its coordinates in the image's own
     /// pixels, which only the manifest knows) is left out.
-    public static func zones(in markup: String) -> [String: TEIZone] {
-      var found: [String: TEIZone] = [:]
+    public static func orderedZones(in markup: String) -> [TEIZone] {
+      var found: [TEIZone] = []
       for range in matches(of: surfacePattern, in: markup) {
         let root = TEIMarkup.document(String(markup[range]))
         guard let surface = root.elements.first(where: { $0.name == "surface" }),
@@ -279,16 +295,28 @@
           let right = Double(surface.attribute("lrx")), let bottom = Double(surface.attribute("lry")),
           right > left, bottom > top
         else { continue }
+        let surfaceRendition = surface.attribute("rendition")
         for zone in surface.elements where zone.name == "zone" {
           let id = zone.attribute("xml:id")
           guard !id.isEmpty, let ulx = Double(zone.attribute("ulx")), let uly = Double(zone.attribute("uly")),
             let lrx = Double(zone.attribute("lrx")), let lry = Double(zone.attribute("lry")), lrx > ulx, lry > uly
           else { continue }
-          found[id] = TEIZone(
-            id: id, ulx: ulx, uly: uly, lrx: lrx, lry: lry, surfaceULX: left, surfaceULY: top, surfaceLRX: right,
-            surfaceLRY: bottom)
+          found.append(
+            TEIZone(
+              id: id, ulx: ulx, uly: uly, lrx: lrx, lry: lry, surfaceULX: left, surfaceULY: top, surfaceLRX: right,
+              surfaceLRY: bottom, type: zone.attribute("type"), rendition: zone.attribute("rendition"),
+              surfaceRendition: surfaceRendition))
         }
       }
+      return found
+    }
+
+    /// Every zone the markup's surfaces hold, by its `xml:id`. A zone of a
+    /// surface that declares no extent (its coordinates in the image's own
+    /// pixels, which only the manifest knows) is left out.
+    public static func zones(in markup: String) -> [String: TEIZone] {
+      var found: [String: TEIZone] = [:]
+      for zone in orderedZones(in: markup) { found[zone.id] = zone }
       return found
     }
 
@@ -385,7 +413,7 @@
           notes.append([])
           note = notes.count - 1
         }
-        if element.name == "lb" {
+        if element.name == "lb" || ((element.name == "fw" || element.name == "seg") && !element.attribute("facs").isEmpty) {
           for pointer in element.attribute("facs").split(whereSeparator: \.isWhitespace) where pointer.hasPrefix("#") {
             guard let zone = page.zones[String(pointer.dropFirst())] else { continue }
             let line = LayoutZone(type: "line", subtype: "", id: "", fractions: corners(zone))
@@ -421,6 +449,7 @@
           let right = Double(surface.attribute("lrx")), let bottom = Double(surface.attribute("lry")),
           right > left, bottom > top
         else { continue }
+        let surfaceRendition = surface.attribute("rendition")
         let graphic = surface.elements.first { $0.name == "graphic" }
         func pixels(_ name: String) -> Double {
           let text = graphic?.attribute(name) ?? ""
@@ -437,7 +466,8 @@
               id: zone.attribute("xml:id"), points: points.compactMap { $0 }, surfaceULX: left, surfaceULY: top,
               surfaceLRX: right, surfaceLRY: bottom, frameWidth: pixels("width"), frameHeight: pixels("height"),
               frameURL: graphic?.attribute("url") ?? "", label: surface.attribute("n"), body: body?.value ?? 0,
-              derived: zone.attribute("subtype") == derivedSubtype, layout: layoutZones(in: String(markup[range]))))
+              derived: zone.attribute("subtype") == derivedSubtype, layout: layoutZones(in: String(markup[range])),
+              surfaceRendition: surfaceRendition))
         }
       }
       return found
@@ -590,7 +620,9 @@
     /// that page alone, with the page's measured text block and its image
     /// where it has one; "" where it has neither.
     public static func block(for markup: String, zones: [String: TEIZone], textBlock: TEITextBlock? = nil) -> String {
-      let named = references(in: markup).compactMap { zones[$0] }
+      let fills = zones.values.filter { $0.type == "fill" }
+        .sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+      let named = references(in: markup).compactMap { zones[$0] } + fills
       guard !named.isEmpty || textBlock != nil else { return "" }
       var seen: Set<String> = []
       let distinct = named.filter { seen.insert($0.id).inserted }
@@ -699,7 +731,7 @@
       var surfaces = ""
       for number in chosen {
         let laying = pages[number]
-        let own = zones(in: laying.page).values.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+        let own = orderedZones(in: laying.page)
         let ownBlock = textBlocks(in: blocks(in: laying.page)).first
         // Its word zones' ids, which its words' `@facs` name.
         let ownWords = ownBlock.map { layoutIDs(in: $0.layout) } ?? []
@@ -717,19 +749,14 @@
         }
         taken.formUnion(ids.map { placed($0, prefix: prefix, place: place) })
         let named = Set(own.map(\.id) + ownWords)
-        // Its renditions made to agree with the document's: a step the page
-        // numbers as the document numbers another keeps its own value
-        // (`TEIRendition.reconciled`).
-        let reconciled = TEIRendition.reconciled(
-          TEIRendition.renditions(of: laying.page),
-          fragment: renamingPointers(in: laying.fragment, named: named, prefix: prefix, place: place), with: standing)
-        bodies.append((laying.position - 1, reconciled.fragment))
         let old = laying.old
-        surfaces += surface(
+        let pageSurface = surface(
           own.map {
             TEIZone(
-              id: placed($0.id, prefix: prefix, place: place), ulx: $0.ulx, uly: $0.uly, lrx: $0.lrx, lry: $0.lry, surfaceULX: $0.surfaceULX,
-              surfaceULY: $0.surfaceULY, surfaceLRX: $0.surfaceLRX, surfaceLRY: $0.surfaceLRY)
+              id: placed($0.id, prefix: prefix, place: place), ulx: $0.ulx, uly: $0.uly, lrx: $0.lrx, lry: $0.lry,
+              surfaceULX: $0.surfaceULX, surfaceULY: $0.surfaceULY, surfaceLRX: $0.surfaceLRX,
+              surfaceLRY: $0.surfaceLRY, type: $0.type, rendition: $0.rendition,
+              surfaceRendition: $0.surfaceRendition)
           },
           textBlock: ownBlock.map {
             $0.renamed(
@@ -737,6 +764,15 @@
               layout: renamingLayoutIDs(in: $0.layout, prefix: prefix, place: place))
           },
           label: old.label, frameURL: old.facsimileURL)
+        // Its renditions made to agree with the document's: a step the page
+        // numbers as the document numbers another keeps its own value
+        // (`TEIRendition.reconciled`).
+        let reconciled = TEIRendition.reconciled(
+          TEIRendition.renditions(of: laying.page),
+          fragment: renamingPointers(in: laying.fragment, named: named, prefix: prefix, place: place),
+          surface: pageSurface, with: standing)
+        bodies.append((laying.position - 1, reconciled.fragment))
+        surfaces += reconciled.surface
         // The page's renditions joined into the header's (`TEIRendition.merging`):
         // a step the page references declared in the document it is laid in.
         standing = TEIRendition.merging(reconciled.renditions, into: standing)
@@ -896,15 +932,19 @@
     /// has a text block), its zones and its text block; "" with neither.
     static func surface(_ zones: [TEIZone], textBlock: TEITextBlock? = nil, label: String, frameURL: String) -> String {
       let extent: [Double]
+      let surfaceRendition: String
       if let first = zones.first {
         extent = [first.surfaceULX, first.surfaceULY, first.surfaceLRX, first.surfaceLRY]
+        surfaceRendition = first.surfaceRendition.isEmpty ? (textBlock?.surfaceRendition ?? "") : first.surfaceRendition
       } else if let textBlock {
         extent = [textBlock.surfaceULX, textBlock.surfaceULY, textBlock.surfaceLRX, textBlock.surfaceLRY]
+        surfaceRendition = textBlock.surfaceRendition
       } else {
         return ""
       }
       var out = "<surface"
       if !label.isEmpty { out += " n=\"\(XMLFormatter.escapingAttribute(label))\"" }
+      if !surfaceRendition.isEmpty { out += " rendition=\"\(XMLFormatter.escapingAttribute(surfaceRendition))\"" }
       out +=
         " ulx=\"\(TEIZone.number(extent[0]))\" uly=\"\(TEIZone.number(extent[1]))\""
         + " lrx=\"\(TEIZone.number(extent[2]))\" lry=\"\(TEIZone.number(extent[3]))\">"
@@ -916,9 +956,12 @@
         out += "<graphic url=\"\(XMLFormatter.escapingAttribute(frameURL))\"/>"
       }
       for zone in zones {
+        out += "<zone xml:id=\"\(XMLFormatter.escapingAttribute(zone.id))\""
+        if !zone.type.isEmpty { out += " type=\"\(XMLFormatter.escapingAttribute(zone.type))\"" }
+        if !zone.rendition.isEmpty { out += " rendition=\"\(XMLFormatter.escapingAttribute(zone.rendition))\"" }
         out +=
-          "<zone xml:id=\"\(XMLFormatter.escapingAttribute(zone.id))\" ulx=\"\(TEIZone.number(zone.ulx))\""
-          + " uly=\"\(TEIZone.number(zone.uly))\" lrx=\"\(TEIZone.number(zone.lrx))\" lry=\"\(TEIZone.number(zone.lry))\"/>"
+          " ulx=\"\(TEIZone.number(zone.ulx))\" uly=\"\(TEIZone.number(zone.uly))\""
+          + " lrx=\"\(TEIZone.number(zone.lrx))\" lry=\"\(TEIZone.number(zone.lry))\"/>"
       }
       if let textBlock {
         out +=

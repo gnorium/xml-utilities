@@ -639,6 +639,15 @@ public enum TEIRendition {
   public static func reconciled(_ renditions: String, fragment: String, with document: String) -> (
     renditions: String, fragment: String
   ) {
+    let result = reconciled(renditions, fragment: fragment, surface: "", with: document)
+    return (result.renditions, result.fragment)
+  }
+
+  /// `reconciled(_:fragment:with:)`, renaming `rendition` pointers on the
+  /// page's `surface` (`#ground-…`, `#fill-…`) alongside its `fragment`.
+  static func reconciled(_ renditions: String, fragment: String, surface: String, with document: String) -> (
+    renditions: String, fragment: String, surface: String
+  ) {
     var standing: [String: String] = [:]
     var taken: Set<String> = []
     for written in renditionElements(in: document) {
@@ -677,8 +686,11 @@ public enum TEIRendition {
       standing[fresh] = declared
       out += written.replacingOccurrences(of: "xml:id=\"\(id)\"", with: "xml:id=\"\(fresh)\"")
     }
-    guard !renamed.isEmpty else { return (out, fragment) }
-    return (out, renamingRenditionPointers(in: fragment, renamed))
+    guard !renamed.isEmpty else { return (out, fragment, surface) }
+    return (
+      out, renamingRenditionPointers(in: fragment, renamed),
+      surface.isEmpty ? "" : renamingRenditionPointers(in: surface, renamed)
+    )
   }
 
   /// `markup` with each `rendition` pointer (`#id`) to an id of `renamed`
