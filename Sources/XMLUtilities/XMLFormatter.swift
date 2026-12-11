@@ -94,7 +94,8 @@
     /// The five XML entities. Everything else is left as it stands—a long s
     /// is a long s, not an escape.
     public static func decodingEntities(_ text: String) -> String {
-      text
+      guard text.utf8.contains(0x26) else { return text }
+      return text
         .replacingOccurrences(of: "&lt;", with: "<")
         .replacingOccurrences(of: "&gt;", with: ">")
         .replacingOccurrences(of: "&quot;", with: "\"")
@@ -105,7 +106,10 @@
     /// Text made safe to stand in an attribute value: the five XML entities,
     /// the ampersand first.
     public static func escapingAttribute(_ text: String) -> String {
-      text
+      guard text.utf8.contains(where: { $0 == 0x26 || $0 == 0x3C || $0 == 0x3E || $0 == 0x22 || $0 == 0x27 }) else {
+        return text
+      }
+      return text
         .replacingOccurrences(of: "&", with: "&amp;")
         .replacingOccurrences(of: "<", with: "&lt;")
         .replacingOccurrences(of: ">", with: "&gt;")
@@ -123,10 +127,7 @@
     /// Ordered, disjoint slices share one tokenization and one ancestor walk,
     /// so indexing a large book does not parse the whole book once per page.
     static func balancedSlices(of markup: String, ranges selected: [Range<String.Index>]) -> [String] {
-      let expression = try! NSRegularExpression(
-        pattern: #"<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?:"[^"]*"|'[^']*'|[^'">])*>"#)
-      let tokens = expression.matches(in: markup, range: NSRange(markup.startIndex..., in: markup))
-        .compactMap { Range($0.range, in: markup) }
+      let tokens = TEIMarkup.tagRanges(in: markup)
       var stack: [(name: String, tag: String)] = []
       func read(_ range: Range<String.Index>) {
         let tag = String(markup[range])

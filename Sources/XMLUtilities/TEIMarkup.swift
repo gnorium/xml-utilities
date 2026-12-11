@@ -47,54 +47,252 @@
       }
     }
 
-    private static let attributePattern = try! NSRegularExpression(
-      pattern: #"([^\s=<>/]+)\s*=\s*("[^"]*"|'[^']*')"#)
-
     /// Quoted XML attributes, including whitespace around `=`. Both the
     /// fragment reader and formatter use these boundaries and entity rules.
     static func attributes(in tag: String) -> [String: String] {
+      attributes(in: tag[...])
+    }
+
+    private static func isXMLSpace(_ byte: UInt8) -> Bool {
+      byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0C || byte == 0x0B
+    }
+
+    private static func isAttributeKeyStop(_ byte: UInt8) -> Bool {
+      isXMLSpace(byte) || byte == 0x3D || byte == 0x3C || byte == 0x3E || byte == 0x2F
+    }
+
+    private static func attributes(in tag: Substring) -> [String: String] {
+      let utf8 = tag.utf8
+      var i = utf8.startIndex
+      let end = utf8.endIndex
       var values: [String: String] = [:]
-      for attribute in attributePattern.matches(in: tag, range: NSRange(tag.startIndex..., in: tag)) {
-        guard let key = Range(attribute.range(at: 1), in: tag),
-          let value = Range(attribute.range(at: 2), in: tag)
-        else { continue }
-        values[String(tag[key])] = XMLFormatter.decodingEntities(String(tag[value].dropFirst().dropLast()))
+      while i < end {
+        while i < end && isAttributeKeyStop(utf8[i]) { utf8.formIndex(after: &i) }
+        guard i < end else { break }
+        let keyStart = i
+        while i < end && !isAttributeKeyStop(utf8[i]) { utf8.formIndex(after: &i) }
+        let keyEnd = i
+        while i < end && isXMLSpace(utf8[i]) { utf8.formIndex(after: &i) }
+        guard i < end, utf8[i] == 0x3D else { continue }
+        utf8.formIndex(after: &i)
+        while i < end && isXMLSpace(utf8[i]) { utf8.formIndex(after: &i) }
+        guard i < end else { break }
+        let quote = utf8[i]
+        guard quote == 0x22 || quote == 0x27 else { continue }
+        utf8.formIndex(after: &i)
+        let valueStart = i
+        while i < end && utf8[i] != quote { utf8.formIndex(after: &i) }
+        guard i < end else { break }
+        let valueEnd = i
+        utf8.formIndex(after: &i)
+        let key = String(tag[keyStart..<keyEnd])
+        values[key] = XMLFormatter.decodingEntities(String(tag[valueStart..<valueEnd]))
       }
       return values
     }
 
+    /// Ranges of every comment, CDATA section, and XML tag in `markup`,
+    /// scanned in one linear UTF-8 pass without regex backtracking.
+    static func tagRanges(in markup: String) -> [Range<String.Index>] {
+      tokenRanges(in: markup, includeText: false)
+    }
+
+    /// Ranges of every comment, CDATA section, XML tag, and optionally text
+    /// run in `markup`, scanned in one linear UTF-8 pass without regex
+    /// backtracking.
+    static func tokenRanges(in markup: String, includeText: Bool = true) -> [Range<String.Index>] {
+      let utf8 = markup.utf8
+      var i = utf8.startIndex
+      let end = utf8.endIndex
+      var ranges: [Range<String.Index>] = []
+
+      func hasPrefix(_ bytes: [UInt8], at pos: String.UTF8View.Index) -> Bool {
+        var cur = pos
+        for byte in bytes {
+          guard cur < end, utf8[cur] == byte else { return false }
+          utf8.formIndex(after: &cur)
+        }
+        return true
+      }
+
+      func find(_ needle: [UInt8], from pos: String.UTF8View.Index) -> String.UTF8View.Index? {
+        var cur = pos
+        let first = needle[0]
+        while cur < end {
+          if utf8[cur] == first && hasPrefix(needle, at: cur) { return cur }
+          utf8.formIndex(after: &cur)
+        }
+        return nil
+      }
+
+      let commentOpen: [UInt8] = [0x3C, 0x21, 0x2D, 0x2D]
+      let commentClose: [UInt8] = [0x2D, 0x2D, 0x3E]
+      let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]
+      let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]
+
+      while i < end {
+        if utf8[i] != 0x3C {
+          let textStart = i
+          while i < end && utf8[i] != 0x3C { utf8.formIndex(after: &i) }
+          if includeText { ranges.append(textStart..<i) }
+          continue
+        }
+        let start = i
+        if hasPrefix(commentOpen, at: i) {
+          let afterOpen = utf8.index(i, offsetBy: 4)
+          if let closeAt = find(commentClose, from: afterOpen) {
+            let afterClose = utf8.index(closeAt, offsetBy: 3)
+            ranges.append(start..<afterClose)
+            i = afterClose
+            continue
+          }
+        }
+        if hasPrefix(cdataOpen, at: i) {
+          let afterOpen = utf8.index(i, offsetBy: 9)
+          if let closeAt = find(cdataClose, from: afterOpen) {
+            let afterClose = utf8.index(closeAt, offsetBy: 3)
+            ranges.append(start..<afterClose)
+            i = afterClose
+            continue
+          }
+        }
+        var cursor = utf8.index(after: i)
+        var closed = false
+        while cursor < end {
+          let byte = utf8[cursor]
+          if byte == 0x3E {
+            closed = true
+            break
+          }
+          if byte == 0x22 || byte == 0x27 {
+            let quote = byte
+            utf8.formIndex(after: &cursor)
+            while cursor < end && utf8[cursor] != quote { utf8.formIndex(after: &cursor) }
+            guard cursor < end else { break }
+          }
+          utf8.formIndex(after: &cursor)
+        }
+        guard closed else {
+          let next = utf8.index(after: i)
+          if includeText { ranges.append(start..<next) }
+          i = next
+          continue
+        }
+        let afterClose = utf8.index(after: cursor)
+        ranges.append(start..<afterClose)
+        i = afterClose
+      }
+      return ranges
+    }
+
     /// The markup under one root element, which holds it as its children.
+    /// Scanned in one linear UTF-8 pass rather than via `NSRegularExpression`
+    /// so monolithic SVG `<path d="..."/>` attributes (500 KB–1 MB) parse in
+    /// milliseconds instead of stalling ICU backtracking for tens of seconds.
     static func document(_ markup: String) -> Element {
       let root = Element(name: "root")
       var stack = [root]
-      let tokens = try! NSRegularExpression(
-        pattern: #"<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?:"[^"]*"|'[^']*'|[^'">])*>|[^<]+"#)
       let emptyElements: Set<String> = ["pb", "cb", "lb", "gap", "milestone", "graphic"]
-      for match in tokens.matches(in: markup, range: NSRange(markup.startIndex..., in: markup)) {
-        guard let range = Range(match.range, in: markup) else { continue }
-        let token = String(markup[range])
-        if token.hasPrefix("<![CDATA[") {
-          stack.last?.children.append(.text(String(token.dropFirst(9).dropLast(3))))
-        } else if !token.hasPrefix("<") {
-          stack.last?.children.append(.text(XMLFormatter.decodingEntities(token)))
-        } else if token.hasPrefix("<!") || token.hasPrefix("<?") {
+      let utf8 = markup.utf8
+      var i = utf8.startIndex
+      let end = utf8.endIndex
+
+      func hasPrefix(_ bytes: [UInt8], at pos: String.UTF8View.Index) -> Bool {
+        var cur = pos
+        for byte in bytes {
+          guard cur < end, utf8[cur] == byte else { return false }
+          utf8.formIndex(after: &cur)
+        }
+        return true
+      }
+
+      func find(_ needle: [UInt8], from pos: String.UTF8View.Index) -> String.UTF8View.Index? {
+        var cur = pos
+        let first = needle[0]
+        while cur < end {
+          if utf8[cur] == first && hasPrefix(needle, at: cur) { return cur }
+          utf8.formIndex(after: &cur)
+        }
+        return nil
+      }
+
+      let commentOpen: [UInt8] = [0x3C, 0x21, 0x2D, 0x2D]
+      let commentClose: [UInt8] = [0x2D, 0x2D, 0x3E]
+      let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]
+      let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]
+
+      while i < end {
+        if utf8[i] != 0x3C {
+          let textStart = i
+          while i < end && utf8[i] != 0x3C { utf8.formIndex(after: &i) }
+          stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(markup[textStart..<i]))))
           continue
-        } else {
-          let closing = token.hasPrefix("</")
-          let raw = token.dropFirst(closing ? 2 : 1).dropLast()
-          let qualifiedName = raw.prefix { !$0.isWhitespace && $0 != "/" }
-          let name = String(qualifiedName.split(separator: ":").last ?? qualifiedName)
-          guard !name.isEmpty else { continue }
-          if closing {
-            if let index = stack.lastIndex(where: { $0.name == name }), index > 0 {
-              stack.removeSubrange(index...)
-            }
+        }
+        if hasPrefix(commentOpen, at: i) {
+          let afterOpen = utf8.index(i, offsetBy: 4)
+          if let closeAt = find(commentClose, from: afterOpen) {
+            i = utf8.index(closeAt, offsetBy: 3)
             continue
           }
-          let element = Element(name: name, attributes: attributes(in: token))
-          stack.last?.children.append(.element(element))
-          if !token.hasSuffix("/>") && !emptyElements.contains(name) { stack.append(element) }
         }
+        if hasPrefix(cdataOpen, at: i) {
+          let contentStart = utf8.index(i, offsetBy: 9)
+          if let closeAt = find(cdataClose, from: contentStart) {
+            stack.last?.children.append(.text(String(markup[contentStart..<closeAt])))
+            i = utf8.index(closeAt, offsetBy: 3)
+            continue
+          }
+        }
+        let tagStart = i
+        var cursor = utf8.index(after: i)
+        var closed = false
+        while cursor < end {
+          let byte = utf8[cursor]
+          if byte == 0x3E {
+            closed = true
+            break
+          }
+          if byte == 0x22 || byte == 0x27 {
+            let quote = byte
+            utf8.formIndex(after: &cursor)
+            while cursor < end && utf8[cursor] != quote { utf8.formIndex(after: &cursor) }
+            guard cursor < end else { break }
+          }
+          utf8.formIndex(after: &cursor)
+        }
+        guard closed else {
+          stack.last?.children.append(.text("<"))
+          utf8.formIndex(after: &i)
+          continue
+        }
+        let tagEnd = cursor
+        i = utf8.index(after: tagEnd)
+        let nextIdx = utf8.index(after: tagStart)
+        guard nextIdx < tagEnd else { continue }
+        let second = utf8[nextIdx]
+        if second == 0x21 || second == 0x3F { continue }
+        let closing = second == 0x2F
+        let nameStart = closing ? utf8.index(after: nextIdx) : nextIdx
+        var nameEnd = nameStart
+        while nameEnd < tagEnd && !isXMLSpace(utf8[nameEnd]) && utf8[nameEnd] != 0x2F {
+          utf8.formIndex(after: &nameEnd)
+        }
+        guard nameStart < nameEnd else { continue }
+        let qualifiedName = markup[nameStart..<nameEnd]
+        let name = String(qualifiedName.split(separator: ":").last ?? qualifiedName)
+        guard !name.isEmpty else { continue }
+        if closing {
+          if let index = stack.lastIndex(where: { $0.name == name }), index > 0 {
+            stack.removeSubrange(index...)
+          }
+          continue
+        }
+        let selfClosing = utf8[utf8.index(before: tagEnd)] == 0x2F
+        let attrEnd = selfClosing ? utf8.index(before: tagEnd) : tagEnd
+        let attrs = nameEnd < attrEnd ? attributes(in: markup[nameEnd..<attrEnd]) : [:]
+        let element = Element(name: name, attributes: attrs)
+        stack.last?.children.append(.element(element))
+        if !selfClosing && !emptyElements.contains(name) { stack.append(element) }
       }
       return root
     }

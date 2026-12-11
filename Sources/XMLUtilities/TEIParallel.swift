@@ -233,12 +233,9 @@
     // MARK: - Reading
 
     static func tokenize(_ body: String) -> [Token] {
-      let pattern = try! NSRegularExpression(
-        pattern: #"<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?:"[^"]*"|'[^']*'|[^'">])*>|[^<]+"#)
       var out: [Token] = []
       var ordinal = 0
-      for match in pattern.matches(in: body, range: NSRange(body.startIndex..., in: body)) {
-        guard let range = Range(match.range, in: body) else { continue }
+      for range in TEIMarkup.tokenRanges(in: body) {
         let raw = String(body[range])
         guard raw.hasPrefix("<") else {
           out.append(Token(raw: raw, kind: .text, ordinal: 0))
