@@ -693,12 +693,14 @@ public enum TEIRendition {
     )
   }
 
+  private static let renditionReplaceRegex = try! NSRegularExpression(pattern: #"(\brendition\s*=\s*")([^"]*)(")"#)
+  private static let renditionValueRegex = try! NSRegularExpression(pattern: #"\brendition\s*=\s*"([^"]*)""#)
+
   /// `markup` with each `rendition` pointer (`#id`) to an id of `renamed`
   /// naming its new id instead.
   static func renamingRenditionPointers(in markup: String, _ renamed: [String: String]) -> String {
-    let pattern = try! NSRegularExpression(pattern: #"(\brendition\s*=\s*")([^"]*)(")"#)
     var text = markup
-    for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+    for match in renditionReplaceRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
       guard let range = Range(match.range(at: 2), in: text) else { continue }
       let pointers = text[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
         guard pointer.hasPrefix("#"), let to = renamed[String(pointer.dropFirst())] else { return String(pointer) }
@@ -750,9 +752,8 @@ public enum TEIRendition {
   public static func bodyLeading(in declarations: [String: String], markup: String = "") -> Double? {
     if let declared = declaredBodyLeading(in: declarations) { return declared }
     if !markup.isEmpty {
-      let pattern = try! NSRegularExpression(pattern: #"\brendition\s*=\s*"([^"]*)""#)
       var best: (leading: Double, distance: Double)?
-      for match in pattern.matches(in: markup, range: NSRange(markup.startIndex..., in: markup)) {
+      for match in renditionValueRegex.matches(in: markup, range: NSRange(markup.startIndex..., in: markup)) {
         guard let range = Range(match.range(at: 1), in: markup) else { continue }
         let ids = markup[range].split(whereSeparator: \.isWhitespace).compactMap {
           $0.hasPrefix("#") ? String($0.dropFirst()) : nil
@@ -812,10 +813,11 @@ public enum TEIRendition {
       self.unit = unit
     }
 
+    private static let lengthRegex = try! NSRegularExpression(
+      pattern: #"^(-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))(em|rem|%|px|pt|mm|cm|in|pc)?$"#)
+
     init?(_ text: String) {
-      let pattern = #"^(-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))(em|rem|%|px|pt|mm|cm|in|pc)?$"#
-      guard let expression = try? NSRegularExpression(pattern: pattern),
-        let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+      guard let match = Self.lengthRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
         let range = Range(match.range(at: 1), in: text), let number = Double(text[range]), number.isFinite
       else { return nil }
       value = number

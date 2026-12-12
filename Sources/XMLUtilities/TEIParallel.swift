@@ -379,10 +379,12 @@
 
     // MARK: - Checking a translation
 
+    private static let placeholderRegex = try! NSRegularExpression(pattern: "⟦(\\d+)⟧")
+    private static let correspAttrRegex = try! NSRegularExpression(pattern: ##" corresp="#[^"]*"(?=/?>$)"##)
+
     /// The placeholders a text carries, in the order it carries them.
     public static func placeholders(in text: String) -> [Int] {
-      let pattern = try! NSRegularExpression(pattern: "⟦(\\d+)⟧")
-      return pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+      placeholderRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
         Range(match.range(at: 1), in: text).flatMap { Int(text[$0]) }
       }
     }
@@ -567,13 +569,12 @@
     /// clone's own `@corresp` left out.
     public static func skeleton(of teiXml: String) -> [String] {
       let body = TEIParallel(source: teiXml).tokens
-      let corresp = try! NSRegularExpression(pattern: ##" corresp="#[^"]*"(?=/?>$)"##)
       return body.compactMap { token in
         switch token.kind {
         case .text: return nil
         default:
           let raw = token.raw
-          return corresp.stringByReplacingMatches(
+          return correspAttrRegex.stringByReplacingMatches(
             in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
         }
       }
