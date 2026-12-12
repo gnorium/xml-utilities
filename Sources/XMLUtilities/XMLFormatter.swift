@@ -91,16 +91,55 @@
       TEIMarkup.attributes(in: tag)[name] ?? ""
     }
 
-    /// The five XML entities. Everything else is left as it stands—a long s
-    /// is a long s, not an escape.
+    /// The five XML named entities plus numeric character references (`&#DDD;`
+    /// and `&#xHHH;`), decoded in a single pass so `&amp;lt;` becomes `&lt;`.
     public static func decodingEntities(_ text: String) -> String {
       guard text.utf8.contains(0x26) else { return text }
-      return text
-        .replacingOccurrences(of: "&lt;", with: "<")
-        .replacingOccurrences(of: "&gt;", with: ">")
-        .replacingOccurrences(of: "&quot;", with: "\"")
-        .replacingOccurrences(of: "&apos;", with: "'")
-        .replacingOccurrences(of: "&amp;", with: "&")
+      var out = ""
+      out.reserveCapacity(text.count)
+      var i = text.startIndex
+      while i < text.endIndex {
+        if text[i] != "&" {
+          let start = i
+          while i < text.endIndex && text[i] != "&" { text.formIndex(after: &i) }
+          out.append(contentsOf: text[start..<i])
+          continue
+        }
+        let afterAmp = text.index(after: i)
+        if let semi = text[afterAmp...].prefix(12).firstIndex(of: ";") {
+          let entity = text[afterAmp..<semi]
+          let decoded: String?
+          switch entity {
+          case "lt": decoded = "<"
+          case "gt": decoded = ">"
+          case "quot": decoded = "\""
+          case "apos": decoded = "'"
+          case "amp": decoded = "&"
+          default:
+            if entity.hasPrefix("#x") || entity.hasPrefix("#X"),
+              let code = UInt32(entity.dropFirst(2), radix: 16),
+              let scalar = UnicodeScalar(code)
+            {
+              decoded = String(scalar)
+            } else if entity.hasPrefix("#"),
+              let code = UInt32(entity.dropFirst(), radix: 10),
+              let scalar = UnicodeScalar(code)
+            {
+              decoded = String(scalar)
+            } else {
+              decoded = nil
+            }
+          }
+          if let decoded {
+            out.append(decoded)
+            i = text.index(after: semi)
+            continue
+          }
+        }
+        out.append("&")
+        i = afterAmp
+      }
+      return out
     }
 
     /// Text made safe to stand in an attribute value: the five XML entities,

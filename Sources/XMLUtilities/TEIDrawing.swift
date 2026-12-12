@@ -57,7 +57,8 @@
         value.isEmpty ? "" : " \(name)=\"\(XMLFormatter.escapingAttribute(value))\""
       }
       let paths = paths.map { path in
-        let ink = path.ink.isEmpty ? "" : attribute("class", path.ink) + attribute("style", "fill:var(\(Self.inkProperty(path.ink)),currentColor)")
+        let safeInk = Self.isValidInkToken(path.ink) ? path.ink : ""
+        let ink = safeInk.isEmpty ? "" : attribute("class", safeInk) + attribute("style", "fill:var(\(Self.inkProperty(safeInk)),currentColor)")
         return "<path" + ink + attribute("fill", path.fill) + attribute("fill-rule", path.fillRule) + attribute("d", path.d) + "/>"
       }.joined()
       return "<svg xmlns=\"http://www.w3.org/2000/svg\"" + attribute("width", width) + attribute("height", height)
@@ -75,7 +76,9 @@
           if child.name == "path" {
             let d = child.attribute("d")
             guard !d.isEmpty else { continue }
-            let ink = child.attribute("class").split(separator: " ").first { $0.hasPrefix("ink-") }.map(String.init) ?? ""
+            let ink = child.attribute("class").split(separator: " ")
+              .map(String.init)
+              .first { Self.isValidInkToken($0) } ?? ""
             paths.append(.init(ink: ink, fill: child.attribute("fill"), fillRule: child.attribute("fill-rule"), d: d))
           } else if child.name == "g" {
             collect(child)
@@ -88,6 +91,14 @@
       height = element.attribute("height")
       viewBox = element.attribute("viewBox")
       self.paths = paths
+    }
+
+    private static func isValidInkToken(_ token: String) -> Bool {
+      guard token.hasPrefix("ink-"), token.count > 4 else { return false }
+      return token.utf8.allSatisfy { b in
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+          || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x5F
+      }
     }
   }
 #endif

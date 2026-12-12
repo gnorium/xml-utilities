@@ -606,7 +606,7 @@ public enum TEIRendition {
     let body = written[written.index(after: close)...]
     let end = body.range(of: "</rendition>", options: .backwards)?.lowerBound ?? body.endIndex
     let content = body[..<end]
-    guard content.contains("<") || content.contains("&#") else { return (id, XMLFormatter.decodingEntities(String(content))) }
+    guard content.contains("<") else { return (id, XMLFormatter.decodingEntities(String(content))) }
     guard let element = TEIMarkup.document(written).elements.first(where: { $0.name == "rendition" }) else { return nil }
     return (element.attribute("xml:id"), element.textContent)
   }
@@ -684,13 +684,29 @@ public enum TEIRendition {
       taken.insert(fresh)
       renamed[id] = fresh
       standing[fresh] = declared
-      out += written.replacingOccurrences(of: "xml:id=\"\(id)\"", with: "xml:id=\"\(fresh)\"")
+      out += replacingOpeningXMLID(in: written, from: id, to: fresh)
     }
     guard !renamed.isEmpty else { return (out, fragment, surface) }
     return (
       out, renamingRenditionPointers(in: fragment, renamed),
       surface.isEmpty ? "" : renamingRenditionPointers(in: surface, renamed)
     )
+  }
+
+  /// Replaces `xml:id` strictly inside the opening `<rendition ...>` tag,
+  /// matching either quote style and optional whitespace around `=`.
+  private static func replacingOpeningXMLID(in written: String, from oldID: String, to newID: String) -> String {
+    guard let close = written.firstIndex(of: ">") else { return written }
+    let tagRange = written.startIndex...close
+    let tag = String(written[tagRange])
+    let escapedOld = NSRegularExpression.escapedPattern(for: oldID)
+    guard let regex = try? NSRegularExpression(pattern: #"\bxml:id\s*=\s*(?:"\#(escapedOld)"|'\#(escapedOld)')"#) else {
+      return written
+    }
+    let replacedTag = regex.stringByReplacingMatches(
+      in: tag, range: NSRange(tag.startIndex..., in: tag),
+      withTemplate: NSRegularExpression.escapedTemplate(for: "xml:id=\"\(newID)\""))
+    return replacedTag + written[written.index(after: close)...]
   }
 
   private static let renditionReplaceRegex = try! NSRegularExpression(pattern: #"(\brendition\s*=\s*")([^"]*)(")"#)

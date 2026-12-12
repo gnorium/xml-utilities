@@ -146,6 +146,9 @@
             i = afterClose
             continue
           }
+          if includeText { ranges.append(start..<end) }
+          i = end
+          break
         }
         if hasPrefix(cdataOpen, at: i) {
           let afterOpen = utf8.index(i, offsetBy: 9)
@@ -155,6 +158,9 @@
             i = afterClose
             continue
           }
+          if includeText { ranges.append(start..<end) }
+          i = end
+          break
         }
         var cursor = utf8.index(after: i)
         var closed = false
@@ -234,6 +240,8 @@
             i = utf8.index(closeAt, offsetBy: 3)
             continue
           }
+          i = end
+          break
         }
         if hasPrefix(cdataOpen, at: i) {
           let contentStart = utf8.index(i, offsetBy: 9)
@@ -242,6 +250,8 @@
             i = utf8.index(closeAt, offsetBy: 3)
             continue
           }
+          i = end
+          break
         }
         let tagStart = i
         var cursor = utf8.index(after: i)

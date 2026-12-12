@@ -791,6 +791,9 @@
       func keep(_ pages: [TEIPage], of xml: String, marksWords: Bool) {
         lock.lock()
         defer { lock.unlock() }
+        if let existing = entries.firstIndex(where: { $0.marksWords == marksWords && Self.same($0.xml, xml) }) {
+          entries.remove(at: existing)
+        }
         entries.append((xml, marksWords, pages))
         if entries.count > Self.capacity { entries.removeFirst() }
       }
@@ -1106,20 +1109,82 @@
       // Byte by byte, once through: a search per tag from the cursor read
       // the rest of the document each time, minutes for a long book.
       let bytes = body.utf8
+      let end = bytes.endIndex
       var cursor = bytes.startIndex
+
+      func matches(_ needle: [UInt8], at pos: String.UTF8View.Index) -> Bool {
+        var cur = pos
+        for byte in needle {
+          guard cur < end, bytes[cur] == byte else { return false }
+          bytes.formIndex(after: &cur)
+        }
+        return true
+      }
+
+      func find(_ needle: [UInt8], from pos: String.UTF8View.Index) -> String.UTF8View.Index? {
+        var cur = pos
+        let first = needle[0]
+        while cur < end {
+          if bytes[cur] == first && matches(needle, at: cur) { return cur }
+          bytes.formIndex(after: &cur)
+        }
+        return nil
+      }
+
+      let commentOpen: [UInt8] = [0x3C, 0x21, 0x2D, 0x2D]
+      let commentClose: [UInt8] = [0x2D, 0x2D, 0x3E]
+      let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]
+      let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]
+
       while let open = bytes[cursor...].firstIndex(of: UInt8(ascii: "<")) {
+        if matches(commentOpen, at: open) {
+          let afterOpen = bytes.index(open, offsetBy: 4)
+          guard let closeAt = find(commentClose, from: afterOpen) else { break }
+          cursor = bytes.index(closeAt, offsetBy: 3)
+          continue
+        }
+        if matches(cdataOpen, at: open) {
+          let afterOpen = bytes.index(open, offsetBy: 9)
+          guard let closeAt = find(cdataClose, from: afterOpen) else { break }
+          cursor = bytes.index(closeAt, offsetBy: 3)
+          continue
+        }
         let p = bytes.index(after: open)
-        guard p < bytes.endIndex, bytes[p] == UInt8(ascii: "p") else {
+        guard p < end, bytes[p] == UInt8(ascii: "p") else {
           cursor = p
           continue
         }
         let b = bytes.index(after: p)
-        guard b < bytes.endIndex, bytes[b] == UInt8(ascii: "b") else {
+        guard b < end, bytes[b] == UInt8(ascii: "b") else {
           cursor = b
           continue
         }
-        guard let gt = bytes[b...].firstIndex(of: UInt8(ascii: ">")) else { break }
-        let close = bytes.index(after: gt)
+        let afterB = bytes.index(after: b)
+        guard afterB < end else { break }
+        let sep = bytes[afterB]
+        guard sep == 0x20 || sep == 0x09 || sep == 0x0A || sep == 0x0D || sep == 0x2F || sep == 0x3E else {
+          cursor = afterB
+          continue
+        }
+        // Scan to closing `>` while respecting quoted attribute values.
+        var scan = afterB
+        var closed = false
+        while scan < end {
+          let byte = bytes[scan]
+          if byte == 0x3E {
+            closed = true
+            break
+          }
+          if byte == 0x22 || byte == 0x27 {
+            let quote = byte
+            bytes.formIndex(after: &scan)
+            while scan < end && bytes[scan] != quote { bytes.formIndex(after: &scan) }
+            guard scan < end else { break }
+          }
+          bytes.formIndex(after: &scan)
+        }
+        guard closed else { break }
+        let close = bytes.index(after: scan)
         let tag = String(body[open..<close])
         let facs = XMLFormatter.attribute("facs", in: tag)
         cursor = close
@@ -2263,8 +2328,10 @@
     /// A zone as a IIIF `pct:` region, each value to a thousandth.
     private static func region(_ zone: TEIZone) -> String {
       func pct(_ value: Double) -> String {
+        guard value.isFinite else { return "0" }
         let scaled = (value * 1000).rounded() / 1000
-        return scaled == scaled.rounded() ? String(Int(scaled)) : String(scaled)
+        if let exact = Int(exactly: scaled) { return String(exact) }
+        return String(scaled)
       }
       let box = zone.percent
       return "pct:\(pct(box.x)),\(pct(box.y)),\(pct(box.width)),\(pct(box.height))"

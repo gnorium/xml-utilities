@@ -233,16 +233,66 @@
       return balance(of: edited) != balance(of: original)
     }
 
-    /// A `<` that another `<` or the end of the page comes before its `>`.
+    /// A `<` that another `<` or the end of the page comes before its `>`,
+    /// skipping XML comments, CDATA sections, and quoted attribute values.
     static func hasCutTag(_ markup: String) -> Bool {
+      let bytes = Array(markup.utf8)
+      var i = 0
       var inTag = false
-      for character in markup {
-        if character == "<" {
-          if inTag { return true }
-          inTag = true
-        } else if character == ">" {
+      var quote: UInt8 = 0
+      while i < bytes.count {
+        if !inTag {
+          if bytes[i] == 0x3C {  // '<'
+            if i + 3 < bytes.count && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x2D && bytes[i + 3] == 0x2D {
+              var j = i + 4
+              var closed = false
+              while j + 2 < bytes.count {
+                if bytes[j] == 0x2D && bytes[j + 1] == 0x2D && bytes[j + 2] == 0x3E {
+                  i = j + 3
+                  closed = true
+                  break
+                }
+                j += 1
+              }
+              if !closed { return true }
+              continue
+            }
+            if i + 8 < bytes.count && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x5B && bytes[i + 3] == 0x43
+              && bytes[i + 4] == 0x44 && bytes[i + 5] == 0x41 && bytes[i + 6] == 0x54 && bytes[i + 7] == 0x41
+              && bytes[i + 8] == 0x5B
+            {
+              var j = i + 9
+              var closed = false
+              while j + 2 < bytes.count {
+                if bytes[j] == 0x5D && bytes[j + 1] == 0x5D && bytes[j + 2] == 0x3E {
+                  i = j + 3
+                  closed = true
+                  break
+                }
+                j += 1
+              }
+              if !closed { return true }
+              continue
+            }
+            inTag = true
+          }
+          i += 1
+          continue
+        }
+        let b = bytes[i]
+        if quote != 0 {
+          if b == quote { quote = 0 }
+          i += 1
+          continue
+        }
+        if b == 0x22 || b == 0x27 {
+          quote = b
+        } else if b == 0x3C {  // unquoted '<' inside an open tag
+          return true
+        } else if b == 0x3E {  // '>'
           inTag = false
         }
+        i += 1
       }
       return inTag
     }
@@ -251,50 +301,26 @@
     static func balance(of markup: String) -> [String: Int] {
       let voids: Set<String> = ["pb", "lb", "gap", "cb", "space", "milestone"]
       var counts: [String: Int] = [:]
-      var cursor = markup.startIndex
-      while let start = markup.range(of: "<", range: cursor..<markup.endIndex) {
-        guard let end = markup.range(of: ">", range: start.upperBound..<markup.endIndex) else { break }
-        let tag = String(markup[start.upperBound..<end.lowerBound])
-        cursor = end.upperBound
+      for range in TEIMarkup.tokenRanges(in: markup, includeText: false) {
+        let raw = markup[range]
+        guard raw.hasPrefix("<"), raw.hasSuffix(">") else { continue }
+        let tag = raw.dropFirst().dropLast()
         guard !tag.hasPrefix("!"), !tag.hasPrefix("?"), !tag.hasSuffix("/") else { continue }
         if tag.hasPrefix("/") {
-          counts[String(tag.dropFirst()).trimmingCharacters(in: .whitespaces), default: 0] -= 1
+          let name = String(tag.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+          if !name.isEmpty { counts[name, default: 0] -= 1 }
           continue
         }
-        let name = tag.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? tag
-        guard !voids.contains(name) else { continue }
+        let name = String(tag.prefix { !$0.isWhitespace && $0 != "/" })
+        guard !name.isEmpty, !voids.contains(name) else { continue }
         counts[name, default: 0] += 1
       }
       return counts.filter { $0.value != 0 }
     }
 
     static func unbalancedElement(in markup: String) -> String? {
-      let voids: Set<String> = ["pb", "lb", "gap", "cb", "space", "milestone"]
-      var open: [String: Int] = [:]
-      var closed: [String: Int] = [:]
-      var cursor = markup.startIndex
-      while let start = markup.range(of: "<", range: cursor..<markup.endIndex) {
-        guard let end = markup.range(of: ">", range: start.upperBound..<markup.endIndex) else {
-          break
-        }
-        let tag = String(markup[start.upperBound..<end.lowerBound])
-        cursor = end.upperBound
-        guard !tag.hasPrefix("!"), !tag.hasPrefix("?") else { continue }
-        if tag.hasPrefix("/") {
-          let name = String(tag.dropFirst()).trimmingCharacters(in: .whitespaces)
-          closed[name, default: 0] += 1
-          continue
-        }
-        guard !tag.hasSuffix("/") else { continue }
-        let name = tag.split(separator: " ").first.map(String.init) ?? tag
-        guard !voids.contains(name) else { continue }
-        open[name, default: 0] += 1
-      }
-      for name in Set(open.keys).union(closed.keys)
-      where open[name, default: 0] != closed[name, default: 0] {
-        return name
-      }
-      return nil
+      let counts = balance(of: markup)
+      return counts.keys.sorted().first
     }
   }
 #endif

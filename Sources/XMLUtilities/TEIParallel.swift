@@ -237,7 +237,7 @@
       var ordinal = 0
       for range in TEIMarkup.tokenRanges(in: body) {
         let raw = String(body[range])
-        guard raw.hasPrefix("<") else {
+        guard raw.hasPrefix("<"), raw.hasSuffix(">") else {
           out.append(Token(raw: raw, kind: .text, ordinal: 0))
           continue
         }
@@ -249,6 +249,10 @@
         let inner = raw.dropFirst(closing ? 2 : 1).dropLast()
         let qualified = inner.prefix { !$0.isWhitespace && $0 != "/" }
         let name = String(qualified.split(separator: ":").last ?? qualified)
+        guard !name.isEmpty else {
+          out.append(Token(raw: raw, kind: .text, ordinal: 0))
+          continue
+        }
         if closing {
           out.append(Token(raw: raw, kind: .close(name), ordinal: 0))
         } else {
@@ -416,14 +420,20 @@
 
     // MARK: - Writing the translation
 
+    private static let anyCorrespAttrRegex = try! NSRegularExpression(
+      pattern: #"\s+corresp\s*=\s*(?:"[^"]*"|'[^']*')"#
+    )
+
     /// A tag as cloned into the translation: the source's, with `@corresp`
-    /// naming the element it clones.
+    /// naming the element it clones (replacing any prior `@corresp`).
     func cloned(_ index: Int) -> String {
       let token = tokens[index]
       guard let corresp = pointers[index] else { return token.raw }
       let closing = token.raw.hasSuffix("/>") ? "/>" : ">"
-      let body = token.raw.dropLast(closing.count)
-      return "\(body) corresp=\"\(corresp)\"\(closing)"
+      let rawBody = String(token.raw.dropLast(closing.count))
+      let stripped = Self.anyCorrespAttrRegex.stringByReplacingMatches(
+        in: rawBody, range: NSRange(rawBody.startIndex..., in: rawBody), withTemplate: "")
+      return "\(stripped) corresp=\"\(XMLFormatter.escapingAttribute(corresp))\"\(closing)"
     }
 
     /// Text as XML carries it: escaped, so it can add no element.
@@ -448,14 +458,19 @@
       var after: [Int: String] = [:]
       for segment in page.segments {
         guard let flow = page.flows[segment.key], let text = texts[segment.key] else { continue }
-        // The translation between its placeholders: slot 0 before the
-        // first, slot n after the n-th.
-        let parts = text.components(separatedBy: "⟦")
-        var slots = [parts[0]]
-        for part in parts.dropFirst() {
-          guard let close = part.firstIndex(of: "⟧") else { continue }
-          slots.append(String(part[part.index(after: close)...]))
+        // The translation between its `⟦n⟧` placeholders: slot 0 before the
+        // first, slot n after the n-th. Split strictly on placeholderRegex
+        // matches so literal `⟦…⟧` brackets in the translation stay intact.
+        let matches = Self.placeholderRegex.matches(
+          in: text, range: NSRange(text.startIndex..., in: text))
+        var slots: [String] = []
+        var cursor = text.startIndex
+        for match in matches {
+          guard let range = Range(match.range, in: text) else { continue }
+          slots.append(String(text[cursor..<range.lowerBound]))
+          cursor = range.upperBound
         }
+        slots.append(String(text[cursor...]))
         // The flow in the same gaps: the text tokens between placeholders.
         var gaps: [[Int]] = [[]]
         var firstTags: [Int] = []
@@ -546,7 +561,8 @@
     public func document(pages translated: [String], title: String, responsibility: Responsibility) -> String {
       let names = Self.escaped
       let prelude = self.prelude.map { tokens[$0].kind == .text ? tokens[$0].raw : cloned($0) }.joined()
-      return """
+        let langAttr = XMLFormatter.escapingAttribute(responsibility.language)
+        return """
         <TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><fileDesc>\
         <titleStmt><title>\(names(title))</title>\
         <respStmt><resp>Translated by</resp><name>\(names(responsibility.translator))</name>\
@@ -556,9 +572,9 @@
         <encodingDesc><p>Every element's @corresp points to the source element it clones: its xml:id, \
         or #{page}.e{n}, the n-th element of its page counting the page break, the page named by its \
         image (#e{n} before the first page).</p></encodingDesc>\
-        <profileDesc><langUsage><language ident="\(names(responsibility.language))">\
+        <profileDesc><langUsage><language ident="\(langAttr)">\
         \(names(responsibility.languageName))</language></langUsage></profileDesc></teiHeader>\
-        <text xml:lang="\(names(responsibility.language))" type="translation"><body>\
+        <text xml:lang="\(langAttr)" type="translation"><body>\
         \(prelude)\(translated.joined())</body></text></TEI>
         """
     }

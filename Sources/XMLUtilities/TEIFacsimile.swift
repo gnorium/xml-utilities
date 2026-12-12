@@ -60,7 +60,9 @@
     }
 
     static func number(_ value: Double) -> String {
-      value == value.rounded() ? String(Int(value)) : String(value)
+      guard value.isFinite else { return "0" }
+      if let exact = Int(exactly: value) { return String(exact) }
+      return String(value)
     }
   }
 
@@ -706,8 +708,8 @@
       }
       guard !chosen.isEmpty else { return (document, []) }
       // Their old surfaces go; the other pages' zones stay.
-      let services = Set(chosen.map { TEIRenderer.serviceID(ofFacsimile: pages[$0].old.facsimileURL) })
-      let labels = Set(chosen.map { pages[$0].old.label })
+      let services = Set(chosen.map { TEIRenderer.serviceID(ofFacsimile: pages[$0].old.facsimileURL) }.filter { !$0.isEmpty })
+      let labels = Set(chosen.map { pages[$0].old.label }.filter { !$0.isEmpty })
       var laid = document
       for range in matches(of: surfacePattern, in: laid).reversed() {
         let written = laid[range]
@@ -716,7 +718,15 @@
         let graphic = written.range(of: "<graphic").map {
           XMLFormatter.attribute("url", in: String(written[$0.lowerBound...].prefix { $0 != ">" }))
         } ?? ""
-        if services.contains(TEIRenderer.serviceID(ofFacsimile: graphic)) || labels.contains(XMLFormatter.attribute("n", in: tag)) {
+        let graphicService = TEIRenderer.serviceID(ofFacsimile: graphic)
+        let matchesSurface: Bool
+        if !graphicService.isEmpty {
+          matchesSurface = services.contains(graphicService)
+        } else {
+          let label = XMLFormatter.attribute("n", in: tag)
+          matchesSurface = !label.isEmpty && labels.contains(label)
+        }
+        if matchesSurface {
           laid.removeSubrange(range)
         }
       }
