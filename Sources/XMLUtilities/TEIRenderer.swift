@@ -1807,7 +1807,7 @@
                   .init(
                     text: " ", rend: joined("space"), kind: .space(quantity: quantity, unit: unit.isEmpty ? "chars" : unit),
                     highlight: element.projectedStart.flatMap { highlight(at: $0, in: highlights) },
-                    element: words?.index(of: element) ?? gloss, preserved: true))
+                    element: gloss, preserved: true))
               }
             case "cb":
               flush()
