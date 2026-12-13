@@ -195,23 +195,17 @@
       return (max(0, top - leaf.top), max(0, leaf.bottom - bottom), max(0, left - leaf.left), max(0, leaf.right - right))
     }
 
-    /// Whether the page is a recto: explicit recto/verso markers in its surface
-    /// label (`recto`/`verso`, folio `1r`/`1v`, signature `A1r`/`A1v`) win;
-    /// otherwise its leaf's narrower side (a book's inner margin at the fold)
-    /// decides when clearly asymmetric, while derived/blank or nearly centered
-    /// mounted leaves (such as inlaid title pages where mounting skew flips
-    /// `left <= right`) consult paginated `p. N` parity or `"title page"`
-    /// before defaulting to `true`.
+    /// Whether the page is a recto: on a measured (non-derived) leaf, its
+    /// leaf's narrower physical side (`margins.left <= margins.right`) decides
+    /// so Parse matches the leaf's actual margins on the frame; on a derived
+    /// or unmeasured leaf (such as a blank verso `p. 2` whose text block is
+    /// placed synthetically rather than measured), explicit recto/verso or
+    /// paginated `p. N` labels decide before defaulting to `true`.
     public var recto: Bool {
-      if let explicit = Self.explicitSide(in: label) { return explicit }
       if !derived, let margins {
-        let total = margins.left + margins.right
-        if total > 0, abs(margins.left - margins.right) > total * 0.15 {
-          return margins.left <= margins.right
-        }
-        if let paginated = Self.paginatedSide(in: label) { return paginated }
         return margins.left <= margins.right
       }
+      if let explicit = Self.explicitSide(in: label) { return explicit }
       if let paginated = Self.paginatedSide(in: label) { return paginated }
       return true
     }
