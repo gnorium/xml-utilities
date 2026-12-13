@@ -221,10 +221,11 @@ public enum TEIRendition {
   }
 
   /// The font-size a cascaded rend (`cascade`) computes, in em: 1
-  /// where it sets none.
+  /// where it sets none; nil when non-positive or invalid.
   public static func fontSize(of rend: String) -> Double? {
     guard let size = Setting(rend).length("font-size") else { return 1 }
-    return bodyEm(of: size)
+    guard let em = bodyEm(of: size), em.isFinite, em > 0 else { return nil }
+    return em
   }
 
   /// The leading a rend sets its lines at, in em of its own type: a
@@ -696,21 +697,31 @@ public enum TEIRendition {
   }
 
   /// Replaces `xml:id` strictly inside the opening `<rendition ...>` tag,
-  /// matching either quote style and optional whitespace around `=`.
+  /// matching either quote style, optional whitespace around `=`, and
+  /// entity-encoded values while XML-escaping `newID`.
   private static func replacingOpeningXMLID(in written: String, from oldID: String, to newID: String) -> String {
     guard let start = written.firstIndex(of: "<"),
       let close = TEIMarkup.tagCloseIndex(in: written, from: start)
     else { return written }
-    let tagRange = written.startIndex...close
-    let tag = String(written[tagRange])
-    let escapedOld = NSRegularExpression.escapedPattern(for: oldID)
-    guard let regex = try? NSRegularExpression(pattern: #"\bxml:id\s*=\s*(?:"\#(escapedOld)"|'\#(escapedOld)')"#) else {
+    let tag = String(written[start...close])
+    guard let regex = try? NSRegularExpression(pattern: #"\bxml:id\s*=\s*(?:"([^"]*)"|'([^']*)')"#) else {
       return written
     }
-    let replacedTag = regex.stringByReplacingMatches(
-      in: tag, range: NSRange(tag.startIndex..., in: tag),
-      withTemplate: NSRegularExpression.escapedTemplate(for: "xml:id=\"\(newID)\""))
-    return replacedTag + written[written.index(after: close)...]
+    let nsTag = tag as NSString
+    let escapedNew = XMLFormatter.escapingAttribute(newID)
+    for match in regex.matches(in: tag, range: NSRange(location: 0, length: nsTag.length)) {
+      let valueRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+      guard valueRange.location != NSNotFound else { continue }
+      let rawValue = nsTag.substring(with: valueRange)
+      if XMLFormatter.decodingEntities(rawValue) == oldID,
+        let fullRange = Range(match.range, in: tag)
+      {
+        var replaced = tag
+        replaced.replaceSubrange(fullRange, with: "xml:id=\"\(escapedNew)\"")
+        return String(written[..<start]) + replaced + String(written[written.index(after: close)...])
+      }
+    }
+    return written
   }
 
   private static let renditionReplaceRegex = try! NSRegularExpression(pattern: #"(\brendition\s*=\s*(["']))([^"']*)(\2)"#)
@@ -864,7 +875,9 @@ public enum TEIRendition {
 
     /// As a rend writes it: at most four decimals, no trailing zeros.
     var text: String {
-      let rounded = (value * 10_000).rounded() / 10_000
+      guard value.isFinite else { return "0" + unit }
+      let scaled = value * 10_000
+      let rounded = scaled.isFinite ? scaled.rounded() / 10_000 : value
       var number = String(format: "%.4f", rounded)
       while number.hasSuffix("0") { number.removeLast() }
       if number.hasSuffix(".") { number.removeLast() }
@@ -1076,14 +1089,21 @@ public enum TEIRendition {
       return own.length(property)?.unit == "rem" ? property : nil
     }
     guard !rem.isEmpty else { return rend }
-    let around = fontSize(of: parent) ?? 1
+    let rawAround = fontSize(of: parent) ?? 1
+    let around = (rawAround.isFinite && rawAround > 0) ? rawAround : 1
     if let size = own.length("font-size"), size.unit == "rem" {
-      own.set("font-size", Length(value: size.value / around, unit: "em"))
+      let scaled = size.value / around
+      if scaled.isFinite, scaled > 0 {
+        own.set("font-size", Length(value: scaled, unit: "em"))
+      }
     }
-    let font = own.relativeFont.map { around * $0 } ?? own.length("font-size").flatMap(bodyEm) ?? around
+    let rawFont = own.relativeFont.map { around * $0 } ?? own.length("font-size").flatMap(bodyEm) ?? around
+    let font = (rawFont.isFinite && rawFont > 0) ? rawFont : around
     for property in rem where property != "font-size" {
-      guard let length = own.length(property), font != 0 else { continue }
-      own.set(property, Length(value: length.value / font, unit: "em"))
+      guard let length = own.length(property), font > 0 else { continue }
+      let scaled = length.value / font
+      guard scaled.isFinite else { continue }
+      own.set(property, Length(value: scaled, unit: "em"))
     }
     return own.rend
   }
@@ -1169,8 +1189,8 @@ public enum TEIRendition {
   /// (`border-style`) or a ground of its own (`background-color`).
   public static func drawsBox(_ rend: String) -> Bool {
     let setting = Setting(rend)
-    if setting.value("background-color") != nil { return true }
-    guard let style = setting.value("border-style") else { return false }
+    if let bg = setting.value("background-color"), valid(property: "background-color", value: bg) { return true }
+    guard let style = setting.value("border-style"), valid(property: "border-style", value: style) else { return false }
     return style != "none"
   }
 
@@ -1193,22 +1213,32 @@ public enum TEIRendition {
   /// counts a box's: nil where it sets none.
   public static func columnGap(of rend: String) -> String? {
     let setting = Setting(rend)
-    guard let gap = setting.length("column-gap") else { return nil }
-    let factor = setting.relativeFont ?? 1
-    return Length(value: gap.unit == "em" ? gap.value * factor : gap.value, unit: gap.unit).text
+    guard let raw = setting.value("column-gap"), valid(property: "column-gap", value: raw),
+      let gap = Length(raw)
+    else { return nil }
+    let factor = setting.relativeFont.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 1
+    let scaled = gap.unit == "em" ? gap.value * factor : gap.value
+    guard scaled.isFinite else { return nil }
+    let text = Length(value: scaled, unit: gap.unit).text
+    return valid(property: "column-gap", value: text) ? text : nil
   }
 
   /// A column container's inline margins, counted in the font around it.
   public static func columnMargins(of rend: String) -> String {
     let setting = Setting(rend)
-    let factor = setting.relativeFont ?? 1
+    let factor = setting.relativeFont.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 1
     return inlineMargins.sorted().compactMap { property -> String? in
-      guard let length = setting.length(property) else { return nil }
-      let outer = Length(value: length.unit == "em" ? length.value * factor : length.value, unit: length.unit)
+      guard let raw = setting.value(property), valid(property: property, value: raw),
+        let length = Length(raw)
+      else { return nil }
+      let scaled = length.unit == "em" ? length.value * factor : length.value
+      guard scaled.isFinite else { return nil }
+      let outerText = Length(value: scaled, unit: length.unit).text
+      guard valid(property: property, value: outerText) else { return nil }
       // Drawn as the container's padding (`TEIView`): its columns stand
       // within it.
       let padding = property.replacingOccurrences(of: "margin", with: "padding")
-      return "\(padding):\(outer.text);"
+      return "\(padding):\(outerText);"
     }.joined()
   }
 }

@@ -164,20 +164,27 @@
       return result
     }
 
+    private enum DoctypeScan {
+      case notDoctype
+      case closed(String.Index)
+      case unclosed
+    }
+
     /// Advances past a `<!DOCTYPE ...>` declaration (including optional `[ ... ]` internal subset),
-    /// returning the index immediately after its outer `>`, or `nil` if unclosed.
-    private static func scanDoctypeEnd(in utf8: String.UTF8View, from start: String.Index) -> String.Index? {
+    /// distinguishing non-DOCTYPE starts from an unclosed DOCTYPE so malformed repeated
+    /// `<!DOCTYPE [` never triggers O(n^2) rescanning.
+    private static func scanDoctype(in utf8: String.UTF8View, from start: String.Index) -> DoctypeScan {
       let end = utf8.endIndex
       let prefix: [UInt8] = [0x3C, 0x21, 0x44, 0x4F, 0x43, 0x54, 0x59, 0x50, 0x45]  // <!DOCTYPE
       var p = start
       for expected in prefix {
-        guard p < end else { return nil }
+        guard p < end else { return .notDoctype }
         let b = utf8[p]
         let upper = (b >= 0x61 && b <= 0x7A) ? (b - 0x20) : b
-        guard upper == expected else { return nil }
+        guard upper == expected else { return .notDoctype }
         utf8.formIndex(after: &p)
       }
-      guard p < end, isXMLSpace(utf8[p]) || utf8[p] == 0x5B || utf8[p] == 0x3E else { return nil }
+      guard p < end, isXMLSpace(utf8[p]) || utf8[p] == 0x5B || utf8[p] == 0x3E else { return .notDoctype }
       var bracketDepth = 0
       while p < end {
         let b = utf8[p]
@@ -185,7 +192,7 @@
           let quote = b
           utf8.formIndex(after: &p)
           while p < end && utf8[p] != quote { utf8.formIndex(after: &p) }
-          guard p < end else { return nil }
+          guard p < end else { return .unclosed }
           utf8.formIndex(after: &p)
           continue
         }
@@ -217,10 +224,10 @@
         }
         if b == 0x5B { bracketDepth += 1 }
         else if b == 0x5D && bracketDepth > 0 { bracketDepth -= 1 }
-        else if b == 0x3E && bracketDepth == 0 { return utf8.index(after: p) }
+        else if b == 0x3E && bracketDepth == 0 { return .closed(utf8.index(after: p)) }
         utf8.formIndex(after: &p)
       }
-      return nil
+      return .unclosed
     }
 
     /// Ranges of every comment, CDATA section, and XML tag in `markup`,
@@ -312,11 +319,19 @@
           i = end
           break
         }
-        if let afterDoctype = scanDoctypeEnd(in: utf8, from: i) {
+        switch scanDoctype(in: utf8, from: i) {
+        case .closed(let afterDoctype):
           ranges.append(start..<afterDoctype)
           i = afterDoctype
           continue
+        case .unclosed:
+          if includeText { ranges.append(start..<end) }
+          i = end
+          break
+        case .notDoctype:
+          break
         }
+        if i == end { break }
         guard let finalClose = lastClose, i < finalClose else {
           if includeText { ranges.append(start..<end) }
           i = end
@@ -436,10 +451,17 @@
           i = end
           break
         }
-        if let afterDoctype = scanDoctypeEnd(in: utf8, from: i) {
+        switch scanDoctype(in: utf8, from: i) {
+        case .closed(let afterDoctype):
           i = afterDoctype
           continue
+        case .unclosed:
+          i = end
+          break
+        case .notDoctype:
+          break
         }
+        if i == end { break }
         guard let finalClose = lastClose, i < finalClose else {
           stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(markup[i..<end]))))
           i = end

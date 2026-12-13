@@ -704,8 +704,11 @@
         }
         let rest = markup[cursor...]
         if rest.hasPrefix("<!--") || rest.hasPrefix("<?") || rest.hasPrefix("<![CDATA[") {
+          let isComment = rest.hasPrefix("<!--")
           let isCDATA = rest.hasPrefix("<![CDATA[")
-          let end = until(rest.hasPrefix("<!--") ? "-->" : (isCDATA ? "]]>" : "?>"), from: cursor)
+          let openCount = isComment ? 4 : (isCDATA ? 9 : 2)
+          let searchStart = markup.index(cursor, offsetBy: openCount)
+          let end = until(isComment ? "-->" : (isCDATA ? "]]>" : "?>"), from: searchStart)
           parent.children.append(PrettyNode(kind: isCDATA ? .cdata : .other, raw: String(markup[cursor..<end])))
           cursor = end
           continue

@@ -1654,8 +1654,13 @@
         func glossing(_ element: TEIMarkup.Element) -> Int? {
           TEIRenderer.blocks.contains(element.name) ? gloss : words?.index(of: element) ?? gloss
         }
-        /// A run's element: none for a word's runs.
-        func runElement(of word: TEIWordPlace?) -> Int? { word == nil ? gloss : nil }
+        /// A run's element: none for a word's runs, and none for pure whitespace
+        /// between words (otherwise a space inside `<note>`/`<hi>` becomes an
+        /// invisible `tei-gloss-element` hover/click target that bands the whole
+        /// enclosing element on the image while highlighting nothing in Parse).
+        func runElement(of word: TEIWordPlace?, text: String) -> Int? {
+          word == nil && text.contains(where: { !$0.isWhitespace }) ? gloss : nil
+        }
         func joined(_ extra: String) -> String {
           [inlineRend, extra].filter { !$0.isEmpty }.joined(separator: " ")
         }
@@ -1672,7 +1677,7 @@
                 for piece in pieces(of: text, at: owner.projected[index], in: highlights, words: words) {
                   var run = TEILine.Run(
                     text: piece.text, rend: inlineRend, highlight: piece.highlight, word: piece.word,
-                    zone: initialZone, element: runElement(of: piece.word), preserved: preserved)
+                    zone: initialZone, element: runElement(of: piece.word, text: piece.text), preserved: preserved)
                   run.segment = segments[ObjectIdentifier(owner)] ?? ""
                   runs.append(run)
                 }
@@ -1682,14 +1687,18 @@
                 let first = pieces(of: text, at: owner.projected[index], in: highlights, words: words).first
                 var run = TEILine.Run(
                   text: text, rend: inlineRend, alternative: alternative, highlight: first?.highlight,
-                  word: first?.word, zone: initialZone, element: runElement(of: first?.word), preserved: preserved)
+                  word: first?.word, zone: initialZone, element: runElement(of: first?.word, text: text), preserved: preserved)
                 run.segment = segments[ObjectIdentifier(owner)] ?? ""
                 runs.append(run)
               }
             }
           case .element(let element):
             let referenced = element.attribute("rendition").split(whereSeparator: \.isWhitespace).compactMap { renditions[String($0.dropFirst())] }.joined(separator: " ")
-            let ownRend = [element.attribute("rend"), referenced, TEIRendition.tokens(element.attribute("style"))].filter { !$0.isEmpty }.joined(separator: " ")
+            let rawRend = element.attribute("rend").split(whereSeparator: \.isWhitespace)
+              .filter { !$0.lowercased().hasPrefix("css:") }
+              .map(String.init)
+              .joined(separator: " ")
+            let ownRend = [rawRend, referenced, TEIRendition.tokens(element.attribute("style"))].filter { !$0.isEmpty }.joined(separator: " ")
             // Its setting as a block in the one around it (CSS's cascade,
             // `TEIRendition.cascade`), read once the text before it is set:
             // whether it is the first thing its parent opens.
