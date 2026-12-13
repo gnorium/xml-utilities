@@ -600,7 +600,7 @@
     /// scan), and a pointer to anything but a zone of the document (a page
     /// break's image address) is none.
     public static func references(in markup: String) -> [String] {
-      matches(of: facsPattern, in: markup, group: 2).flatMap { range in
+      matches(of: facsPattern, in: markup, group: 3).flatMap { range in
         markup[range].split(whereSeparator: \.isWhitespace).filter { $0.count > 1 && $0.first == "#" }
           .map { String($0.dropFirst()) }
       }
