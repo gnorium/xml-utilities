@@ -48,6 +48,7 @@
     public var percent: (x: Double, y: Double, width: Double, height: Double) {
       let width = surfaceLRX - surfaceULX
       let height = surfaceLRY - surfaceULY
+      guard width > 0, height > 0 else { return (0, 0, 0, 0) }
       return (
         (ulx - surfaceULX) / width * 100, (uly - surfaceULY) / height * 100, (lrx - ulx) / width * 100,
         (lry - uly) / height * 100
@@ -138,9 +139,13 @@
     /// The corners as fractions of the page, x and y in turn: where they
     /// are on the scan whatever its resolution.
     public var fractions: [Double] {
-      points.enumerated().map { index, value in
-        index % 2 == 0
-          ? (value - surfaceULX) / (surfaceLRX - surfaceULX) : (value - surfaceULY) / (surfaceLRY - surfaceULY)
+      let width = surfaceLRX - surfaceULX
+      let height = surfaceLRY - surfaceULY
+      return points.enumerated().map { index, value in
+        if index % 2 == 0 {
+          return width > 0 ? (value - surfaceULX) / width : 0
+        }
+        return height > 0 ? (value - surfaceULY) / height : 0
       }
     }
 
@@ -333,7 +338,7 @@
     /// ALTO and PAGE keep a line's baseline; gnorium-python
     /// `facsimile.layout_zones_xml`, user, 2026-10-17).
     private static let layoutZonePattern = try! NSRegularExpression(
-      pattern: #"<zone\b[^>]*\btype="(?:block|line|word|leaf)"[^>]*?(?:/>|>\s*<path\b[^>]*/>\s*</zone>)"#)
+      pattern: #"<zone\b[^>]*\btype=(["'])(?:block|line|word|leaf)\1[^>]*?(?:/>|>\s*<path\b[^>]*/>\s*</zone>)"#)
 
     /// The layout zones a surface holds (`TEITextBlock.layout`), as
     /// written, in order; "" for none.
@@ -808,26 +813,30 @@
       return (declaresTypeArea ? declaringTypeArea(laid) : laid, chosen)
     }
 
-    private static let layoutIDPattern = try! NSRegularExpression(pattern: #"(xml:id\s*=\s*")([^"]+)(")"#)
-    private static let facsPattern = try! NSRegularExpression(pattern: #"(\sfacs\s*=\s*["'])([^"']*)(["'])"#)
+    private static let layoutIDPattern = try! NSRegularExpression(pattern: #"(xml:id\s*=\s*(["']))([^"']+)(\2)"#)
+    private static let facsPattern = try! NSRegularExpression(pattern: #"(\sfacs\s*=\s*(["']))([^"']*)(\2)"#)
 
     /// The ids a text block's layout zones carry (its word zones'), in order.
     static func layoutIDs(in layout: String) -> [String] {
-      matches(of: layoutIDPattern, in: layout, group: 2).map { String(layout[$0]) }
+      matches(of: layoutIDPattern, in: layout, group: 3).map { String(layout[$0]) }
     }
 
     /// A zone's id as a page laid at `place` (`p3-`) holds it in a
     /// document: `prefix` (the place, or the place and an attempt where it
     /// was taken) before it, unless it already carries the place
-    /// (`laying`).
+    /// (`laying`). When `prefix != place` (collision retry), replace the
+    /// existing `place` prefix so retries always advance and never loop.
     static func placed(_ id: String, prefix: String, place: String) -> String {
-      id.hasPrefix(place) ? id : prefix + id
+      if id.hasPrefix(place) {
+        return prefix == place ? id : prefix + id.dropFirst(place.count)
+      }
+      return prefix + id
     }
 
     /// A text block's layout zones with each id placed (`laying`, `placed`).
     static func renamingLayoutIDs(in layout: String, prefix: String, place: String) -> String {
       var renamed = layout
-      for range in matches(of: layoutIDPattern, in: renamed, group: 2).reversed() {
+      for range in matches(of: layoutIDPattern, in: renamed, group: 3).reversed() {
         renamed.replaceSubrange(range, with: placed(String(renamed[range]), prefix: prefix, place: place))
       }
       return renamed
@@ -838,7 +847,7 @@
     /// pieces on the scan).
     static func renamingPointers(in markup: String, named: Set<String>, prefix: String, place: String) -> String {
       var renamed = markup
-      for range in matches(of: facsPattern, in: renamed, group: 2).reversed() {
+      for range in matches(of: facsPattern, in: renamed, group: 3).reversed() {
         let pointers = renamed[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
           guard pointer.hasPrefix("#"), named.contains(String(pointer.dropFirst())) else { return String(pointer) }
           return "#" + placed(String(pointer.dropFirst()), prefix: prefix, place: place)

@@ -1079,19 +1079,23 @@
     /// alone, nor the containers a page laid in blank is wrapped in (user,
     /// 2026-10-09). A page with none is unexplicated.
     public static func hasMarkup(_ markup: String) -> Bool {
-      var cursor = markup.startIndex
-      while cursor < markup.endIndex {
-        guard let open = markup[cursor...].firstIndex(of: "<") else {
-          return markup[cursor...].contains { !$0.isWhitespace }
+      for range in TEIMarkup.tokenRanges(in: markup, includeText: true) {
+        let token = markup[range]
+        if token.hasPrefix("<!--") { continue }
+        if token.hasPrefix("<![CDATA["), token.hasSuffix("]]>") {
+          let inner = token.dropFirst(9).dropLast(3)
+          if inner.contains(where: { !$0.isWhitespace }) { return true }
+          continue
         }
-        if markup[cursor..<open].contains(where: { !$0.isWhitespace }) { return true }
-        guard let close = markup[open...].firstIndex(of: ">") else { return false }
-        let tag = markup[open...close]
-        if tag.hasSuffix("/>") {
-          let name = tag.dropFirst().prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" }
-          if !["pb", "lb", "cb", "milestone", "anchor"].contains(String(name)) { return true }
+        if token.hasPrefix("<"), token.hasSuffix(">") {
+          if token.hasSuffix("/>") {
+            let name = token.dropFirst().prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" }
+            let localName = name.split(separator: ":").last ?? name
+            if !["pb", "lb", "cb", "milestone", "anchor"].contains(String(localName)) { return true }
+          }
+          continue
         }
-        cursor = markup.index(after: close)
+        if token.contains(where: { !$0.isWhitespace }) { return true }
       }
       return false
     }

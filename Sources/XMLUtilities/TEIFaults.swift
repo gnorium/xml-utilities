@@ -159,15 +159,18 @@
 
     static func sideLabels(in markup: String) -> [String] {
       var labels: [String] = []
-      var cursor = markup.startIndex
-      while let open = markup.range(of: "<pb", range: cursor..<markup.endIndex) {
-        guard let close = markup.range(of: ">", range: open.upperBound..<markup.endIndex) else {
-          break
-        }
-        let tag = String(markup[open.lowerBound..<close.upperBound])
-        let label = XMLFormatter.attribute("n", in: tag)
+      for range in TEIMarkup.tagRanges(in: markup) {
+        let token = markup[range]
+        guard token.hasPrefix("<"), token.hasSuffix(">"),
+          !token.hasPrefix("<!--"), !token.hasPrefix("<![CDATA["),
+          !token.hasPrefix("</"), !token.hasPrefix("<?")
+        else { continue }
+        let body = token.dropFirst()
+        let name = body.prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" }
+        let localName = name.split(separator: ":").last ?? name
+        guard localName == "pb" else { continue }
+        let label = XMLFormatter.attribute("n", in: String(token))
         if !label.isEmpty { labels.append(label) }
-        cursor = close.upperBound
       }
       return labels
     }

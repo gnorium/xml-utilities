@@ -130,6 +130,24 @@
       let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]
       let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]
 
+      // Precompute last positions of `>`, `"`, `'` once in O(n) so malformed
+      // unclosed `<` or unclosed quotes never trigger O(n^2) rescanning.
+      var lastClose: String.UTF8View.Index?
+      var lastDoubleQuote: String.UTF8View.Index?
+      var lastSingleQuote: String.UTF8View.Index?
+      var scan = utf8.startIndex
+      while scan < end {
+        let b = utf8[scan]
+        if b == 0x3E {
+          lastClose = scan
+        } else if b == 0x22 {
+          lastDoubleQuote = scan
+        } else if b == 0x27 {
+          lastSingleQuote = scan
+        }
+        utf8.formIndex(after: &scan)
+      }
+
       while i < end {
         if utf8[i] != 0x3C {
           let textStart = i
@@ -162,16 +180,28 @@
           i = end
           break
         }
+        guard let finalClose = lastClose, i < finalClose else {
+          if includeText { ranges.append(start..<end) }
+          i = end
+          break
+        }
         var cursor = utf8.index(after: i)
         var closed = false
+        var hitBareOpen = false
         while cursor < end {
           let byte = utf8[cursor]
           if byte == 0x3E {
             closed = true
             break
           }
+          if byte == 0x3C {
+            hitBareOpen = true
+            break
+          }
           if byte == 0x22 || byte == 0x27 {
             let quote = byte
+            let lastQ = quote == 0x22 ? lastDoubleQuote : lastSingleQuote
+            guard let lastQ, cursor < lastQ else { break }
             utf8.formIndex(after: &cursor)
             while cursor < end && utf8[cursor] != quote { utf8.formIndex(after: &cursor) }
             guard cursor < end else { break }
@@ -179,7 +209,7 @@
           utf8.formIndex(after: &cursor)
         }
         guard closed else {
-          let next = utf8.index(after: i)
+          let next = hitBareOpen ? cursor : utf8.index(after: i)
           if includeText { ranges.append(start..<next) }
           i = next
           continue
@@ -227,6 +257,22 @@
       let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]
       let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]
 
+      var lastClose: String.UTF8View.Index?
+      var lastDoubleQuote: String.UTF8View.Index?
+      var lastSingleQuote: String.UTF8View.Index?
+      var scan = utf8.startIndex
+      while scan < end {
+        let b = utf8[scan]
+        if b == 0x3E {
+          lastClose = scan
+        } else if b == 0x22 {
+          lastDoubleQuote = scan
+        } else if b == 0x27 {
+          lastSingleQuote = scan
+        }
+        utf8.formIndex(after: &scan)
+      }
+
       while i < end {
         if utf8[i] != 0x3C {
           let textStart = i
@@ -253,17 +299,29 @@
           i = end
           break
         }
+        guard let finalClose = lastClose, i < finalClose else {
+          stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(markup[i..<end]))))
+          i = end
+          break
+        }
         let tagStart = i
         var cursor = utf8.index(after: i)
         var closed = false
+        var hitBareOpen = false
         while cursor < end {
           let byte = utf8[cursor]
           if byte == 0x3E {
             closed = true
             break
           }
+          if byte == 0x3C {
+            hitBareOpen = true
+            break
+          }
           if byte == 0x22 || byte == 0x27 {
             let quote = byte
+            let lastQ = quote == 0x22 ? lastDoubleQuote : lastSingleQuote
+            guard let lastQ, cursor < lastQ else { break }
             utf8.formIndex(after: &cursor)
             while cursor < end && utf8[cursor] != quote { utf8.formIndex(after: &cursor) }
             guard cursor < end else { break }
@@ -271,8 +329,13 @@
           utf8.formIndex(after: &cursor)
         }
         guard closed else {
-          stack.last?.children.append(.text("<"))
-          utf8.formIndex(after: &i)
+          if hitBareOpen {
+            stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(markup[tagStart..<cursor]))))
+            i = cursor
+          } else {
+            stack.last?.children.append(.text("<"))
+            utf8.formIndex(after: &i)
+          }
           continue
         }
         let tagEnd = cursor

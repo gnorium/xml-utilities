@@ -709,15 +709,15 @@ public enum TEIRendition {
     return replacedTag + written[written.index(after: close)...]
   }
 
-  private static let renditionReplaceRegex = try! NSRegularExpression(pattern: #"(\brendition\s*=\s*")([^"]*)(")"#)
-  private static let renditionValueRegex = try! NSRegularExpression(pattern: #"\brendition\s*=\s*"([^"]*)""#)
+  private static let renditionReplaceRegex = try! NSRegularExpression(pattern: #"(\brendition\s*=\s*(["']))([^"']*)(\2)"#)
+  private static let renditionValueRegex = try! NSRegularExpression(pattern: #"\brendition\s*=\s*(["'])([^"']*)\1"#)
 
   /// `markup` with each `rendition` pointer (`#id`) to an id of `renamed`
   /// naming its new id instead.
   static func renamingRenditionPointers(in markup: String, _ renamed: [String: String]) -> String {
     var text = markup
     for match in renditionReplaceRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
-      guard let range = Range(match.range(at: 2), in: text) else { continue }
+      guard let range = Range(match.range(at: 3), in: text) else { continue }
       let pointers = text[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
         guard pointer.hasPrefix("#"), let to = renamed[String(pointer.dropFirst())] else { return String(pointer) }
         return "#" + to
@@ -770,7 +770,7 @@ public enum TEIRendition {
     if !markup.isEmpty {
       var best: (leading: Double, distance: Double)?
       for match in renditionValueRegex.matches(in: markup, range: NSRange(markup.startIndex..., in: markup)) {
-        guard let range = Range(match.range(at: 1), in: markup) else { continue }
+        guard let range = Range(match.range(at: 2), in: markup) else { continue }
         let ids = markup[range].split(whereSeparator: \.isWhitespace).compactMap {
           $0.hasPrefix("#") ? String($0.dropFirst()) : nil
         }
