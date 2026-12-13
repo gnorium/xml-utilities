@@ -302,7 +302,7 @@
 
     /// Each element's openings less its closings.
     static func balance(of markup: String) -> [String: Int] {
-      let voids: Set<String> = ["pb", "lb", "gap", "cb", "space", "milestone"]
+      let voids: Set<String> = ["pb", "lb", "gap", "cb", "space", "milestone", "graphic"]
       var counts: [String: Int] = [:]
       for range in TEIMarkup.tokenRanges(in: markup, includeText: false) {
         let raw = markup[range]
@@ -311,7 +311,7 @@
         guard !tag.hasPrefix("!"), !tag.hasPrefix("?"), !tag.hasSuffix("/") else { continue }
         if tag.hasPrefix("/") {
           let name = String(tag.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-          if !name.isEmpty { counts[name, default: 0] -= 1 }
+          if !name.isEmpty, !voids.contains(name) { counts[name, default: 0] -= 1 }
           continue
         }
         let name = String(tag.prefix { !$0.isWhitespace && $0 != "/" })

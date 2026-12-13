@@ -905,10 +905,16 @@
     /// the markup after it; no tag where it opens with none.
     public static func openingSideBreak(of markup: String) -> (tag: String?, rest: String) {
       let trimmed = markup.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard let open = trimmed.range(of: #"^<pb\b[^>]*>"#, options: .regularExpression),
-        XMLFormatter.attribute("facs", in: String(trimmed[open])).isEmpty
-      else { return (nil, trimmed) }
-      return (String(trimmed[open]), String(trimmed[open.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines))
+      guard trimmed.hasPrefix("<pb") else { return (nil, trimmed) }
+      let afterName = trimmed.index(trimmed.startIndex, offsetBy: 3)
+      guard afterName < trimmed.endIndex else { return (nil, trimmed) }
+      let boundary = trimmed[afterName]
+      guard boundary.isWhitespace || boundary == "/" || boundary == ">" else { return (nil, trimmed) }
+      guard let close = TEIMarkup.tagCloseIndex(in: trimmed, from: trimmed.startIndex) else { return (nil, trimmed) }
+      let openEnd = trimmed.index(after: close)
+      let openTag = String(trimmed[trimmed.startIndex..<openEnd])
+      guard XMLFormatter.attribute("facs", in: openTag).isEmpty else { return (nil, trimmed) }
+      return (openTag, String(trimmed[openEnd...]).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     /// `xml` with page `index` holding `markup`, as `replacingPage` lays it,
@@ -944,10 +950,11 @@
         let (side, rest) = openingSideBreak(of: markup)
         if var folded = side {
           let frame = xml[open.tag]
-          if let facs = frame.range(of: #"\sfacs\s*=\s*("[^"]*"|'[^']*')"#, options: .regularExpression),
-            let close = folded.range(of: #"\s*/?>$"#, options: .regularExpression)
-          {
-            folded.insert(contentsOf: frame[facs], at: close.lowerBound)
+          if let facs = frame.range(of: #"\sfacs\s*=\s*("[^"]*"|'[^']*')"#, options: .regularExpression) {
+            folded = TEIMarkup.strippingAttribute("facs", from: folded)
+            if let close = folded.range(of: #"\s*/?>$"#, options: .regularExpression) {
+              folded.insert(contentsOf: frame[facs], at: close.lowerBound)
+            }
           }
           out += folded
         } else {
@@ -1063,10 +1070,15 @@
         var end = trimmed.endIndex
         while end > trimmed.startIndex, trimmed[trimmed.index(before: end)].isWhitespace { end = trimmed.index(before: end) }
         guard end > trimmed.startIndex, trimmed[trimmed.index(before: end)] == ">",
+          !trimmed[..<end].hasSuffix("-->"),
+          !trimmed[..<end].hasSuffix("]]>"),
+          !trimmed[..<end].hasSuffix("?>"),
           let open = trimmed[..<end].lastIndex(of: "<")
         else { return String(text) }
         let tag = trimmed[open..<end]
-        guard !tag.hasSuffix("/>"), !tag.hasPrefix("<!"), !tag.hasPrefix("<?") else { return String(text) }
+        guard !tag.hasSuffix("/>"), !tag.hasPrefix("<!"), !tag.hasPrefix("<?"),
+          !tag.dropLast().contains(">")
+        else { return String(text) }
         let name = tag.dropFirst(tag.hasPrefix("</") ? 2 : 1).prefix { !$0.isWhitespace && $0 != ">" }
         guard documentContainers.contains(String(name)) else { return String(text) }
         text = trimmed[..<open]
@@ -2025,7 +2037,9 @@
                 .init(
                   kind: .figure(
                     type: element.attribute("type"), zone: zone(of: element),
-                    graphic: drawing.map { $0.attribute("url") }.flatMap { $0.isEmpty ? nil : $0 }),
+                    graphic: drawing.map { $0.attribute("url") }.flatMap {
+                      Self.isSafeURL($0, allowFragment: false) ? $0 : nil
+                    }),
                   text: description, rend: blockRend(), element: words?.index(of: element)))
               // Captions, tables, and diagram labels remain readable even when
               // the graphic has no usable crop. figDesc is descriptive metadata.
@@ -2290,9 +2304,26 @@
     /// two or three of them. That is where "Ophelia." comes back as "Ophel."
     /// and "ſleepe" as "ſleep"—the model is not misreading, it cannot see
     /// them. Reading one page is cheap enough to do at native size.
+    /// Allowlists safe HTTP(S) and same-origin relative URLs for `<use href>` and `<img src>`,
+    /// rejecting `javascript:`, `data:`, protocol-relative `//`, backslashes, and control bytes.
+    public static func isSafeURL(_ url: String, allowFragment: Bool = true) -> Bool {
+      let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, trimmed == url else { return false }
+      for byte in trimmed.utf8 {
+        if byte <= 0x20 || byte == 0x7F || byte == 0x5C { return false }
+        if !allowFragment && byte == 0x23 { return false }  // '#'
+      }
+      let lower = trimmed.lowercased()
+      if lower.hasPrefix("https://") || lower.hasPrefix("http://") { return true }
+      if trimmed.hasPrefix("/") && !trimmed.hasPrefix("//") { return true }
+      return false
+    }
+
     public static func fullResolutionURL(ofFacsimile url: String) -> String {
       let service = serviceID(ofFacsimile: url)
-      guard !service.isEmpty else { return url }
+      guard isSafeURL(service, allowFragment: false) else {
+        return isSafeURL(url, allowFragment: false) ? url : ""
+      }
       return "\(service)/full/max/0/default.jpg"
     }
 
@@ -2313,7 +2344,7 @@
 
     public static func regionURL(ofFacsimile url: String, zone: TEIZone, fitting: Int = 600) -> String? {
       let service = serviceID(ofFacsimile: url)
-      guard !service.isEmpty else { return nil }
+      guard isSafeURL(service, allowFragment: false) else { return nil }
       // Best fit inside a square, not a fixed width. A spine ornament is a
       // narrow slice of a very tall scan, and asking for 600 wide returned it
       // 1500 high—a thumbnail taller than the column it sits in.
@@ -2325,7 +2356,7 @@
     /// it, not a thumbnail of the page it sits on.
     public static func fullResolutionRegionURL(ofFacsimile url: String, zone: TEIZone) -> String? {
       let service = serviceID(ofFacsimile: url)
-      guard !service.isEmpty else { return nil }
+      guard isSafeURL(service, allowFragment: false) else { return nil }
       return "\(service)/\(region(zone))/full/0/default.jpg"
     }
 

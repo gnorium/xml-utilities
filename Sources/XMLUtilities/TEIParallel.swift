@@ -155,7 +155,9 @@
     /// carries them.
     public init(source teiXml: String, profile: Profile = .markup) {
       let bodyOpen = teiXml.range(of: "<body", options: .caseInsensitive)
-      let bodyStart = bodyOpen.flatMap { teiXml.range(of: ">", range: $0.upperBound..<teiXml.endIndex) }?.upperBound
+      let bodyStart = bodyOpen.flatMap {
+        TEIMarkup.tagCloseIndex(in: teiXml, from: $0.lowerBound).map { teiXml.index(after: $0) }
+      }
       let bodyEnd = teiXml.range(of: "</body>", options: [.caseInsensitive, .backwards])?.lowerBound
       let start = bodyStart ?? teiXml.startIndex
       let end = bodyEnd.map { max($0, start) } ?? teiXml.endIndex
@@ -383,13 +385,13 @@
 
     // MARK: - Checking a translation
 
-    private static let placeholderRegex = try! NSRegularExpression(pattern: "⟦(\\d+)⟧")
-    private static let correspAttrRegex = try! NSRegularExpression(pattern: ##" corresp="#[^"]*"(?=/?>$)"##)
+    private static let placeholderRegex = try! NSRegularExpression(pattern: "⟦([0-9]+)⟧")
 
     /// The placeholders a text carries, in the order it carries them.
+    /// Any ASCII-digit placeholder that overflows `Int` maps to `-1` so `violations()` rejects it.
     public static func placeholders(in text: String) -> [Int] {
-      placeholderRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
-        Range(match.range(at: 1), in: text).flatMap { Int(text[$0]) }
+      placeholderRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { match in
+        Range(match.range(at: 1), in: text).flatMap { Int(text[$0]) } ?? -1
       }
     }
 
@@ -420,20 +422,15 @@
 
     // MARK: - Writing the translation
 
-    private static let anyCorrespAttrRegex = try! NSRegularExpression(
-      pattern: #"\s+corresp\s*=\s*(?:"[^"]*"|'[^']*')"#
-    )
-
     /// A tag as cloned into the translation: the source's, with `@corresp`
-    /// naming the element it clones (replacing any prior `@corresp`).
+    /// naming the element it clones (replacing any prior `@corresp`, quote-aware).
     func cloned(_ index: Int) -> String {
       let token = tokens[index]
       guard let corresp = pointers[index] else { return token.raw }
-      let closing = token.raw.hasSuffix("/>") ? "/>" : ">"
-      let rawBody = String(token.raw.dropLast(closing.count))
-      let stripped = Self.anyCorrespAttrRegex.stringByReplacingMatches(
-        in: rawBody, range: NSRange(rawBody.startIndex..., in: rawBody), withTemplate: "")
-      return "\(stripped) corresp=\"\(XMLFormatter.escapingAttribute(corresp))\"\(closing)"
+      let strippedTag = TEIMarkup.strippingAttribute("corresp", from: token.raw)
+      let closing = strippedTag.hasSuffix("/>") ? "/>" : ">"
+      let rawBody = String(strippedTag.dropLast(closing.count))
+      return "\(rawBody) corresp=\"\(XMLFormatter.escapingAttribute(corresp))\"\(closing)"
     }
 
     /// Text as XML carries it: escaped, so it can add no element.
@@ -589,9 +586,7 @@
         switch token.kind {
         case .text: return nil
         default:
-          let raw = token.raw
-          return correspAttrRegex.stringByReplacingMatches(
-            in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
+          return TEIMarkup.strippingAttribute("corresp", from: token.raw)
         }
       }
     }

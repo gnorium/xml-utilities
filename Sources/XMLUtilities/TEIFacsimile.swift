@@ -206,7 +206,7 @@
     /// The leaf's box on the scan in its pixels (its zone, `type="leaf"`):
     /// left, top, right, bottom; nil where it keeps none.
     var leafBox: (left: Double, top: Double, right: Double, bottom: Double)? {
-      guard let range = layout.range(of: #"<zone\b[^>]*\btype="leaf"[^>]*/>"#, options: .regularExpression),
+      guard let range = layout.range(of: #"<zone\b[^>]*\btype=(["'])leaf\1[^>]*/>"#, options: .regularExpression),
         surfaceLRX > surfaceULX, surfaceLRY > surfaceULY
       else { return nil }
       let points = XMLFormatter.attribute("points", in: String(layout[range])).split(whereSeparator: \.isWhitespace)
@@ -232,7 +232,7 @@
     /// The leaf's size on the scan (`paperWidth`, `paperHeight`), each
     /// extent the whole scan's where its zone gives none.
     private var paperSize: (width: Double, height: Double) {
-      guard let range = layout.range(of: #"<zone\b[^>]*\btype="leaf"[^>]*/>"#, options: .regularExpression) else {
+      guard let range = layout.range(of: #"<zone\b[^>]*\btype=(["'])leaf\1[^>]*/>"#, options: .regularExpression) else {
         return (frameWidth, frameHeight)
       }
       let points = XMLFormatter.attribute("points", in: String(layout[range])).split(whereSeparator: \.isWhitespace)
@@ -279,8 +279,9 @@
   /// document again.
   public enum TEIFacsimile {
     private static let blockPattern = try! NSRegularExpression(
-      pattern: #"\s*<facsimile\b[^>]*>[\s\S]*?</facsimile>"#)
-    private static let surfacePattern = try! NSRegularExpression(pattern: #"<surface\b[^>]*>[\s\S]*?</surface>"#)
+      pattern: #"\s*<facsimile\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?<!/)>[\s\S]*?</facsimile>"#)
+    private static let surfacePattern = try! NSRegularExpression(
+      pattern: #"<surface\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?<!/)>[\s\S]*?</surface>"#)
     private static let zoneIDPattern = try! NSRegularExpression(
       pattern: #"<zone\b[^>]*?\sxml:id\s*=\s*(["'])([^"']+)\1"#)
 
@@ -600,10 +601,21 @@
     /// scan), and a pointer to anything but a zone of the document (a page
     /// break's image address) is none.
     public static func references(in markup: String) -> [String] {
-      matches(of: facsPattern, in: markup, group: 3).flatMap { range in
-        markup[range].split(whereSeparator: \.isWhitespace).filter { $0.count > 1 && $0.first == "#" }
-          .map { String($0.dropFirst()) }
+      var refs: [String] = []
+      for tagRange in TEIMarkup.tagRanges(in: markup) {
+        let slice = markup[tagRange]
+        guard slice.hasPrefix("<"), !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?") else {
+          continue
+        }
+        let tag = String(slice)
+        for range in matches(of: facsPattern, in: tag, group: 3) {
+          for pointer in tag[range].split(whereSeparator: \.isWhitespace)
+          where pointer.count > 1 && pointer.first == "#" {
+            refs.append(String(pointer.dropFirst()))
+          }
+        }
       }
+      return refs
     }
 
     /// The ids of every zone a facsimile holds, whatever it is: a figure's or
@@ -717,18 +729,12 @@
       let labels = Set(chosen.map { pages[$0].old.label }.filter { !$0.isEmpty })
       var laid = document
       for range in matches(of: surfacePattern, in: laid).reversed() {
-        let written = laid[range]
-        let tag = String(written.prefix { $0 != ">" })
-        // Its image read from its graphic's tag alone, never its zones.
-        let graphic = written.range(of: "<graphic").map {
-          XMLFormatter.attribute("url", in: String(written[$0.lowerBound...].prefix { $0 != ">" }))
-        } ?? ""
+        let (graphic, label) = surfaceIdentity(of: laid[range])
         let graphicService = TEIRenderer.serviceID(ofFacsimile: graphic)
         let matchesSurface: Bool
         if !graphicService.isEmpty {
           matchesSurface = services.contains(graphicService)
         } else {
-          let label = XMLFormatter.attribute("n", in: tag)
           matchesSurface = !label.isEmpty && labels.contains(label)
         }
         if matchesSurface {
@@ -813,7 +819,7 @@
       return (declaresTypeArea ? declaringTypeArea(laid) : laid, chosen)
     }
 
-    private static let layoutIDPattern = try! NSRegularExpression(pattern: #"(xml:id\s*=\s*(["']))([^"']+)(\2)"#)
+    private static let layoutIDPattern = try! NSRegularExpression(pattern: #"(\sxml:id\s*=\s*(["']))([^"']+)(\2)"#)
     private static let facsPattern = try! NSRegularExpression(pattern: #"(\sfacs\s*=\s*(["']))([^"']*)(\2)"#)
 
     /// The ids a text block's layout zones carry (its word zones'), in order.
@@ -843,18 +849,60 @@
     }
 
     /// Markup with each `@facs` pointer to one of the `named` zones
-    /// prefixed: a `@facs` names one zone or several (`#a #b`: a word's
-    /// pieces on the scan).
+    /// prefixed (scanning opening/empty XML tags only): a `@facs` names one
+    /// zone or several (`#a #b`: a word's pieces on the scan).
     static func renamingPointers(in markup: String, named: Set<String>, prefix: String, place: String) -> String {
       var renamed = markup
-      for range in matches(of: facsPattern, in: renamed, group: 3).reversed() {
-        let pointers = renamed[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
-          guard pointer.hasPrefix("#"), named.contains(String(pointer.dropFirst())) else { return String(pointer) }
-          return "#" + placed(String(pointer.dropFirst()), prefix: prefix, place: place)
+      for tagRange in TEIMarkup.tagRanges(in: renamed).reversed() {
+        let slice = renamed[tagRange]
+        guard slice.hasPrefix("<"), !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?") else {
+          continue
         }
-        renamed.replaceSubrange(range, with: pointers.joined(separator: " "))
+        var tag = String(slice)
+        let ranges = matches(of: facsPattern, in: tag, group: 3)
+        guard !ranges.isEmpty else { continue }
+        for range in ranges.reversed() {
+          let pointers = tag[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
+            guard pointer.hasPrefix("#"), named.contains(String(pointer.dropFirst())) else { return String(pointer) }
+            return "#" + placed(String(pointer.dropFirst()), prefix: prefix, place: place)
+          }
+          tag.replaceSubrange(range, with: pointers.joined(separator: " "))
+        }
+        renamed.replaceSubrange(tagRange, with: tag)
       }
       return renamed
+    }
+
+    /// Reads a `<surface>`'s own `<graphic url="..."/>` and opening `n="..."` label
+    /// quote-aware so unrelated child `url` attributes or `>` inside quotes never interfere.
+    private static func surfaceIdentity<S: StringProtocol>(of written: S) -> (graphic: String, label: String) {
+      let surfaceTag: String
+      if let close = TEIMarkup.tagCloseIndex(in: written, from: written.startIndex) {
+        surfaceTag = String(written[written.startIndex...close])
+      } else {
+        surfaceTag = String(written.prefix { $0 != ">" })
+      }
+      let label = XMLFormatter.attribute("n", in: surfaceTag)
+      var graphic = ""
+      var searchStart = written.startIndex
+      while let g = written.range(of: "<graphic", range: searchStart..<written.endIndex) {
+        let after = g.upperBound
+        if after < written.endIndex {
+          let ch = written[after]
+          if ch.isWhitespace || ch == "/" || ch == ">" {
+            let gTag: String
+            if let gClose = TEIMarkup.tagCloseIndex(in: written, from: g.lowerBound) {
+              gTag = String(written[g.lowerBound...gClose])
+            } else {
+              gTag = String(written[g.lowerBound...].prefix { $0 != ">" })
+            }
+            graphic = XMLFormatter.attribute("url", in: gTag)
+            break
+          }
+        }
+        searchStart = after
+      }
+      return (graphic, label)
     }
 
     /// The range of the surface a document's facsimile holds for a page:
@@ -863,9 +911,8 @@
     static func surfaceRange(of facsimileURL: String, label: String, in document: String) -> Range<String.Index>? {
       let service = TEIRenderer.serviceID(ofFacsimile: facsimileURL)
       for range in matches(of: surfacePattern, in: document) {
-        let written = String(document[range])
-        let graphic = XMLFormatter.attribute("url", in: written)
-        if graphic.isEmpty ? (!label.isEmpty && XMLFormatter.attribute("n", in: String(written.prefix { $0 != ">" })) == label)
+        let (graphic, surfaceLabel) = surfaceIdentity(of: document[range])
+        if graphic.isEmpty ? (!label.isEmpty && surfaceLabel == label)
           : TEIRenderer.serviceID(ofFacsimile: graphic) == service
         {
           return range
@@ -888,14 +935,13 @@
       var byService: [String: String] = [:]
       var byLabel: [String: String] = [:]
       for range in matches(of: surfacePattern, in: document) {
-        let written = String(document[range])
-        let graphic = XMLFormatter.attribute("url", in: written)
+        let slice = document[range]
+        let (graphic, label) = surfaceIdentity(of: slice)
         if graphic.isEmpty {
-          let label = XMLFormatter.attribute("n", in: String(written.prefix { $0 != ">" }))
-          if !label.isEmpty, byLabel[label] == nil { byLabel[label] = written }
+          if !label.isEmpty, byLabel[label] == nil { byLabel[label] = String(slice) }
         } else {
           let service = TEIRenderer.serviceID(ofFacsimile: graphic)
-          if byService[service] == nil { byService[service] = written }
+          if byService[service] == nil { byService[service] = String(slice) }
         }
       }
       return pages.map { page in

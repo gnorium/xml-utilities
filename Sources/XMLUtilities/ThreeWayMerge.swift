@@ -23,10 +23,21 @@
       case conflict(lines: [String])
     }
 
+    /// Normalizes CRLF (`\r\n`) and bare CR (`\r`) to LF (`\n`) so Swift's
+    /// extended-grapheme splitting treats every newline consistently.
+    private static func normalizeNewlines(_ text: String) -> String {
+      guard text.utf8.contains(0x0D) else { return text }
+      return text.replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+    }
+
     /// `exact` keeps each line as written: a prompt's indentation is its
     /// Markdown. Otherwise a line is compared, and kept, without the
     /// whitespace around it—a page's markup, indented by its formatter.
     public static func merge(base: String, ours: String, theirs: String, exact: Bool = false) -> Outcome {
+      let base = normalizeNewlines(base)
+      let ours = normalizeNewlines(ours)
+      let theirs = normalizeNewlines(theirs)
       if ours == theirs { return .merged(ours) }
       if ours == base { return .merged(theirs) }
       if theirs == base { return .merged(ours) }
@@ -79,7 +90,7 @@
     }
 
     static func lines(of text: String, exact: Bool = false) -> [String] {
-      text.split(separator: "\n", omittingEmptySubsequences: false).map {
+      normalizeNewlines(text).split(separator: "\n", omittingEmptySubsequences: false).map {
         exact ? String($0) : String($0).trimmingCharacters(in: .whitespaces)
       }
     }
@@ -154,21 +165,63 @@
         return
       }
 
-      // Large unmatched middle: anchor on lines unique to both slices (Patience LIS).
-      var basePos: [String: Int] = [:]
+      // Large unmatched middle: anchor on lines unique to both slices (Patience LIS),
+      // falling back to lowest-frequency Histogram anchors when no line is unique.
+      var baseOccurrences: [String: [Int]] = [:]
       for i in bStart..<bEnd {
-        let line = base[i]
-        basePos[line] = basePos[line] == nil ? i : -1
+        baseOccurrences[base[i], default: []].append(i)
       }
-      var targetPos: [String: Int] = [:]
+      var targetOccurrences: [String: [Int]] = [:]
       for j in tStart..<tEnd {
-        let line = target[j]
-        targetPos[line] = targetPos[line] == nil ? j : -1
+        targetOccurrences[target[j], default: []].append(j)
       }
       var pairs: [(b: Int, t: Int)] = []
       for i in bStart..<bEnd {
-        if let bp = basePos[base[i]], bp >= 0, let tp = targetPos[base[i]], tp >= 0 {
-          pairs.append((bp, tp))
+        if let bs = baseOccurrences[base[i]], bs.count == 1,
+          let ts = targetOccurrences[base[i]], ts.count == 1
+        {
+          pairs.append((i, ts[0]))
+        }
+      }
+      if pairs.isEmpty {
+        // Histogram fallback: pick the lowest-frequency shared line and align its
+        // longest matching run so large repetitive regions still subdivide cleanly.
+        var bestLine: String? = nil
+        var bestScore = Int.max
+        for (line, bs) in baseOccurrences {
+          guard let ts = targetOccurrences[line] else { continue }
+          let score = bs.count + ts.count
+          if score < bestScore {
+            bestScore = score
+            bestLine = line
+          }
+        }
+        if let line = bestLine, let bs = baseOccurrences[line], let ts = targetOccurrences[line] {
+          // Pair occurrences monotonically up to min(bs.count, ts.count).
+          let limit = min(bs.count, ts.count)
+          if limit == 1 {
+            pairs.append((bs[0], ts[0]))
+          } else {
+            // Find the longest contiguous matching run around a shared anchor, else match
+            // the middle occurrence so recursion halves the remaining region.
+            let midB = bs[bs.count / 2]
+            let midT = ts[ts.count / 2]
+            var runStartB = midB
+            var runStartT = midT
+            while runStartB > bStart && runStartT > tStart && base[runStartB - 1] == target[runStartT - 1] {
+              runStartB -= 1
+              runStartT -= 1
+            }
+            var runEndB = midB + 1
+            var runEndT = midT + 1
+            while runEndB < bEnd && runEndT < tEnd && base[runEndB] == target[runEndT] {
+              runEndB += 1
+              runEndT += 1
+            }
+            for offset in 0..<(runEndB - runStartB) {
+              pairs.append((runStartB + offset, runStartT + offset))
+            }
+          }
         }
       }
       guard !pairs.isEmpty else { return }

@@ -91,6 +91,138 @@
       return values
     }
 
+    /// Quote-aware scan for the closing `>` of an XML tag starting at `start`
+    /// (pointing at `<`), skipping `>` inside single- or double-quoted attribute values.
+    static func tagCloseIndex<S: StringProtocol>(in text: S, from start: String.Index) -> String.Index? {
+      let utf8 = text.utf8
+      let end = text.endIndex
+      guard start < end else { return nil }
+      var cursor = utf8.index(after: start)
+      while cursor < end {
+        let byte = utf8[cursor]
+        if byte == 0x3E { return cursor }  // '>'
+        if byte == 0x22 || byte == 0x27 {
+          let quote = byte
+          utf8.formIndex(after: &cursor)
+          while cursor < end && utf8[cursor] != quote { utf8.formIndex(after: &cursor) }
+          guard cursor < end else { return nil }
+        }
+        utf8.formIndex(after: &cursor)
+      }
+      return nil
+    }
+
+    /// Strips any attribute named `name` from a single opening or self-closing XML tag,
+    /// scanning quote-aware so matching text inside another attribute's value is untouched.
+    static func strippingAttribute(_ name: String, from tag: String) -> String {
+      guard tag.hasPrefix("<"), !tag.hasPrefix("</"), !tag.hasPrefix("<!"), !tag.hasPrefix("<?") else {
+        return tag
+      }
+      let utf8 = tag.utf8
+      let end = tag.endIndex
+      var cursor = utf8.index(after: tag.startIndex)
+      while cursor < end && !isXMLSpace(utf8[cursor]) && utf8[cursor] != 0x2F && utf8[cursor] != 0x3E {
+        utf8.formIndex(after: &cursor)
+      }
+      var result = String(tag[tag.startIndex..<cursor])
+      while cursor < end {
+        let wsStart = cursor
+        while cursor < end && isXMLSpace(utf8[cursor]) { utf8.formIndex(after: &cursor) }
+        if cursor >= end || utf8[cursor] == 0x2F || utf8[cursor] == 0x3E {
+          result += tag[wsStart..<end]
+          break
+        }
+        let attrStart = cursor
+        while cursor < end && !isXMLSpace(utf8[cursor]) && utf8[cursor] != 0x3D
+          && utf8[cursor] != 0x2F && utf8[cursor] != 0x3E
+        {
+          utf8.formIndex(after: &cursor)
+        }
+        let attrName = String(tag[attrStart..<cursor])
+        let afterName = cursor
+        while cursor < end && isXMLSpace(utf8[cursor]) { utf8.formIndex(after: &cursor) }
+        if cursor < end && utf8[cursor] == 0x3D {  // '='
+          utf8.formIndex(after: &cursor)
+          while cursor < end && isXMLSpace(utf8[cursor]) { utf8.formIndex(after: &cursor) }
+          if cursor < end && (utf8[cursor] == 0x22 || utf8[cursor] == 0x27) {
+            let quote = utf8[cursor]
+            utf8.formIndex(after: &cursor)
+            while cursor < end && utf8[cursor] != quote { utf8.formIndex(after: &cursor) }
+            if cursor < end { utf8.formIndex(after: &cursor) }
+          } else {
+            while cursor < end && !isXMLSpace(utf8[cursor]) && utf8[cursor] != 0x2F && utf8[cursor] != 0x3E {
+              utf8.formIndex(after: &cursor)
+            }
+          }
+        } else {
+          cursor = afterName
+        }
+        if attrName != name {
+          result += tag[wsStart..<cursor]
+        }
+      }
+      return result
+    }
+
+    /// Advances past a `<!DOCTYPE ...>` declaration (including optional `[ ... ]` internal subset),
+    /// returning the index immediately after its outer `>`, or `nil` if unclosed.
+    private static func scanDoctypeEnd(in utf8: String.UTF8View, from start: String.Index) -> String.Index? {
+      let end = utf8.endIndex
+      let prefix: [UInt8] = [0x3C, 0x21, 0x44, 0x4F, 0x43, 0x54, 0x59, 0x50, 0x45]  // <!DOCTYPE
+      var p = start
+      for expected in prefix {
+        guard p < end else { return nil }
+        let b = utf8[p]
+        let upper = (b >= 0x61 && b <= 0x7A) ? (b - 0x20) : b
+        guard upper == expected else { return nil }
+        utf8.formIndex(after: &p)
+      }
+      guard p < end, isXMLSpace(utf8[p]) || utf8[p] == 0x5B || utf8[p] == 0x3E else { return nil }
+      var bracketDepth = 0
+      while p < end {
+        let b = utf8[p]
+        if b == 0x22 || b == 0x27 {
+          let quote = b
+          utf8.formIndex(after: &p)
+          while p < end && utf8[p] != quote { utf8.formIndex(after: &p) }
+          guard p < end else { return nil }
+          utf8.formIndex(after: &p)
+          continue
+        }
+        if bracketDepth > 0 && b == 0x3C {
+          var c = p
+          let commentOpen: [UInt8] = [0x3C, 0x21, 0x2D, 0x2D]
+          var isComment = true
+          for expected in commentOpen {
+            if c >= end || utf8[c] != expected { isComment = false; break }
+            utf8.formIndex(after: &c)
+          }
+          if isComment {
+            while c < end {
+              if utf8[c] == 0x2D {
+                let n1 = utf8.index(after: c)
+                if n1 < end && utf8[n1] == 0x2D {
+                  let n2 = utf8.index(after: n1)
+                  if n2 < end && utf8[n2] == 0x3E {
+                    c = utf8.index(after: n2)
+                    break
+                  }
+                }
+              }
+              utf8.formIndex(after: &c)
+            }
+            p = c
+            continue
+          }
+        }
+        if b == 0x5B { bracketDepth += 1 }
+        else if b == 0x5D && bracketDepth > 0 { bracketDepth -= 1 }
+        else if b == 0x3E && bracketDepth == 0 { return utf8.index(after: p) }
+        utf8.formIndex(after: &p)
+      }
+      return nil
+    }
+
     /// Ranges of every comment, CDATA section, and XML tag in `markup`,
     /// scanned in one linear UTF-8 pass without regex backtracking.
     static func tagRanges(in markup: String) -> [Range<String.Index>] {
@@ -179,6 +311,11 @@
           if includeText { ranges.append(start..<end) }
           i = end
           break
+        }
+        if let afterDoctype = scanDoctypeEnd(in: utf8, from: i) {
+          ranges.append(start..<afterDoctype)
+          i = afterDoctype
+          continue
         }
         guard let finalClose = lastClose, i < finalClose else {
           if includeText { ranges.append(start..<end) }
@@ -298,6 +435,10 @@
           }
           i = end
           break
+        }
+        if let afterDoctype = scanDoctypeEnd(in: utf8, from: i) {
+          i = afterDoctype
+          continue
         }
         guard let finalClose = lastClose, i < finalClose else {
           stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(markup[i..<end]))))

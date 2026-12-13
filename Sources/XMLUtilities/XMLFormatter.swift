@@ -206,7 +206,9 @@
     /// Where the outer text's content stands in `xml`: after its opening
     /// tag, up to its closing one (or the end); nil without one.
     public static func textRange(of xml: String) -> Range<String.Index>? {
-      guard let opening = xml.range(of: "<text(?=[\\s>])[^>]*>", options: .regularExpression) else { return nil }
+      guard let opening = xml.range(of: "<text(?=[\\s>])(?:\"[^\"]*\"|'[^']*'|[^'\">])*>", options: .regularExpression) else {
+        return nil
+      }
       let start = opening.upperBound
       let end = xml.range(of: "</text>", options: .backwards)?.lowerBound ?? xml.endIndex
       guard start < end else { return nil }

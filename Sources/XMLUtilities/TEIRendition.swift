@@ -419,7 +419,7 @@ public enum TEIRendition {
   }
 
   private static let renditionPattern = try! NSRegularExpression(
-    pattern: #"<rendition\b[^>]*>[\s\S]*?</rendition>|<rendition\b[^>]*/>"#)
+    pattern: #"<rendition\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?:/>|>[\s\S]*?</rendition>)"#)
 
   /// Each `<rendition>` element in `markup`, as written.
   static func renditionElements(in markup: String) -> [String] {
@@ -597,7 +597,9 @@ public enum TEIRendition {
   /// Hamlet's 81, dev 2026-10-26); parsed where it does. Nil where it is no
   /// rendition.
   static func read(_ written: String) -> (id: String, text: String)? {
-    guard let open = written.range(of: "<rendition"), let close = written[open.upperBound...].firstIndex(of: ">") else {
+    guard let open = written.range(of: "<rendition"),
+      let close = TEIMarkup.tagCloseIndex(in: written, from: open.lowerBound)
+    else {
       return nil
     }
     let tag = String(written[open.lowerBound...close])
@@ -696,7 +698,9 @@ public enum TEIRendition {
   /// Replaces `xml:id` strictly inside the opening `<rendition ...>` tag,
   /// matching either quote style and optional whitespace around `=`.
   private static func replacingOpeningXMLID(in written: String, from oldID: String, to newID: String) -> String {
-    guard let close = written.firstIndex(of: ">") else { return written }
+    guard let start = written.firstIndex(of: "<"),
+      let close = TEIMarkup.tagCloseIndex(in: written, from: start)
+    else { return written }
     let tagRange = written.startIndex...close
     let tag = String(written[tagRange])
     let escapedOld = NSRegularExpression.escapedPattern(for: oldID)
@@ -713,16 +717,27 @@ public enum TEIRendition {
   private static let renditionValueRegex = try! NSRegularExpression(pattern: #"\brendition\s*=\s*(["'])([^"']*)\1"#)
 
   /// `markup` with each `rendition` pointer (`#id`) to an id of `renamed`
-  /// naming its new id instead.
+  /// naming its new id instead, modifying only opening/empty XML tags.
   static func renamingRenditionPointers(in markup: String, _ renamed: [String: String]) -> String {
     var text = markup
-    for match in renditionReplaceRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
-      guard let range = Range(match.range(at: 3), in: text) else { continue }
-      let pointers = text[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
-        guard pointer.hasPrefix("#"), let to = renamed[String(pointer.dropFirst())] else { return String(pointer) }
-        return "#" + to
+    let tags = TEIMarkup.tagRanges(in: text)
+    for tagRange in tags.reversed() {
+      let slice = text[tagRange]
+      guard slice.hasPrefix("<"), !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?") else {
+        continue
       }
-      text.replaceSubrange(range, with: pointers.joined(separator: " "))
+      var tag = String(slice)
+      let matches = renditionReplaceRegex.matches(in: tag, range: NSRange(tag.startIndex..., in: tag))
+      guard !matches.isEmpty else { continue }
+      for match in matches.reversed() {
+        guard let range = Range(match.range(at: 3), in: tag) else { continue }
+        let pointers = tag[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
+          guard pointer.hasPrefix("#"), let to = renamed[String(pointer.dropFirst())] else { return String(pointer) }
+          return "#" + to
+        }
+        tag.replaceSubrange(range, with: pointers.joined(separator: " "))
+      }
+      text.replaceSubrange(tagRange, with: tag)
     }
     return text
   }
@@ -769,20 +784,27 @@ public enum TEIRendition {
     if let declared = declaredBodyLeading(in: declarations) { return declared }
     if !markup.isEmpty {
       var best: (leading: Double, distance: Double)?
-      for match in renditionValueRegex.matches(in: markup, range: NSRange(markup.startIndex..., in: markup)) {
-        guard let range = Range(match.range(at: 2), in: markup) else { continue }
-        let ids = markup[range].split(whereSeparator: \.isWhitespace).compactMap {
-          $0.hasPrefix("#") ? String($0.dropFirst()) : nil
+      for tagRange in TEIMarkup.tagRanges(in: markup) {
+        let slice = markup[tagRange]
+        guard slice.hasPrefix("<"), !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?") else {
+          continue
         }
-        guard let sizeID = ids.first(where: { $0.hasPrefix("size-") }),
-          let leadingID = ids.first(where: { $0.hasPrefix("leading-") }),
-          let sizeTokens = declarations[sizeID],
-          let size = Setting(sizeTokens).length("font-size"), size.unit == "rem", size.value > 0,
-          let leadingTokens = declarations[leadingID],
-          let leading = Setting(leadingTokens).length("line-height"), leading.unit == "rem", leading.value > 0
-        else { continue }
-        let distance = abs(log(size.value))
-        if best.map({ distance < $0.distance }) ?? true { best = (leading.value, distance) }
+        let tag = String(slice)
+        for match in renditionValueRegex.matches(in: tag, range: NSRange(tag.startIndex..., in: tag)) {
+          guard let range = Range(match.range(at: 2), in: tag) else { continue }
+          let ids = tag[range].split(whereSeparator: \.isWhitespace).compactMap {
+            $0.hasPrefix("#") ? String($0.dropFirst()) : nil
+          }
+          guard let sizeID = ids.first(where: { $0.hasPrefix("size-") }),
+            let leadingID = ids.first(where: { $0.hasPrefix("leading-") }),
+            let sizeTokens = declarations[sizeID],
+            let size = Setting(sizeTokens).length("font-size"), size.unit == "rem", size.value > 0,
+            let leadingTokens = declarations[leadingID],
+            let leading = Setting(leadingTokens).length("line-height"), leading.unit == "rem", leading.value > 0
+          else { continue }
+          let distance = abs(log(size.value))
+          if best.map({ distance < $0.distance }) ?? true { best = (leading.value, distance) }
+        }
       }
       if let best { return best.leading }
     }

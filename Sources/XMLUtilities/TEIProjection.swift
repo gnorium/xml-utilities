@@ -878,14 +878,16 @@
         }
       }
       var parts: [String] = []
+      var seenIDs: Set<String> = []
       for page in pages {
         let id = serviceID(ofFacsimile: page.facsimileURL)
-        guard let marked = highlights[id] else { continue }
+        guard seenIDs.insert(id).inserted, let marked = highlights[id] else { continue }
         let projection = TEIProjection.of(markup: page.markup)
         let excluded = excludedByPage[id] ?? []
         for sentence in marked where sentence.kind == .sentence {
           var fragment = ""
           for offset in sentence.range {
+            guard offset >= 0, offset < projection.scalars.count else { break }
             if excluded.contains(where: { $0.contains(offset) }) {
               fragment += " "
             } else {
