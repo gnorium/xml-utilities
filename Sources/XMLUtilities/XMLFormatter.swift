@@ -206,13 +206,10 @@
     /// Where the outer text's content stands in `xml`: after its opening
     /// tag, up to its closing one (or the end); nil without one.
     public static func textRange(of xml: String) -> Range<String.Index>? {
-      guard let opening = xml.range(of: "<text(?=[\\s>])(?:\"[^\"]*\"|'[^']*'|[^'\">])*>", options: .regularExpression) else {
-        return nil
-      }
-      let start = opening.upperBound
-      let end = xml.range(of: "</text>", options: .backwards)?.lowerBound ?? xml.endIndex
-      guard start < end else { return nil }
-      return start..<end
+      guard let found = TEIMarkup.elementContentRange(named: "text", in: xml),
+        !found.isSelfClosing, found.range.lowerBound < found.range.upperBound
+      else { return nil }
+      return found.range
     }
   }
   /// A line of `XMLFormatter.prettified`'s layout, before it is joined: a
@@ -711,6 +708,11 @@
           let end = until(isComment ? "-->" : (isCDATA ? "]]>" : "?>"), from: searchStart)
           parent.children.append(PrettyNode(kind: isCDATA ? .cdata : .other, raw: String(markup[cursor..<end])))
           cursor = end
+          continue
+        }
+        if rest.hasPrefix("<!"), let afterDoctype = TEIMarkup.doctypeCloseIndex(in: markup, from: cursor) {
+          parent.children.append(PrettyNode(kind: .other, raw: String(markup[cursor..<afterDoctype])))
+          cursor = afterDoctype
           continue
         }
         // A tag runs to the first `>` outside a quoted value.

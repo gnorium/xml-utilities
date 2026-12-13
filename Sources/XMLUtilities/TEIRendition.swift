@@ -414,19 +414,13 @@ public enum TEIRendition {
   /// `<tagsDecl>` holds them; "" where it declares none (gnorium-python
   /// `type_scale.renditions_of`).
   public static func renditions(of tei: String) -> String {
-    guard let declared = tei.range(of: #"<tagsDecl\b[^>]*?(?:/>|>[\s\S]*?</tagsDecl>)"#, options: .regularExpression)
-    else { return "" }
+    guard let declared = TEIMarkup.elementFullRanges(named: "tagsDecl", in: tei).first else { return "" }
     return renditionElements(in: String(tei[declared])).joined()
   }
 
-  private static let renditionPattern = try! NSRegularExpression(
-    pattern: #"<rendition\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?:/>|>[\s\S]*?</rendition>)"#)
-
   /// Each `<rendition>` element in `markup`, as written.
   static func renditionElements(in markup: String) -> [String] {
-    renditionPattern.matches(in: markup, range: NSRange(markup.startIndex..., in: markup)).compactMap {
-      Range($0.range, in: markup).map { String(markup[$0]) }
-    }
+    TEIMarkup.elementFullRanges(named: "rendition", in: markup).map { String(markup[$0]) }
   }
 
   /// The witness's renditions over several declarations (each
@@ -505,10 +499,51 @@ public enum TEIRendition {
   /// indented with the header it stands in (user, 2026-10-26). No renditions,
   /// none.
   public static func declaring(_ renditions: String, in document: String) -> String {
-    var text = document.replacingOccurrences(
-      of: #"\s*<tagsDecl\b[^>]*?(?:/>|>[\s\S]*?</tagsDecl>)"#, with: "", options: .regularExpression)
-    if let empty = text.range(of: #"\s*<encodingDesc\b[^>]*?(?:/>|>\s*</encodingDesc>)"#, options: .regularExpression) {
-      text.removeSubrange(empty)
+    func expandingLeadingWhitespace(_ range: Range<String.Index>, in source: String) -> Range<String.Index> {
+      var start = range.lowerBound
+      while start > source.startIndex {
+        let prev = source.index(before: start)
+        if source[prev].isWhitespace { start = prev } else { break }
+      }
+      return start..<range.upperBound
+    }
+    func isEmptyElement(_ range: Range<String.Index>, name: String, in source: String) -> Bool {
+      let slice = source[range]
+      if slice.hasSuffix("/>") { return true }
+      guard let openEnd = TEIMarkup.tagCloseIndex(in: source, from: range.lowerBound) else { return false }
+      let closeTag = "</\(name)>"
+      guard slice.hasSuffix(closeTag) else { return false }
+      let innerStart = source.index(after: openEnd)
+      let innerEnd = source.index(range.upperBound, offsetBy: -closeTag.count)
+      return innerStart <= innerEnd && source[innerStart..<innerEnd].allSatisfy(\.isWhitespace)
+    }
+    func firstOpeningTag(named target: String, in source: String) -> Range<String.Index>? {
+      for range in TEIMarkup.tagRanges(in: source) {
+        guard let info = TEIMarkup.tagInfo(of: source[range]),
+          !info.isClosing, !info.isSelfClosing, info.name == target
+        else { continue }
+        return range
+      }
+      return nil
+    }
+    func firstClosingTag(named target: String, in source: String) -> Range<String.Index>? {
+      for range in TEIMarkup.tagRanges(in: source) {
+        guard let info = TEIMarkup.tagInfo(of: source[range]),
+          info.isClosing, info.name == target
+        else { continue }
+        return range
+      }
+      return nil
+    }
+
+    var text = document
+    for range in TEIMarkup.elementFullRanges(named: "tagsDecl", in: text).reversed() {
+      text.removeSubrange(expandingLeadingWhitespace(range, in: text))
+    }
+    if let empty = TEIMarkup.elementFullRanges(named: "encodingDesc", in: text).first(where: {
+      isEmptyElement($0, name: "encodingDesc", in: text)
+    }) {
+      text.removeSubrange(expandingLeadingWhitespace(empty, in: text))
     }
     guard !renditions.isEmpty else { return text }
     func lineIndent(at index: String.Index) -> String? {
@@ -519,22 +554,22 @@ public enum TEIRendition {
     func formatted(_ markup: String, indent: String) -> String {
       XMLFormatter.prettified(markup).replacingOccurrences(of: "\n", with: "\n" + indent)
     }
-    let headerIndent =
-      text.range(of: #"<teiHeader\b[^>]*>"#, options: .regularExpression).flatMap { lineIndent(at: $0.lowerBound) } ?? ""
+    let headerRange = TEIMarkup.elementFullRanges(named: "teiHeader", in: text).first
+    let headerIndent = headerRange.flatMap { lineIndent(at: $0.lowerBound) } ?? ""
     let tags = "<tagsDecl>" + renditions + "</tagsDecl>"
-    if let empty = text.range(of: #"<teiHeader\b[^>]*?(?:/>|>\s*</teiHeader>)"#, options: .regularExpression) {
-      let indent = lineIndent(at: empty.lowerBound) ?? ""
+    if let emptyHeader = headerRange, isEmptyElement(emptyHeader, name: "teiHeader", in: text) {
+      let indent = lineIndent(at: emptyHeader.lowerBound) ?? ""
       text.replaceSubrange(
-        empty, with: formatted("<teiHeader><encodingDesc>" + tags + "</encodingDesc></teiHeader>", indent: indent))
-    } else if let encoding = text.range(of: #"<encodingDesc\b[^>]*>"#, options: .regularExpression) {
+        emptyHeader, with: formatted("<teiHeader><encodingDesc>" + tags + "</encodingDesc></teiHeader>", indent: indent))
+    } else if let encoding = firstOpeningTag(named: "encodingDesc", in: text) {
       let indent = (lineIndent(at: encoding.lowerBound) ?? headerIndent + "  ") + "  "
       text.insert(contentsOf: "\n" + indent + formatted(tags, indent: indent), at: encoding.upperBound)
-    } else if let anchor = text.range(of: "</fileDesc>") ?? text.range(of: #"<teiHeader\b[^>]*>"#, options: .regularExpression) {
+    } else if let anchor = firstClosingTag(named: "fileDesc", in: text) ?? firstOpeningTag(named: "teiHeader", in: text) {
       let indent = headerIndent + "  "
       text.insert(
         contentsOf: "\n" + indent + formatted("<encodingDesc>" + tags + "</encodingDesc>", indent: indent),
         at: anchor.upperBound)
-    } else if let opening = text.range(of: #"<TEI\b[^>]*>"#, options: .regularExpression) {
+    } else if let opening = firstOpeningTag(named: "TEI", in: text) {
       let prefix = text[opening.upperBound...].hasPrefix("\n") ? "\n" : ""
       text.insert(
         contentsOf: prefix + formatted("<teiHeader><encodingDesc>" + tags + "</encodingDesc></teiHeader>", indent: ""),

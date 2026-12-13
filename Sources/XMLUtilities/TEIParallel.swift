@@ -154,14 +154,13 @@
     /// The source document, read into pages and segments as its kind
     /// carries them.
     public init(source teiXml: String, profile: Profile = .markup) {
-      let bodyOpen = teiXml.range(of: "<body", options: .caseInsensitive)
-      let bodyStart = bodyOpen.flatMap {
-        TEIMarkup.tagCloseIndex(in: teiXml, from: $0.lowerBound).map { teiXml.index(after: $0) }
+      let bodySlice: Substring
+      if let found = TEIMarkup.elementContentRange(named: "body", in: teiXml, caseInsensitive: true) {
+        bodySlice = found.isSelfClosing ? "" : teiXml[found.range]
+      } else {
+        bodySlice = teiXml[...]
       }
-      let bodyEnd = teiXml.range(of: "</body>", options: [.caseInsensitive, .backwards])?.lowerBound
-      let start = bodyStart ?? teiXml.startIndex
-      let end = bodyEnd.map { max($0, start) } ?? teiXml.endIndex
-      let tokens = Self.tokenize(String(teiXml[start..<end]))
+      let tokens = Self.tokenize(String(bodySlice))
       self.tokens = tokens
 
       // Pages start at every page break that names a facsimile, as

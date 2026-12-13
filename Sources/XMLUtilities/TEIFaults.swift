@@ -149,7 +149,12 @@
       // pointer may name—a figure's box, the text block, a word's polygon
       // on the scan (gnorium-python `facsimile.facsimile_violations`: the
       // same rule, the same pages in both suites).
-      if markup.range(of: #"\sbbox\s*="#, options: .regularExpression) != nil {
+      let hasBboxAttr = TEIMarkup.tagRanges(in: markup).contains { range in
+        let token = markup[range]
+        guard let info = TEIMarkup.tagInfo(of: token), !info.isClosing else { return false }
+        return TEIMarkup.attributes(in: String(token)).keys.contains("bbox")
+      }
+      if hasBboxAttr {
         faults.append(.init(kind: .zone, detail: "bbox"))
       } else if let missing = TEIFacsimile.references(in: markup).first(where: { !page.zoneIDs.contains($0) }) {
         faults.append(.init(kind: .zone, detail: "#" + missing))
@@ -208,19 +213,40 @@
     /// would be. A transcript keeps its line breaks; prose about a binding has
     /// none to keep.
     static func descriptiveProse(in markup: String) -> String? {
-      var cursor = markup.startIndex
-      while let open = markup.range(of: "<p>", range: cursor..<markup.endIndex) {
-        guard let close = markup.range(of: "</p>", range: open.upperBound..<markup.endIndex)
-        else { break }
-        let paragraph = String(markup[open.upperBound..<close.lowerBound])
-        cursor = close.upperBound
-        guard !paragraph.contains("<lb") else { continue }
-        let text = XMLFormatter.decodingEntities(
-          paragraph.replacingOccurrences(
-            of: "<[^>]+>", with: " ", options: .regularExpression)
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.count > 160 {
-          return String(text.prefix(120)) + "…"
+      let tags = TEIMarkup.tagRanges(in: markup)
+      var openContentStart: String.Index?
+      var depth = 0
+      var hasLB = false
+      for range in tags {
+        guard let info = TEIMarkup.tagInfo(of: markup[range]) else { continue }
+        if openContentStart == nil {
+          if info.name == "p" && !info.isClosing && !info.isSelfClosing {
+            openContentStart = range.upperBound
+            depth = 1
+            hasLB = false
+          }
+          continue
+        }
+        if info.name == "lb" && !info.isClosing {
+          hasLB = true
+        }
+        if info.name == "p" {
+          if info.isClosing {
+            depth -= 1
+            if depth == 0, let start = openContentStart {
+              openContentStart = nil
+              if !hasLB {
+                let paragraph = String(markup[start..<range.lowerBound])
+                let text = TEIMarkup.document(paragraph).textContent
+                  .trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.count > 160 {
+                  return String(text.prefix(120)) + "…"
+                }
+              }
+            }
+          } else if !info.isSelfClosing {
+            depth += 1
+          }
         }
       }
       return nil

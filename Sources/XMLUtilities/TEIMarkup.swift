@@ -230,6 +230,101 @@
       return .unclosed
     }
 
+    /// Returns the index immediately after a `<!DOCTYPE ...>` declaration
+    /// starting at `start`, or `nil` if `start` is not a closed DOCTYPE.
+    static func doctypeCloseIndex(in text: String, from start: String.Index) -> String.Index? {
+      if case .closed(let after) = scanDoctype(in: text.utf8, from: start) {
+        return after
+      }
+      return nil
+    }
+
+    /// Parses an XML tag token (skipping comments, CDATA, PIs, and declarations)
+    /// into its local name, closing flag, and self-closing flag.
+    static func tagInfo(of token: Substring) -> (name: String, isClosing: Bool, isSelfClosing: Bool)? {
+      guard token.hasPrefix("<"), token.hasSuffix(">"),
+        !token.hasPrefix("<!--"), !token.hasPrefix("<![CDATA["),
+        !token.hasPrefix("<!"), !token.hasPrefix("<?")
+      else { return nil }
+      let isClosing = token.hasPrefix("</")
+      let body = token.dropFirst(isClosing ? 2 : 1)
+      let rawName = body.prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" }
+      guard !rawName.isEmpty else { return nil }
+      let local = rawName.split(separator: ":").last ?? rawName
+      let isSelfClosing = !isClosing && token.hasSuffix("/>")
+      return (String(local), isClosing, isSelfClosing)
+    }
+
+    /// Returns the inner content range of the first element whose local name matches
+    /// `targetName`, ignoring comments, CDATA, PIs, and declarations.
+    /// Returns an empty range for a self-closing element, or `nil` if no matching
+    /// element exists.
+    static func elementContentRange(
+      named targetName: String, in markup: String, caseInsensitive: Bool = false
+    ) -> (range: Range<String.Index>, isSelfClosing: Bool)? {
+      func matches(_ name: String) -> Bool {
+        caseInsensitive ? name.lowercased() == targetName.lowercased() : name == targetName
+      }
+      var openEnd: String.Index?
+      var depth = 0
+      for range in tagRanges(in: markup) {
+        guard let info = tagInfo(of: markup[range]), matches(info.name) else { continue }
+        if openEnd == nil {
+          guard !info.isClosing else { continue }
+          if info.isSelfClosing {
+            return (range.upperBound..<range.upperBound, true)
+          }
+          openEnd = range.upperBound
+          depth = 1
+        } else if info.isClosing {
+          depth -= 1
+          if depth == 0, let start = openEnd {
+            return (start..<range.lowerBound, false)
+          }
+        } else if !info.isSelfClosing {
+          depth += 1
+        }
+      }
+      if let start = openEnd {
+        return (start..<markup.endIndex, false)
+      }
+      return nil
+    }
+
+    /// Returns the full outer ranges (`<name ...>...</name>` or `<name .../>`) of
+    /// every top-level matching element in `markup`, ignoring comments/CDATA/PIs.
+    static func elementFullRanges(
+      named targetName: String, in markup: String, caseInsensitive: Bool = false
+    ) -> [Range<String.Index>] {
+      func matches(_ name: String) -> Bool {
+        caseInsensitive ? name.lowercased() == targetName.lowercased() : name == targetName
+      }
+      var result: [Range<String.Index>] = []
+      var openStart: String.Index?
+      var depth = 0
+      for range in tagRanges(in: markup) {
+        guard let info = tagInfo(of: markup[range]), matches(info.name) else { continue }
+        if openStart == nil {
+          guard !info.isClosing else { continue }
+          if info.isSelfClosing {
+            result.append(range)
+          } else {
+            openStart = range.lowerBound
+            depth = 1
+          }
+        } else if info.isClosing {
+          depth -= 1
+          if depth == 0, let start = openStart {
+            result.append(start..<range.upperBound)
+            openStart = nil
+          }
+        } else if !info.isSelfClosing {
+          depth += 1
+        }
+      }
+      return result
+    }
+
     /// Ranges of every comment, CDATA section, and XML tag in `markup`,
     /// scanned in one linear UTF-8 pass without regex backtracking.
     static func tagRanges(in markup: String) -> [Range<String.Index>] {

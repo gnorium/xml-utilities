@@ -453,12 +453,83 @@
     /// (`<w part="M|F">` before any word of its own) is the previous page's
     /// word.
     var units: [Unit] {
-      let activeMarks = marks.filter { mark in
-        !words.contains { $0.range.lowerBound <= mark.range.lowerBound && mark.range.upperBound <= $0.range.upperBound }
-          && !formulas.contains { $0.overlaps(mark.range) }
+      func mergeRanges(_ input: [Range<Int>]) -> [Range<Int>] {
+        let nonEmpty: [Range<Int>] = input.filter { !$0.isEmpty }.sorted { (a: Range<Int>, b: Range<Int>) -> Bool in
+          if a.lowerBound != b.lowerBound { return a.lowerBound < b.lowerBound }
+          return a.upperBound < b.upperBound
+        }
+        var merged: [Range<Int>] = []
+        merged.reserveCapacity(nonEmpty.count)
+        for r in nonEmpty {
+          if let last = merged.last, r.lowerBound <= last.upperBound {
+            merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+          } else {
+            merged.append(r)
+          }
+        }
+        return merged
       }
-      let covered = words.map(\.range) + activeMarks.map(\.range) + formulas
-      let loose = tokens.filter { token in !covered.contains { $0.overlaps(token) } }
+      func overlapsAny(_ range: Range<Int>, in merged: [Range<Int>]) -> Bool {
+        guard !range.isEmpty, !merged.isEmpty else { return false }
+        var low = 0
+        var high = merged.count
+        while low < high {
+          let mid = low + (high - low) / 2
+          if merged[mid].upperBound <= range.lowerBound {
+            low = mid + 1
+          } else {
+            high = mid
+          }
+        }
+        return low < merged.count && merged[low].lowerBound < range.upperBound
+      }
+      // Keep only non-dominated word ranges so lowerBound and upperBound are both strictly increasing.
+      let rawWordRanges: [Range<Int>] = words.map(\.range)
+      let sortedWordRanges: [Range<Int>] = rawWordRanges.sorted { (a: Range<Int>, b: Range<Int>) -> Bool in
+        if a.lowerBound != b.lowerBound { return a.lowerBound < b.lowerBound }
+        return a.upperBound > b.upperBound
+      }
+      var wordEnvelope: [Range<Int>] = []
+      wordEnvelope.reserveCapacity(sortedWordRanges.count)
+      var maxUpper = Int.min
+      for r in sortedWordRanges {
+        if r.upperBound > maxUpper {
+          wordEnvelope.append(r)
+          maxUpper = r.upperBound
+        }
+      }
+      func containedInAnyWord(_ range: Range<Int>) -> Bool {
+        guard !wordEnvelope.isEmpty else { return false }
+        var low = 0
+        var high = wordEnvelope.count
+        while low < high {
+          let mid = low + (high - low) / 2
+          if wordEnvelope[mid].lowerBound <= range.lowerBound {
+            low = mid + 1
+          } else {
+            high = mid
+          }
+        }
+        let idx = low - 1
+        return idx >= 0 && wordEnvelope[idx].upperBound >= range.upperBound
+      }
+      let mergedFormulas = mergeRanges(formulas)
+      var activeMarks: [Word] = []
+      activeMarks.reserveCapacity(marks.count)
+      for mark in marks {
+        if !containedInAnyWord(mark.range) && !overlapsAny(mark.range, in: mergedFormulas) {
+          activeMarks.append(mark)
+        }
+      }
+      let activeMarkRanges: [Range<Int>] = activeMarks.map(\.range)
+      let mergedCovered = mergeRanges(rawWordRanges + activeMarkRanges + formulas)
+      var loose: [Range<Int>] = []
+      loose.reserveCapacity(tokens.count)
+      for token in tokens {
+        if !overlapsAny(token, in: mergedCovered) {
+          loose.append(token)
+        }
+      }
       let items =
         (words.map { ($0.range, Optional($0.part), Optional($0)) }
         + activeMarks.map { ($0.range, String?.none, Optional($0)) }

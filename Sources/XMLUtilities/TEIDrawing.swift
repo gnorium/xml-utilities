@@ -140,7 +140,7 @@
     private static func sanitizeLength(_ raw: String) -> String {
       let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { return "" }
-      let units = ["px", "pt", "em", "rem", "mm", "cm", "in", "%"]
+      let units = ["px", "pt", "rem", "em", "mm", "cm", "in", "%"]
       var numberPart = trimmed
       var matchedUnit = ""
       for unit in units where trimmed.hasSuffix(unit) {

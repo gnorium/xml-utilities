@@ -1382,6 +1382,9 @@
       let places: [TEIWordPlace]
       /// Each word's parts, by the word's index in `places`.
       let ranges: [[Range<Int>]]
+      /// Flat sorted intervals for O(log W) binary-search lookup when parts are disjoint.
+      private let flatIntervals: [(range: Range<Int>, placeIndex: Int)]
+      private let isDisjoint: Bool
       /// Each element of the page by its place in document order
       /// (`TEIRenderer.elements(of:)`): what a line or a run that is no word
       /// is opened by.
@@ -1390,6 +1393,29 @@
       init(_ units: [TEIProjection.Unit], root: TEIMarkup.Element) {
         places = units.map { .init(line: $0.line, word: $0.number) }
         ranges = units.map(\.ranges)
+        var intervals: [(range: Range<Int>, placeIndex: Int)] = []
+        intervals.reserveCapacity(units.count)
+        for (placeIndex, parts) in ranges.enumerated() {
+          for part in parts where !part.isEmpty {
+            intervals.append((part, placeIndex))
+          }
+        }
+        intervals.sort {
+          $0.range.lowerBound == $1.range.lowerBound
+            ? $0.placeIndex < $1.placeIndex
+            : $0.range.lowerBound < $1.range.lowerBound
+        }
+        var disjoint = true
+        if intervals.count > 1 {
+          for i in 1..<intervals.count {
+            if intervals[i].range.lowerBound < intervals[i - 1].range.upperBound {
+              disjoint = false
+              break
+            }
+          }
+        }
+        self.flatIntervals = intervals
+        self.isDisjoint = disjoint
         var elements: [ObjectIdentifier: Int] = [:]
         for (index, element) in TEIRenderer.elements(of: root).enumerated() {
           elements[ObjectIdentifier(element.element)] = index
@@ -1400,8 +1426,27 @@
       /// An element's place in document order.
       func index(of element: TEIMarkup.Element) -> Int? { elements[ObjectIdentifier(element)] }
 
+      private func candidateIndex(for offset: Int) -> Int? {
+        guard !flatIntervals.isEmpty else { return nil }
+        var low = 0
+        var high = flatIntervals.count
+        while low < high {
+          let mid = low + (high - low) / 2
+          if flatIntervals[mid].range.lowerBound <= offset {
+            low = mid + 1
+          } else {
+            high = mid
+          }
+        }
+        return low > 0 ? low - 1 : nil
+      }
+
       /// The word a counted point is of.
       func at(_ offset: Int) -> TEIWordPlace? {
+        if isDisjoint {
+          guard let i = candidateIndex(for: offset), flatIntervals[i].range.contains(offset) else { return nil }
+          return places[flatIntervals[i].placeIndex]
+        }
         guard let index = ranges.firstIndex(where: { $0.contains { $0.contains(offset) } }) else { return nil }
         return places[index]
       }
@@ -1409,6 +1454,12 @@
       /// The word a text the projection leaves out stands inside (what an
       /// editor supplies in a word), not one it only borders.
       func inside(_ offset: Int) -> TEIWordPlace? {
+        if isDisjoint {
+          guard let i = candidateIndex(for: offset) else { return nil }
+          let range = flatIntervals[i].range
+          guard range.lowerBound < offset && offset < range.upperBound else { return nil }
+          return places[flatIntervals[i].placeIndex]
+        }
         guard
           let index = ranges.firstIndex(where: { parts in
             parts.contains { $0.lowerBound < offset && offset < $0.upperBound }

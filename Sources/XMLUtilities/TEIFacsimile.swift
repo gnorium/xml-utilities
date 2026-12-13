@@ -242,7 +242,7 @@
         surfaceLRX > surfaceULX, surfaceLRY > surfaceULY
       else { return nil }
       let points = XMLFormatter.attribute("points", in: String(layout[range])).split(whereSeparator: \.isWhitespace)
-        .map { $0.split(separator: ",").compactMap { Double($0) } }.filter { $0.count == 2 }
+        .map { $0.split(separator: ",").compactMap(TEIFacsimile.finiteDouble) }.filter { $0.count == 2 }
       guard let left = points.map({ $0[0] }).min(), let right = points.map({ $0[0] }).max(),
         let top = points.map({ $0[1] }).min(), let bottom = points.map({ $0[1] }).max(), right > left, bottom > top
       else { return nil }
@@ -268,7 +268,7 @@
         return (frameWidth, frameHeight)
       }
       let points = XMLFormatter.attribute("points", in: String(layout[range])).split(whereSeparator: \.isWhitespace)
-        .map { $0.split(separator: ",").compactMap { Double($0) } }.filter { $0.count == 2 }
+        .map { $0.split(separator: ",").compactMap(TEIFacsimile.finiteDouble) }.filter { $0.count == 2 }
       func extent(_ axis: Int, from low: Double, to high: Double, scan: Double) -> Double {
         let values = points.map { $0[axis] }
         guard high > low, let first = values.min(), let last = values.max(), last > first else { return scan }
@@ -310,6 +310,11 @@
   /// their pages when a page is handed to the recognition or laid into the
   /// document again.
   public enum TEIFacsimile {
+    static func finiteDouble<S: StringProtocol>(_ raw: S) -> Double? {
+      guard let value = Double(raw), value.isFinite else { return nil }
+      return value
+    }
+
     private static let blockPattern = try! NSRegularExpression(
       pattern: #"\s*<facsimile\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?<!/)>[\s\S]*?</facsimile>"#)
     private static let surfacePattern = try! NSRegularExpression(
@@ -331,15 +336,15 @@
       for range in matches(of: surfacePattern, in: markup) {
         let root = TEIMarkup.document(String(markup[range]))
         guard let surface = root.elements.first(where: { $0.name == "surface" }),
-          let left = Double(surface.attribute("ulx")), let top = Double(surface.attribute("uly")),
-          let right = Double(surface.attribute("lrx")), let bottom = Double(surface.attribute("lry")),
+          let left = finiteDouble(surface.attribute("ulx")), let top = finiteDouble(surface.attribute("uly")),
+          let right = finiteDouble(surface.attribute("lrx")), let bottom = finiteDouble(surface.attribute("lry")),
           right > left, bottom > top
         else { continue }
         let surfaceRendition = surface.attribute("rendition")
         for zone in surface.elements where zone.name == "zone" {
           let id = zone.attribute("xml:id")
-          guard !id.isEmpty, let ulx = Double(zone.attribute("ulx")), let uly = Double(zone.attribute("uly")),
-            let lrx = Double(zone.attribute("lrx")), let lry = Double(zone.attribute("lry")), lrx > ulx, lry > uly
+          guard !id.isEmpty, let ulx = finiteDouble(zone.attribute("ulx")), let uly = finiteDouble(zone.attribute("uly")),
+            let lrx = finiteDouble(zone.attribute("lrx")), let lry = finiteDouble(zone.attribute("lry")), lrx > ulx, lry > uly
           else { continue }
           found.append(
             TEIZone(
@@ -407,7 +412,7 @@
       return surface.elements.compactMap { zone -> LayoutZone? in
         guard zone.name == "zone", layoutTypes.contains(zone.attribute("type")) else { return nil }
         let points = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
-          $0.split(separator: ",").map { Double($0) }
+          $0.split(separator: ",").map(finiteDouble)
         }
         guard points.count == 8, points.allSatisfy({ $0 != nil }) else { return nil }
         func fractions(_ values: [Double]) -> [Double] {
@@ -417,7 +422,7 @@
         }
         let path = zone.elements.first { $0.name == "path" && $0.attribute("type") == "baseline" }
         let ends = (path?.attribute("points") ?? "").split(whereSeparator: \.isWhitespace).flatMap {
-          $0.split(separator: ",").map { Double($0) }
+          $0.split(separator: ",").map(finiteDouble)
         }
         return LayoutZone(
           type: zone.attribute("type"), subtype: zone.attribute("subtype"), id: zone.attribute("xml:id"),
@@ -485,19 +490,19 @@
       for range in matches(of: surfacePattern, in: markup) {
         let root = TEIMarkup.document(String(markup[range]))
         guard let surface = root.elements.first(where: { $0.name == "surface" }),
-          let left = Double(surface.attribute("ulx")), let top = Double(surface.attribute("uly")),
-          let right = Double(surface.attribute("lrx")), let bottom = Double(surface.attribute("lry")),
+          let left = finiteDouble(surface.attribute("ulx")), let top = finiteDouble(surface.attribute("uly")),
+          let right = finiteDouble(surface.attribute("lrx")), let bottom = finiteDouble(surface.attribute("lry")),
           right > left, bottom > top
         else { continue }
         let surfaceRendition = surface.attribute("rendition")
         let graphic = surface.elements.first { $0.name == "graphic" }
         func pixels(_ name: String) -> Double {
           let text = graphic?.attribute(name) ?? ""
-          return Double(text.hasSuffix("px") ? String(text.dropLast(2)) : text) ?? 0
+          return finiteDouble(text.hasSuffix("px") ? String(text.dropLast(2)) : text) ?? 0
         }
         for zone in surface.elements where zone.name == "zone" && zone.attribute("type") == textBlockType {
           let points = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
-            $0.split(separator: ",").map { Double($0) }
+            $0.split(separator: ",").map(finiteDouble)
           }
           guard points.count == 8, points.allSatisfy({ $0 != nil }) else { continue }
           let body = TEIRendition.Setting(TEIRendition.typeAreaTokens(zone.attribute("style"))).length("font-size")
@@ -582,7 +587,9 @@
     /// The value at half the total weight, midway between two where the
     /// half falls exactly between them.
     static func weightedMedian(_ values: [(value: Double, weight: Double)]) -> Double {
-      let ordered = values.sorted { $0.value < $1.value }
+      let finite = values.filter { $0.value.isFinite && $0.weight.isFinite && $0.weight >= 0 }
+      guard !finite.isEmpty else { return 0 }
+      let ordered = finite.sorted { $0.value < $1.value }
       let half = ordered.reduce(0) { $0 + $1.weight } / 2
       var total = 0.0
       for (index, entry) in ordered.enumerated() {
