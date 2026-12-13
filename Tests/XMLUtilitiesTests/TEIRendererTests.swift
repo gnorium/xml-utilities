@@ -389,6 +389,18 @@ final class TEIRendererTests: XCTestCase {
     XCTAssertEqual(try XCTUnwrap(verso.typeArea).recto, false)
     XCTAssertEqual(try XCTUnwrap(verso.typeArea).left, 4, accuracy: 0.001)
     XCTAssertEqual(try XCTUnwrap(verso.typeArea).right, 1, accuracy: 0.001)
+    // An inlaid title page (p. 1) with mild mounting skew stays recto, and a
+    // derived/blank verso (p. 2) stays verso rather than defaulting to recto.
+    let mountedTitle = TEITextBlock(
+      id: "tb", points: [340, 100, 679, 100, 679, 800, 340, 800],
+      frameWidth: 1000, frameHeight: 1000, label: "Title page (p. 1)", body: 20,
+      layout: #"<zone type="leaf" points="200,0 800,0 800,1000 200,1000"/>"#)
+    XCTAssertTrue(mountedTitle.recto)
+    let blankVerso = TEITextBlock(
+      id: "tb", points: [350, 100, 650, 100, 650, 800, 350, 800],
+      frameWidth: 1000, frameHeight: 1000, label: "p. 2", body: 20, derived: true,
+      layout: #"<zone type="leaf" points="200,0 800,0 800,1000 200,1000"/>"#)
+    XCTAssertFalse(blankVerso.recto)
   }
 
   /// Every page is set in the work's type area, its body pages' main text

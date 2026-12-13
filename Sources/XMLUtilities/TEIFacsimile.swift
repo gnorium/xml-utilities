@@ -195,12 +195,50 @@
       return (max(0, top - leaf.top), max(0, leaf.bottom - bottom), max(0, left - leaf.left), max(0, leaf.right - right))
     }
 
-    /// Whether the page is a recto: its leaf's left margin, the fold's, the
-    /// narrower of its sides (a book's inner margin is its narrower). A
-    /// page whose leaf is not kept is set as one.
+    /// Whether the page is a recto: explicit recto/verso markers in its surface
+    /// label (`recto`/`verso`, folio `1r`/`1v`, signature `A1r`/`A1v`) win;
+    /// otherwise its leaf's narrower side (a book's inner margin at the fold)
+    /// decides when clearly asymmetric, while derived/blank or nearly centered
+    /// mounted leaves (such as inlaid title pages where mounting skew flips
+    /// `left <= right`) consult paginated `p. N` parity or `"title page"`
+    /// before defaulting to `true`.
     public var recto: Bool {
-      guard let margins else { return true }
-      return margins.left <= margins.right
+      if let explicit = Self.explicitSide(in: label) { return explicit }
+      if !derived, let margins {
+        let total = margins.left + margins.right
+        if total > 0, abs(margins.left - margins.right) > total * 0.15 {
+          return margins.left <= margins.right
+        }
+        if let paginated = Self.paginatedSide(in: label) { return paginated }
+        return margins.left <= margins.right
+      }
+      if let paginated = Self.paginatedSide(in: label) { return paginated }
+      return true
+    }
+
+    /// Explicit recto/verso marker in a surface label (`recto`, `verso`, `1r`,
+    /// `1v`, `A1r`, `A1v`); nil if absent or both sides appear (a spread).
+    private static func explicitSide(in label: String) -> Bool? {
+      let lower = label.lowercased()
+      let hasRecto = lower.range(of: #"\brecto\b|\d+r\b"#, options: .regularExpression) != nil
+      let hasVerso = lower.range(of: #"\bverso\b|\d+v\b"#, options: .regularExpression) != nil
+      if hasRecto != hasVerso { return hasRecto }
+      return nil
+    }
+
+    /// Paginated recto/verso hint in a surface label: a single `p. N` / `page N`
+    /// (odd recto, even verso, never a range like `p. 2–3`) or `"title page"`.
+    private static func paginatedSide(in label: String) -> Bool? {
+      let lower = label.lowercased()
+      if lower.range(of: #"\bp(?:p\.?|age)?\.?\s*\d+\s*[-–—]\s*\d+"#, options: .regularExpression) != nil {
+        return nil
+      }
+      if let match = lower.range(of: #"\b(?:p\.|page)\s*(\d+)\b"#, options: .regularExpression) {
+        let digits = lower[match].reversed().prefix(while: \.isNumber).reversed()
+        if let number = Int(String(digits)), number > 0 { return number % 2 == 1 }
+      }
+      if lower.contains("title page") { return true }
+      return nil
     }
 
     /// The leaf's box on the scan in its pixels (its zone, `type="leaf"`):
