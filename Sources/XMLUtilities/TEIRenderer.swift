@@ -1240,7 +1240,7 @@
     ) -> [TEILine] {
       let facsimile = zones == nil ? TEIFacsimile.blocks(in: markup) : ""
       let zones = zones ?? TEIFacsimile.zones(in: facsimile)
-      let textBlock = textBlock ?? (zones.isEmpty || facsimile.isEmpty ? nil : TEIFacsimile.textBlocks(in: facsimile).first)
+      let textBlock = textBlock ?? (facsimile.isEmpty ? nil : TEIFacsimile.textBlocks(in: facsimile).first)
       let root = TEIMarkup.document(!highlights.isEmpty || marksWords ? TEIProjection.normalized(markup) : markup)
       // Check all expansions together before constructing any rendered
       // spaces or lines, including expansions in nested tables and figures.
