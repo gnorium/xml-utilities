@@ -299,6 +299,7 @@
         placed.part = line.part
         placed.zone = line.zone
         placed.hang = line.hang
+        placed.breaksReflow = line.breaksReflow
         return placed
       }
     }
@@ -472,6 +473,13 @@
     /// the scan has the line, on its surface. Nil where its break names
     /// none, and for every line not opened by one (a figure, a rule).
     public internal(set) var zone: TEIZone?
+    /// Whether Reflow keeps a line break before this line within its block:
+    /// true for a deliberate break (a verse line `<l>`, speech `<sp>`, or
+    /// stage direction `<stage>` inside a measured block, or a line inside a
+    /// calibrated `<ab>` whose preceding line ended short enough on the
+    /// measure that this line's first token would have fit). False for
+    /// margin-wrapped continuations so prose still flows continuously.
+    public internal(set) var breaksReflow = false
 
     /// A stretch of one line set one way.
     public struct Run: Sendable {
@@ -837,7 +845,9 @@
           workPage: workPage,
           ink: TEIPage.ink(ofBreak: String(xml[open.tag]))
         ) {
-          let read = lines(in: markup, highlights: marked, marksWords: marksWords, zones: zones, renditions: renditions)
+          let read = lines(
+            in: markup, highlights: marked, marksWords: marksWords, zones: zones, renditions: renditions,
+            textBlock: textBlock)
           return TEIPage.placedByZone(
             read, typeArea: TEIPage.leafTypeArea(of: textBlock, lines: read) ?? typeArea, textBlock: textBlock)
         }
@@ -1219,22 +1229,25 @@
     /// at most 4,096 characters or 128 lines per element, and 65,536
     /// characters or 1,024 lines over the reading. Source markup is unchanged.
     public static func lines(
-      in markup: String, highlights: [TEIHighlight] = [], marksWords: Bool = false, zones: [String: TEIZone]? = nil, renditions: [String: String] = [:]
+      in markup: String, highlights: [TEIHighlight] = [], marksWords: Bool = false, zones: [String: TEIZone]? = nil,
+      renditions: [String: String] = [:], textBlock: TEITextBlock? = nil
     ) -> [TEILine] {
-      let zones = zones ?? TEIFacsimile.zones(in: TEIFacsimile.blocks(in: markup))
+      let facsimile = zones == nil ? TEIFacsimile.blocks(in: markup) : ""
+      let zones = zones ?? TEIFacsimile.zones(in: facsimile)
+      let textBlock = textBlock ?? (zones.isEmpty || facsimile.isEmpty ? nil : TEIFacsimile.textBlocks(in: facsimile).first)
       let root = TEIMarkup.document(!highlights.isEmpty || marksWords ? TEIProjection.normalized(markup) : markup)
       // Check all expansions together before constructing any rendered
       // spaces or lines, including expansions in nested tables and figures.
       guard spacesAreBounded(in: root) else { return [] }
       let settings = renditions.merging(TEIRendition.declarations(in: root)) { _, local in local }
       guard !highlights.isEmpty || marksWords else {
-        return dropped(rendering(from: root, zones: zones, renditions: settings))
+        return dropped(rendering(from: root, zones: zones, renditions: settings, textBlock: textBlock))
       }
       let projection = TEIProjection(root)
       return dropped(
         rendering(
           from: root, highlights: highlights, words: marksWords ? Words(projection.units, root: root) : nil,
-          zones: zones, renditions: settings))
+          zones: zones, renditions: settings, textBlock: textBlock))
     }
 
     /// Expansion limits apply to the complete reading, not separately to
@@ -1515,7 +1528,8 @@
 
     private static func rendering(
       from owner: TEIMarkup.Element, highlights: [TEIHighlight] = [], words: Words? = nil,
-      zones: [String: TEIZone] = [:], inheritedPreservation: Bool = false, renditions: [String: String] = [:]
+      zones: [String: TEIZone] = [:], inheritedPreservation: Bool = false, renditions: [String: String] = [:],
+      textBlock: TEITextBlock? = nil
     ) -> [TEILine] {
       /// The zone an element names by `facs="#…"`.
       func zone(of element: TEIMarkup.Element) -> TEIZone? {
@@ -1569,6 +1583,11 @@
       // line was set, and whether it fell inside a word.
       var lineBroken = true
       var breakInWord = false
+      // Whether the next line flushed inside its block starts a deliberate
+      // structural unit (e.g. a verse `<l>` or `<stage>` on a measured page)
+      // that keeps its line break in Reflow (`TEILine.breaksReflow`).
+      var breakReflow = false
+      var reflowBreakOnNextLB = false
       // The zone the last line break named (`TEILine.zone`), until a line takes it.
       var breakZone: TEIZone?
       // The part the next block's lines stand in when a `<cb/>` broke the
@@ -1620,12 +1639,14 @@
           }
           line.part = blockPart
           line.zone = breakZone
+          line.breaksReflow = breakReflow && !blockPending && lineBroken && !breakInWord
           breakZone = nil
           lines.append(line)
           blockPending = false
           paragraphPending = false
           lineBroken = false
           breakInWord = false
+          breakReflow = false
           closingAtBreak += closingAfterLine
           closingAfterLine = []
         }
@@ -1686,6 +1707,8 @@
         blockPending = true
         lineBroken = true
         breakInWord = false
+        breakReflow = false
+        reflowBreakOnNextLB = false
       }
 
       /// A bordered block's box (`TEILine.box`): its own setting
@@ -1905,11 +1928,17 @@
               blockPending = true
               lineBroken = true
               breakInWord = false
+              breakReflow = false
+              reflowBreakOnNextLB = false
             case "lb":
               flush()
               breakZone = zone(of: element)
               lineBroken = true
               breakInWord = element.name == "lb" && element.attribute("break") == "no"
+              if reflowBreakOnNextLB {
+                breakReflow = true
+                reflowBreakOnNextLB = false
+              }
             case "pb":
               // Its page-level renditions (gnorium-python `base_tei.page_pair`:
               // the page's ground and its default ink as the print has them)
@@ -1921,6 +1950,8 @@
               currentColumn = 0
               currentColumnRend = ""
               lineBroken = true
+              breakReflow = false
+              reflowBreakOnNextLB = false
               let label = expandedLeafLabel(element.attribute("n"))
               if !label.isEmpty { append(.init(kind: .mark, text: label, element: words?.index(of: element))) }
             case "gap":
@@ -1982,9 +2013,24 @@
                   blockPending = true
                 }
               } else {
+                let breaks = beginsLine(element) && name != "speaker"
+                if breaks {
+                  if holdsText() {
+                    reflowBreakOnNextLB = true
+                  } else {
+                    breakReflow = true
+                  }
+                }
                 walk(
                   element, kind: kind, rend: rend, inlineRend: joined(TEIRendition.asInline(ownRend)),
                   alternative: alternative, zone: initialZone, gloss: glossing(element), opened: opened)
+                if breaks && (name == "stage" || name == "head") {
+                  if holdsText() {
+                    reflowBreakOnNextLB = true
+                  } else {
+                    breakReflow = true
+                  }
+                }
               }
             case let name where measured && (name == "p" || name == "ab") && !beginsLine(element):
               // On a measured page a speech's block that begins in the line
@@ -2137,8 +2183,11 @@
                 gloss: glossing(element), opened: entry)
               flush()
               if !boxed { close(from: entry, setting) }
+              Self.markReflowBreaks(in: &lines, from: entry, setting: setting, textBlock: textBlock)
               blockPending = true
               lineBroken = true
+              breakReflow = false
+              reflowBreakOnNextLB = false
               if boxed { currentBox = outerBox }
             default:
               // Words, punctuation, sentences, glyphs, names, dates, numbers,
@@ -2162,6 +2211,150 @@
       flush()
       closeAtBreak()
       return lines
+    }
+
+    /// Whether a block's setting narrows its inline measure below the page's
+    /// main text block (so the text block's far edge is not this block's).
+    private static func hasNarrowedMeasure(_ setting: String) -> Bool {
+      let s = TEIRendition.Setting(setting)
+      if s.value("inline-size") != nil || s.value("width") != nil { return true }
+      for property in ["margin-inline-end", "margin-right", "padding-inline-end", "padding-right"] {
+        if let length = s.length(property), length.value > 0.5 { return true }
+      }
+      return false
+    }
+
+    /// Marks deliberate printed line breaks inside a measured anonymous block
+    /// (`<ab>`) so Reflow keeps verse, dramatic turns, and short lines on their
+    /// own lines while genuine margin-wrapped prose continuations still flow
+    /// continuously.
+    ///
+    /// In unjustified setting, a compositor breaks a line short of the measure
+    /// only when the break is deliberate: when the next line's first token plus
+    /// a word space would have fit in the unused room on the measure, that
+    /// line opens on its own line in Reflow (`TEILine.breaksReflow`).
+    private static func markReflowBreaks(
+      in lines: inout [TEILine], from entry: Int, setting: String, textBlock: TEITextBlock?
+    ) {
+      guard lines.count - entry >= 2 else { return }
+      let tokens = setting.split(whereSeparator: \.isWhitespace)
+      if tokens.contains("align(justify)") { return }
+      let centered = tokens.contains("align(center)")
+      let explicitRight = tokens.contains("align(right)")
+      let explicitLeft = tokens.contains("align(left)")
+      let narrowed = hasNarrowedMeasure(setting)
+
+      let blockCorners: [Double]? = {
+        guard !narrowed, let tb = textBlock, !tb.derived else { return nil }
+        let fractions = tb.fractions
+        return fractions.count == 8 ? fractions : nil
+      }()
+
+      // Detect strong RTL script in this block so trailing room is measured on the left.
+      let isRTL: Bool = {
+        for line in lines[entry..<lines.count] {
+          for scalar in line.text.unicodeScalars {
+            let v = scalar.value
+            if (0x0590...0x08FF).contains(v) || (0xFB1D...0xFDFF).contains(v) || (0xFE70...0xFEFF).contains(v) {
+              return true
+            }
+            if scalar.properties.isAlphabetic { return false }
+          }
+        }
+        return false
+      }()
+
+      // Per-column extents (0..1 surface fractions) from this block's non-shared lines,
+      // used for multi-column blocks, narrowed boxes, or pages without a measured text block.
+      var colMinLeft: [Int: Double] = [:]
+      var colMaxRight: [Int: Double] = [:]
+      for index in entry..<lines.count where !lines[index].sharesLine {
+        guard let z = lines[index].zone else { continue }
+        let p = z.percent
+        guard p.width > 0, p.height > 0 else { continue }
+        let left = p.x / 100
+        let right = (p.x + p.width) / 100
+        let col = lines[index].column
+        colMinLeft[col] = min(colMinLeft[col] ?? left, left)
+        colMaxRight[col] = max(colMaxRight[col] ?? right, right)
+      }
+
+      func edges(at y: Double, column: Int, lineLeft: Double, lineRight: Double) -> (left: Double, right: Double)? {
+        if column == 0, let f = blockCorners {
+          let topY = min(f[1], f[3])
+          let botY = max(f[5], f[7])
+          if y >= topY - 0.05 && y <= botY + 0.05 {
+            let dyL = f[7] - f[1]
+            let tL = abs(dyL) > 1e-6 ? (y - f[1]) / dyL : 0
+            let leftEdge = f[0] + tL * (f[6] - f[0])
+            let dyR = f[5] - f[3]
+            let tR = abs(dyR) > 1e-6 ? (y - f[3]) / dyR : 0
+            let rightEdge = f[2] + tR * (f[4] - f[2])
+            if rightEdge > leftEdge && lineLeft >= leftEdge - 0.05 && lineRight <= rightEdge + 0.05 {
+              return (leftEdge, rightEdge)
+            }
+          }
+        }
+        guard let left = colMinLeft[column], let right = colMaxRight[column], right > left else { return nil }
+        return (left, right)
+      }
+
+      func endsWithHyphen(_ text: String) -> Bool {
+        guard let last = text.trimmingCharacters(in: .whitespacesAndNewlines).last else { return false }
+        return last == "-" || last == "\u{00AD}" || last == "\u{2010}" || last == "\u{2011}"
+      }
+
+      func firstTokenCount(in text: String) -> Int {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let firstScalar = trimmed.unicodeScalars.first else { return 0 }
+        let v = firstScalar.value
+        if (0x3040...0x30FF).contains(v) || (0x3400...0x4DBF).contains(v) || (0x4E00...0x9FFF).contains(v)
+          || (0xAC00...0xD7AF).contains(v) || (0xF900...0xFAFF).contains(v)
+        {
+          return 1
+        }
+        return trimmed.prefix { !$0.isWhitespace }.count
+      }
+
+      var prevRowIndex: Int? = !lines[entry].sharesLine ? entry : nil
+      for index in (entry + 1)..<lines.count {
+        let cur = lines[index]
+        if cur.sharesLine { continue }
+        defer { prevRowIndex = index }
+        guard let prevIndex = prevRowIndex else { continue }
+        let prev = lines[prevIndex]
+        guard !cur.opensBlock, !cur.joinsPrevious, cur.column == prev.column,
+          !endsWithHyphen(prev.text),
+          let prevZone = prev.zone, let curZone = cur.zone
+        else { continue }
+        let pp = prevZone.percent
+        let cp = curZone.percent
+        guard pp.width > 0, pp.height > 0, cp.width > 0, cp.height > 0 else { continue }
+        let prevLeft = pp.x / 100
+        let prevRight = (pp.x + pp.width) / 100
+        let prevWidth = pp.width / 100
+        let curWidth = cp.width / 100
+        let prevMidY = (pp.y + pp.height / 2) / 100
+        guard let measure = edges(at: prevMidY, column: prev.column, lineLeft: prevLeft, lineRight: prevRight) else {
+          continue
+        }
+        let remaining: Double
+        if centered {
+          remaining = (measure.right - measure.left) - prevWidth
+        } else if (isRTL && !explicitLeft) || (!isRTL && explicitRight) {
+          remaining = prevLeft - measure.left
+        } else {
+          remaining = measure.right - prevRight
+        }
+        let totalChars = prev.text.count + cur.text.count
+        let tokenCount = firstTokenCount(in: cur.text)
+        guard totalChars > 0, tokenCount > 0 else { continue }
+        let charWidth = (prevWidth + curWidth) / Double(totalChars)
+        let needed = (Double(tokenCount) + 1.5) * charWidth
+        if remaining >= needed {
+          lines[index].breaksReflow = true
+        }
+      }
     }
 
     /// A line's runs as XML text is displayed (HTML's `white-space:

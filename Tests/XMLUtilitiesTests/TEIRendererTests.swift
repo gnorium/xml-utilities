@@ -1770,5 +1770,102 @@ final class TEIRendererTests: XCTestCase {
       TEIRendition.asInline("italic color(red) align(center) css:margin-block-start=1em css:text-indent=2em css:font-size=0.8em"),
       "italic color(red) css:font-size=0.8em")
   }
+
+  /// Reflow keeps deliberate line breaks inside calibrated `<ab>` blocks
+  /// (short dramatic/verse lines where the next token would have fit on the
+  /// measure) while letting margin-wrapped continuations, hyphenated words,
+  /// and justified prose flow continuously.
+  func testReflowBreaksShortDramaticLinesAndJoinsProseWrapsInCalibratedBlocks() {
+    let document = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><encodingDesc><tagsDecl>
+      <rendition xml:id="size-1" scheme="css">font-size:1rem</rendition>
+      <rendition xml:id="leading-1" scheme="css">line-height:1.26rem</rendition>
+      </tagsDecl></encodingDesc></teiHeader>
+      <facsimile><surface n="p. 3" ulx="0" uly="0" lrx="1000" lry="1000">
+      <graphic url="https://example.org/iiif/p3/full/max/0/default.jpg" width="6000px" height="6500px"/>
+      <zone xml:id="tb" type="textblock" points="320,180 660,180 660,780 320,780" style="font-size:80px"/>
+      <zone xml:id="z-L1" ulx="320" uly="440" lrx="475" lry="460"/>
+      <zone xml:id="z-L2" ulx="320" uly="460" lrx="400" lry="478"/>
+      <zone xml:id="z-L3" ulx="320" uly="480" lrx="615" lry="498"/>
+      <zone xml:id="z-L4" ulx="320" uly="500" lrx="658" lry="518"/>
+      <zone xml:id="z-L5" ulx="320" uly="520" lrx="420" lry="538"/>
+      <zone xml:id="z-L6" ulx="320" uly="540" lrx="620" lry="558"/>
+      <zone xml:id="z-L7" ulx="320" uly="560" lrx="500" lry="578"/>
+      <zone xml:id="z-J1" ulx="320" uly="600" lrx="480" lry="618"/>
+      <zone xml:id="z-J2" ulx="320" uly="620" lrx="480" lry="638"/>
+      </surface></facsimile>
+      <text><body>
+      <pb n="p. 3" facs="https://example.org/iiif/p3/full/max/0/default.jpg"/>
+      <ab rendition="#size-1 #leading-1">
+        <lb facs="#z-L1"/>1. STand: who is that?
+        <lb facs="#z-L2"/>2. Tis I.
+        <lb facs="#z-L3"/>1. O you come most carefully vpon your watch,
+        <lb facs="#z-L4"/>Hor. Wel, sit we downe, and let vs heare Bernardo speake
+        <lb facs="#z-L5"/>of this.
+        <lb facs="#z-L6"/>2. Last night when yonder starre that's west-
+        <lb facs="#z-L7"/>ward from the pole, had made his course
+      </ab>
+      <ab rendition="#size-1 #leading-1" rend="align(justify)">
+        <lb facs="#z-J1"/>Short justified line
+        <lb facs="#z-J2"/>continues in prose.
+      </ab>
+      </body></text></TEI>
+      """#
+    let lines = TEIRenderer.pages(in: document)[0].lines
+    XCTAssertEqual(lines.count, 9)
+    // Line 1 opens the block; lines 2 and 3 follow short dramatic turns -> break in Reflow.
+    XCTAssertFalse(lines[0].breaksReflow)
+    XCTAssertTrue(lines[1].breaksReflow, "2. Tis I. keeps its line break")
+    XCTAssertTrue(lines[2].breaksReflow, "1. O you come... keeps its line break")
+    // Line 4 follows line 3 (ends at 615 of 660, "Hor." easily fits in 45) -> break.
+    XCTAssertTrue(lines[3].breaksReflow, "Hor. speech keeps its line break")
+    // Line 5 ("of this.") follows line 4 which ran to the right margin (658 of 660) -> joins.
+    XCTAssertFalse(lines[4].breaksReflow, "margin-wrapped continuation flows in Reflow")
+    // Line 6 follows short line 5 ("of this.", ends at 420) -> break.
+    XCTAssertTrue(lines[5].breaksReflow)
+    // Line 7 ("ward ...") follows hyphenated "west-" -> joins even with room left on right.
+    XCTAssertFalse(lines[6].breaksReflow, "hyphenated word continuation never breaks in Reflow")
+    // Justified prose block never sets breaksReflow.
+    XCTAssertFalse(lines[7].breaksReflow)
+    XCTAssertFalse(lines[8].breaksReflow)
+  }
+
+  /// On an explicated measured page, `<l>` verse lines inside `<sp>` keep
+  /// their line breaks in Reflow while a single `<l>` wrapped across two
+  /// `<lb/>`s flows continuously, without changing Page-mode block layout.
+  func testExplicatedMeasuredVerseLinesBreakInReflowWhileWrappedVerseFlows() {
+    let document = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><encodingDesc><tagsDecl>
+      <rendition xml:id="size-4" scheme="css">font-size:1rem</rendition>
+      <rendition xml:id="leading-4" scheme="css">line-height:1.26rem</rendition>
+      </tagsDecl></encodingDesc></teiHeader>
+      <facsimile><surface n="p. 3" ulx="0" uly="0" lrx="1000" lry="1000">
+      <graphic url="https://example.org/iiif/p3/full/max/0/default.jpg" width="6000px" height="6500px"/>
+      <zone xml:id="z-L1" ulx="320" uly="440" lrx="580" lry="460"/>
+      <zone xml:id="z-L2" ulx="320" uly="460" lrx="655" lry="480"/>
+      <zone xml:id="z-L3" ulx="320" uly="480" lrx="410" lry="500"/>
+      <zone xml:id="z-L4" ulx="320" uly="500" lrx="600" lry="520"/>
+      </surface></facsimile>
+      <text><body>
+      <pb n="p. 3" facs="https://example.org/iiif/p3/full/max/0/default.jpg"/>
+      <sp who="#marcellus" rendition="#size-4 #leading-4">
+        <lb facs="#z-L1"/><speaker>Mar.</speaker> <l>Horatio sayes tis but our fantasie,</l>
+        <l><lb facs="#z-L2"/>And wil not let beliefe take hold of him,<lb facs="#z-L3"/>in truth,</l>
+        <l><lb facs="#z-L4"/>Touching this dreaded sight twice seene by vs,</l>
+      </sp>
+      </body></text></TEI>
+      """#
+    let lines = TEIRenderer.pages(in: document)[0].lines
+    XCTAssertEqual(lines.map(\.text), [
+      "Mar. Horatio sayes tis but our fantasie,",
+      "And wil not let beliefe take hold of him,",
+      "in truth,",
+      "Touching this dreaded sight twice seene by vs,",
+    ])
+    // Page-mode block structure is unchanged: one <sp> block.
+    XCTAssertEqual(lines.map(\.opensBlock), [true, false, false, false])
+    // Reflow breaks at each new <l> (L2, L4) but flows L3 inside the same <l>.
+    XCTAssertEqual(lines.map(\.breaksReflow), [false, true, false, true])
+  }
 }
 
