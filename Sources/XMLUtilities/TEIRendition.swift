@@ -759,9 +759,6 @@ public enum TEIRendition {
     return written
   }
 
-  private static let renditionReplaceRegex = try! NSRegularExpression(pattern: #"(\brendition\s*=\s*(["']))([^"']*)(\2)"#)
-  private static let renditionValueRegex = try! NSRegularExpression(pattern: #"\brendition\s*=\s*(["'])([^"']*)\1"#)
-
   /// `markup` with each `rendition` pointer (`#id`) to an id of `renamed`
   /// naming its new id instead, modifying only opening/empty XML tags.
   static func renamingRenditionPointers(in markup: String, _ renamed: [String: String]) -> String {
@@ -773,10 +770,9 @@ public enum TEIRendition {
         continue
       }
       var tag = String(slice)
-      let matches = renditionReplaceRegex.matches(in: tag, range: NSRange(tag.startIndex..., in: tag))
-      guard !matches.isEmpty else { continue }
-      for match in matches.reversed() {
-        guard let range = Range(match.range(at: 3), in: tag) else { continue }
+      let ranges = TEIMarkup.attributeValueRanges(named: "rendition", in: tag)
+      guard !ranges.isEmpty else { continue }
+      for range in ranges.reversed() {
         let pointers = tag[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
           guard pointer.hasPrefix("#"), let to = renamed[String(pointer.dropFirst())] else { return String(pointer) }
           return "#" + to
@@ -836,8 +832,7 @@ public enum TEIRendition {
           continue
         }
         let tag = String(slice)
-        for match in renditionValueRegex.matches(in: tag, range: NSRange(tag.startIndex..., in: tag)) {
-          guard let range = Range(match.range(at: 2), in: tag) else { continue }
+        for range in TEIMarkup.attributeValueRanges(named: "rendition", in: tag) {
           let ids = tag[range].split(whereSeparator: \.isWhitespace).compactMap {
             $0.hasPrefix("#") ? String($0.dropFirst()) : nil
           }

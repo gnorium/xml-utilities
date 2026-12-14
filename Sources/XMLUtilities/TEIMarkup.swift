@@ -53,6 +53,48 @@
       attributes(in: tag[...])
     }
 
+    /// Ranges of the unquoted attribute values of every attribute named `name`
+    /// inside a single opening or self-closing XML tag (`<elem ...>`), scanned
+    /// quote-aware so cross-quote characters and substrings inside unrelated
+    /// attributes never interfere.
+    static func attributeValueRanges(named name: String, in tag: String) -> [Range<String.Index>] {
+      guard tag.hasPrefix("<"), !tag.hasPrefix("</"), !tag.hasPrefix("<!"), !tag.hasPrefix("<?") else {
+        return []
+      }
+      let utf8 = tag.utf8
+      var i = utf8.index(after: utf8.startIndex)
+      let end = utf8.endIndex
+      // Skip element name
+      while i < end && !isXMLSpace(utf8[i]) && utf8[i] != 0x2F && utf8[i] != 0x3E {
+        utf8.formIndex(after: &i)
+      }
+      var ranges: [Range<String.Index>] = []
+      while i < end {
+        while i < end && isAttributeKeyStop(utf8[i]) { utf8.formIndex(after: &i) }
+        guard i < end else { break }
+        let keyStart = i
+        while i < end && !isAttributeKeyStop(utf8[i]) { utf8.formIndex(after: &i) }
+        let keyEnd = i
+        while i < end && isXMLSpace(utf8[i]) { utf8.formIndex(after: &i) }
+        guard i < end, utf8[i] == 0x3D else { continue }
+        utf8.formIndex(after: &i)
+        while i < end && isXMLSpace(utf8[i]) { utf8.formIndex(after: &i) }
+        guard i < end else { break }
+        let quote = utf8[i]
+        guard quote == 0x22 || quote == 0x27 else { continue }
+        utf8.formIndex(after: &i)
+        let valueStart = i
+        while i < end && utf8[i] != quote { utf8.formIndex(after: &i) }
+        guard i < end else { break }
+        let valueEnd = i
+        utf8.formIndex(after: &i)
+        if tag[keyStart..<keyEnd] == name {
+          ranges.append(valueStart..<valueEnd)
+        }
+      }
+      return ranges
+    }
+
     private static func isXMLSpace(_ byte: UInt8) -> Bool {
       byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0C || byte == 0x0B
     }
@@ -363,6 +405,8 @@
       let commentClose: [UInt8] = [0x2D, 0x2D, 0x3E]
       let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]
       let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]
+      let piOpen: [UInt8] = [0x3C, 0x3F]
+      let piClose: [UInt8] = [0x3F, 0x3E]
 
       // Precompute last positions of `>`, `"`, `'` once in O(n) so malformed
       // unclosed `<` or unclosed quotes never trigger O(n^2) rescanning.
@@ -406,6 +450,18 @@
           let afterOpen = utf8.index(i, offsetBy: 9)
           if let closeAt = find(cdataClose, from: afterOpen) {
             let afterClose = utf8.index(closeAt, offsetBy: 3)
+            ranges.append(start..<afterClose)
+            i = afterClose
+            continue
+          }
+          if includeText { ranges.append(start..<end) }
+          i = end
+          break
+        }
+        if hasPrefix(piOpen, at: i) {
+          let afterOpen = utf8.index(i, offsetBy: 2)
+          if let closeAt = find(piClose, from: afterOpen) {
+            let afterClose = utf8.index(closeAt, offsetBy: 2)
             ranges.append(start..<afterClose)
             i = afterClose
             continue
@@ -503,6 +559,8 @@
       let commentClose: [UInt8] = [0x2D, 0x2D, 0x3E]
       let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]
       let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]
+      let piOpen: [UInt8] = [0x3C, 0x3F]
+      let piClose: [UInt8] = [0x3F, 0x3E]
 
       var lastClose: String.UTF8View.Index?
       var lastDoubleQuote: String.UTF8View.Index?
@@ -541,6 +599,15 @@
           if let closeAt = find(cdataClose, from: contentStart) {
             stack.last?.children.append(.text(String(markup[contentStart..<closeAt])))
             i = utf8.index(closeAt, offsetBy: 3)
+            continue
+          }
+          i = end
+          break
+        }
+        if hasPrefix(piOpen, at: i) {
+          let afterOpen = utf8.index(i, offsetBy: 2)
+          if let closeAt = find(piClose, from: afterOpen) {
+            i = utf8.index(closeAt, offsetBy: 2)
             continue
           }
           i = end

@@ -191,7 +191,7 @@
         for (line, bs) in baseOccurrences {
           guard let ts = targetOccurrences[line] else { continue }
           let score = bs.count + ts.count
-          if score < bestScore {
+          if score < bestScore || (score == bestScore && (bestLine == nil || line < bestLine!)) {
             bestScore = score
             bestLine = line
           }

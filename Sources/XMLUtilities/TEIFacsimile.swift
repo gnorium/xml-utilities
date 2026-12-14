@@ -647,7 +647,7 @@
           continue
         }
         let tag = String(slice)
-        for range in matches(of: facsPattern, in: tag, group: 3) {
+        for range in TEIMarkup.attributeValueRanges(named: "facs", in: tag) {
           for pointer in tag[range].split(whereSeparator: \.isWhitespace)
           where pointer.count > 1 && pointer.first == "#" {
             refs.append(String(pointer.dropFirst()))
@@ -858,12 +858,16 @@
       return (declaresTypeArea ? declaringTypeArea(laid) : laid, chosen)
     }
 
-    private static let layoutIDPattern = try! NSRegularExpression(pattern: #"(\sxml:id\s*=\s*(["']))([^"']+)(\2)"#)
-    private static let facsPattern = try! NSRegularExpression(pattern: #"(\sfacs\s*=\s*(["']))([^"']*)(\2)"#)
-
     /// The ids a text block's layout zones carry (its word zones'), in order.
     static func layoutIDs(in layout: String) -> [String] {
-      matches(of: layoutIDPattern, in: layout, group: 3).map { String(layout[$0]) }
+      var ids: [String] = []
+      for tagRange in TEIMarkup.tagRanges(in: layout) {
+        let tag = String(layout[tagRange])
+        for range in TEIMarkup.attributeValueRanges(named: "xml:id", in: tag) where !range.isEmpty {
+          ids.append(String(tag[range]))
+        }
+      }
+      return ids
     }
 
     /// A zone's id as a page laid at `place` (`p3-`) holds it in a
@@ -881,8 +885,16 @@
     /// A text block's layout zones with each id placed (`laying`, `placed`).
     static func renamingLayoutIDs(in layout: String, prefix: String, place: String) -> String {
       var renamed = layout
-      for range in matches(of: layoutIDPattern, in: renamed, group: 3).reversed() {
-        renamed.replaceSubrange(range, with: placed(String(renamed[range]), prefix: prefix, place: place))
+      for tagRange in TEIMarkup.tagRanges(in: renamed).reversed() {
+        var tag = String(renamed[tagRange])
+        let ranges = TEIMarkup.attributeValueRanges(named: "xml:id", in: tag)
+        guard !ranges.isEmpty else { continue }
+        var changed = false
+        for range in ranges.reversed() where !range.isEmpty {
+          tag.replaceSubrange(range, with: placed(String(tag[range]), prefix: prefix, place: place))
+          changed = true
+        }
+        if changed { renamed.replaceSubrange(tagRange, with: tag) }
       }
       return renamed
     }
@@ -898,7 +910,7 @@
           continue
         }
         var tag = String(slice)
-        let ranges = matches(of: facsPattern, in: tag, group: 3)
+        let ranges = TEIMarkup.attributeValueRanges(named: "facs", in: tag)
         guard !ranges.isEmpty else { continue }
         for range in ranges.reversed() {
           let pointers = tag[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in

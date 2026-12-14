@@ -303,6 +303,67 @@
               if !closed { return true }
               continue
             }
+            if i + 1 < bytes.count && bytes[i + 1] == 0x3F {  // '<?...?>' processing instruction
+              var j = i + 2
+              var closed = false
+              while j + 1 < bytes.count {
+                if bytes[j] == 0x3F && bytes[j + 1] == 0x3E {
+                  i = j + 2
+                  closed = true
+                  break
+                }
+                j += 1
+              }
+              if !closed { return true }
+              continue
+            }
+            if i + 8 < bytes.count && bytes[i + 1] == 0x21 {
+              // Skip `<!DOCTYPE ... [...]>` including internal subset brackets, quotes, and comments.
+              let upper = bytes[(i + 2)..<(i + 9)].map { ($0 >= 0x61 && $0 <= 0x7A) ? ($0 - 0x20) : $0 }
+              if upper == [0x44, 0x4F, 0x43, 0x54, 0x59, 0x50, 0x45] {
+                var j = i + 9
+                var bracketDepth = 0
+                var dtQuote: UInt8 = 0
+                var closed = false
+                while j < bytes.count {
+                  let ch = bytes[j]
+                  if dtQuote != 0 {
+                    if ch == dtQuote { dtQuote = 0 }
+                    j += 1
+                    continue
+                  }
+                  if ch == 0x22 || ch == 0x27 {
+                    dtQuote = ch
+                  } else if bracketDepth > 0 && ch == 0x3C && j + 3 < bytes.count
+                    && bytes[j + 1] == 0x21 && bytes[j + 2] == 0x2D && bytes[j + 3] == 0x2D
+                  {
+                    j += 4
+                    var cClosed = false
+                    while j + 2 < bytes.count {
+                      if bytes[j] == 0x2D && bytes[j + 1] == 0x2D && bytes[j + 2] == 0x3E {
+                        j += 3
+                        cClosed = true
+                        break
+                      }
+                      j += 1
+                    }
+                    if !cClosed { return true }
+                    continue
+                  } else if ch == 0x5B {
+                    bracketDepth += 1
+                  } else if ch == 0x5D && bracketDepth > 0 {
+                    bracketDepth -= 1
+                  } else if ch == 0x3E && bracketDepth == 0 {
+                    i = j + 1
+                    closed = true
+                    break
+                  }
+                  j += 1
+                }
+                if !closed { return true }
+                continue
+              }
+            }
             inTag = true
           }
           i += 1
