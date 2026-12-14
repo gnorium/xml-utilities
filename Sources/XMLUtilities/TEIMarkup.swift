@@ -206,7 +206,7 @@
       return result
     }
 
-    private enum DoctypeScan {
+    enum DoctypeScan {
       case notDoctype
       case closed(String.Index)
       case unclosed
@@ -215,7 +215,7 @@
     /// Advances past a `<!DOCTYPE ...>` declaration (including optional `[ ... ]` internal subset),
     /// distinguishing non-DOCTYPE starts from an unclosed DOCTYPE so malformed repeated
     /// `<!DOCTYPE [` never triggers O(n^2) rescanning.
-    private static func scanDoctype(in utf8: String.UTF8View, from start: String.Index) -> DoctypeScan {
+    static func scanDoctype(in utf8: String.UTF8View, from start: String.Index) -> DoctypeScan {
       let end = utf8.endIndex
       let prefix: [UInt8] = [0x3C, 0x21, 0x44, 0x4F, 0x43, 0x54, 0x59, 0x50, 0x45]  // <!DOCTYPE
       var p = start
@@ -270,6 +270,11 @@
         utf8.formIndex(after: &p)
       }
       return .unclosed
+    }
+
+    /// Scans a `<!DOCTYPE ...>` declaration starting at `start` in `text`.
+    static func scanDoctype(in text: String, from start: String.Index) -> DoctypeScan {
+      scanDoctype(in: text.utf8, from: start)
     }
 
     /// Returns the index immediately after a `<!DOCTYPE ...>` declaration

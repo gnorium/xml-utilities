@@ -710,10 +710,17 @@
           cursor = end
           continue
         }
-        if rest.hasPrefix("<!"), let afterDoctype = TEIMarkup.doctypeCloseIndex(in: markup, from: cursor) {
-          parent.children.append(PrettyNode(kind: .other, raw: String(markup[cursor..<afterDoctype])))
-          cursor = afterDoctype
-          continue
+        if rest.hasPrefix("<!") {
+          let scan = TEIMarkup.scanDoctype(in: markup, from: cursor)
+          if case .closed(let afterDoctype) = scan {
+            parent.children.append(PrettyNode(kind: .other, raw: String(markup[cursor..<afterDoctype])))
+            cursor = afterDoctype
+            continue
+          }
+          if case .unclosed = scan {
+            parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor...])))
+            break
+          }
         }
         // A tag runs to the first `>` outside a quoted value.
         var end = markup.index(after: cursor)

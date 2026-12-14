@@ -738,22 +738,14 @@ public enum TEIRendition {
     guard let start = written.firstIndex(of: "<"),
       let close = TEIMarkup.tagCloseIndex(in: written, from: start)
     else { return written }
-    let tag = String(written[start...close])
-    guard let regex = try? NSRegularExpression(pattern: #"\bxml:id\s*=\s*(?:"([^"]*)"|'([^']*)')"#) else {
-      return written
-    }
-    let nsTag = tag as NSString
+    var tag = String(written[start...close])
+    let ranges = TEIMarkup.attributeValueRanges(named: "xml:id", in: tag)
     let escapedNew = XMLFormatter.escapingAttribute(newID)
-    for match in regex.matches(in: tag, range: NSRange(location: 0, length: nsTag.length)) {
-      let valueRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
-      guard valueRange.location != NSNotFound else { continue }
-      let rawValue = nsTag.substring(with: valueRange)
-      if XMLFormatter.decodingEntities(rawValue) == oldID,
-        let fullRange = Range(match.range, in: tag)
-      {
-        var replaced = tag
-        replaced.replaceSubrange(fullRange, with: "xml:id=\"\(escapedNew)\"")
-        return String(written[..<start]) + replaced + String(written[written.index(after: close)...])
+    for valueRange in ranges {
+      let rawValue = String(tag[valueRange])
+      if XMLFormatter.decodingEntities(rawValue) == oldID {
+        tag.replaceSubrange(valueRange, with: escapedNew)
+        return String(written[..<start]) + tag + String(written[written.index(after: close)...])
       }
     }
     return written
