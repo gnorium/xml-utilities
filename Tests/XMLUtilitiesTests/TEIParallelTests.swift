@@ -130,4 +130,22 @@ final class TEIParallelTests: XCTestCase {
     let broken = translation.replacingOccurrences(of: ##"corresp="#p1.e2""##, with: ##"corresp="#p1.e4""##)
     XCTAssertFalse(TEIParallel.check(translation: broken, of: source).isEmpty)
   }
+
+  func testCollidingTrailingIIIFSegmentsProduceUniqueCorrespPointers() throws {
+    let colliding = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>\
+      <pb n="1" facs="https://example.org/iiif/itemA/canvas/full/max/0/default.jpg"/><p>First.</p>\
+      <pb n="2" facs="https://example.org/iiif/itemB/canvas/full/max/0/default.jpg"/><p>Second.</p>\
+      </body></text></TEI>
+      """
+    let parallel = TEIParallel(source: colliding)
+    XCTAssertEqual(parallel.pages.count, 2)
+    XCTAssertNotEqual(parallel.pages[0].segments[0].pointer, parallel.pages[1].segments[0].pointer)
+    let p0 = try parallel.translatedPage(0, texts: ["s1": "One."])
+    let p1 = try parallel.translatedPage(1, texts: ["s1": "Two."])
+    let translation = parallel.document(
+      pages: [p0, p1], title: "t",
+      responsibility: .init(language: "en", languageName: "English", translator: "t", model: "m", source: "s"))
+    XCTAssertEqual(TEIParallel.check(translation: translation, of: colliding), [])
+  }
 }
