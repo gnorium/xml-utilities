@@ -298,6 +298,7 @@
         placed.columnRend = line.columnRend
         placed.part = line.part
         placed.zone = line.zone
+        placed.gapZone = line.gapZone
         placed.hang = line.hang
         placed.breaksReflow = line.breaksReflow
         return placed
@@ -473,6 +474,11 @@
     /// the scan has the line, on its surface. Nil where its break names
     /// none, and for every line not opened by one (a figure, a rule).
     public internal(set) var zone: TEIZone?
+    /// The scan zone of a gap-only line (`<lb facs="#…"/><gap/>` with no inked
+    /// text sharing that line break): kept apart from `zone` so placement,
+    /// dropped-initial checks, and reflow break logic never treat a gap as an
+    /// inked line, while the structure overlay can suppress its scan row.
+    public internal(set) var gapZone: TEIZone?
     /// Whether Reflow keeps a line break before this line within its block:
     /// true for a deliberate break (a verse line `<l>`, speech `<sp>`, or
     /// stage direction `<stage>` inside a measured block, or a line inside a
@@ -1958,11 +1964,15 @@
               flush()
               let reason = element.attribute("reason")
               // The setting it stands in (a running head that is all gap is set where the head is: Hamlet
-              // Q1's worn heads, user 2026-10-28, drawn at the measure's left).
-              append(
-                .init(
-                  kind: .gap(reason: reason), text: reason.isEmpty ? "gap" : reason, rend: rend,
-                  element: words?.index(of: element)))
+              // Q1's worn heads, user 2026-10-28, drawn at the measure's left). Keep `breakZone` on the
+              // gap line (leaving `breakZone` intact in case text follows on the same line) so gap-only
+              // lines carry their scan zone for the structure overlay to ignore (mirroring Python's
+              // `structure_check._gap_only_zones`).
+              var gapLine = TEILine(
+                kind: .gap(reason: reason), text: reason.isEmpty ? "gap" : reason, rend: rend,
+                element: words?.index(of: element))
+              gapLine.gapZone = breakZone
+              append(gapLine)
             case "milestone" where element.attribute("unit") == "document":
               flush()
               append(.init(kind: .documentBoundary, text: ""))
@@ -2210,6 +2220,16 @@
       walk(owner)
       flush()
       closeAtBreak()
+      // Only gap-only lines keep their scan zone; a line that holds both a gap and transcribed text
+      // renders ink and must still pair with its scan row in the structure overlay.
+      let inkedZones = lines.compactMap(\.zone)
+      if !inkedZones.isEmpty {
+        for index in lines.indices {
+          if let z = lines[index].gapZone, inkedZones.contains(z) {
+            lines[index].gapZone = nil
+          }
+        }
+      }
       return lines
     }
 
