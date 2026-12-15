@@ -193,19 +193,26 @@
         pointers[index] = Self.pointer(tokens[index], or: "e\(count)")
       }
       var seenPageNames: [String: Int] = [:]
+      var usedPageNames: Set<String> = []
       for (position, page) in pages.enumerated() {
         // A document without pages points as it counts, from its first
         // element. Disambiguate pages whose trailing IIIF segment collides
-        // (e.g. `.../itemA/canvas` and `.../itemB/canvas`) so `@corresp`
-        // pointers remain unique across the document.
+        // (e.g. `.../itemA/canvas`, `.../itemB/canvas`, `.../itemC/canvas-2`)
+        // so `@corresp` pointers remain unique across the document.
         let name: String?
         if page.pageBreak == nil {
           name = nil
         } else {
           let base = Self.pageName(page.facsimileURL, position: position)
-          let seen = seenPageNames[base, default: 0] + 1
+          var seen = seenPageNames[base, default: 0] + 1
+          var candidate = seen == 1 ? base : "\(base)-\(seen)"
+          while usedPageNames.contains(candidate) {
+            seen += 1
+            candidate = "\(base)-\(seen)"
+          }
           seenPageNames[base] = seen
-          name = seen == 1 ? base : "\(base)-\(seen)"
+          usedPageNames.insert(candidate)
+          name = candidate
         }
         count = 0
         let indices = (page.pageBreak.map { [$0] } ?? []) + Array(page.tokens)
