@@ -689,27 +689,6 @@
   }
 
   extension TEIRenderer {
-    /// A text-only quote can name the exact scalars it selected in the
-    /// submitted sentence, without an anchor into a saved transcription.
-    /// Let the projection handle paragraph boundaries and XML escapes.
-    /// Never relocate a selection by looking for a similar word.
-    public static func submittedHighlights(
-      in page: TEIPage, sentences: [(text: String, selections: [Range<Int>])]
-    ) -> [TEIHighlight] {
-      let projection = TEIProjection.of(markup: page.markup)
-      guard projection.sentences.count == sentences.count else { return [] }
-      var marks: [TEIHighlight] = []
-      for (sentence, submitted) in zip(projection.sentences, sentences) {
-        let line = sentence.range
-        guard projection.scalars[line].elementsEqual(submitted.text.unicodeScalars) else { continue }
-        marks.append(.init(line, kind: .sentence))
-        for span in submitted.selections where span.lowerBound >= 0 && span.upperBound <= line.count && !span.isEmpty {
-          marks.append(.init((line.lowerBound + span.lowerBound)..<(line.lowerBound + span.upperBound), kind: .title))
-        }
-      }
-      return marks
-    }
-
     /// A page's words as a quote's anchor counts them
     /// (`tei-line-word-v5`), in reading order: each its place, its surface
     /// as written on this page and what its `<w>` says of it. A word broken
