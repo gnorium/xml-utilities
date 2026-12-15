@@ -149,6 +149,9 @@
     private(set) var size = 0
     private(set) var sentences: [Sentence] = []
     private(set) var words: [Word] = []
+    /// A named part of a printed word is selectable without taking a
+    /// separate word number. Its range counts the same scalars as the word.
+    private(set) var morphemes: [String: Range<Int>] = [:]
     /// Each `<formula>`'s span: its text is its symbols, one space between
     /// two (gnorium-python `Projection.formulas`).
     private(set) var formulas: [Range<Int>] = []
@@ -304,9 +307,18 @@
           zones: element.attribute("facs").split(whereSeparator: \.isWhitespace).filter { $0.hasPrefix("#") }
             .map { String($0.dropFirst()) }, id: element.attribute("xml:id"))
         if element.name == "w" {
-          // An <m> or <pc> inside this <w> is part of it (gnorium-python `diplomatic_text`).
-          words.removeAll { $0.element == "m" && word.range.contains($0.range.lowerBound) }
-          marks.removeAll { word.range.contains($0.range.lowerBound) }
+          // Descendants close immediately before their word. Take just
+          // those parts, without walking every preceding word on the page.
+          while let part = words.last, part.element == "m", word.range.contains(part.range.lowerBound) {
+            words.removeLast()
+            if !part.id.isEmpty {
+              // An ambiguous ID must never resolve to an arbitrary occurrence.
+              morphemes[part.id] = morphemes[part.id] == nil ? part.range : 0..<0
+            }
+          }
+          while let mark = marks.last, word.range.contains(mark.range.lowerBound) {
+            marks.removeLast()
+          }
         }
         words.append(word)
       }
@@ -606,11 +618,15 @@
     public let line: Int
     public let word: Int
     public let surface: String
+    /// An explicit <m> inside the word. The surface and word number
+    /// still name its containing word, whose zones locate it on the scan.
+    public let morphemeID: String?
 
-    public init(line: Int, word: Int, surface: String) {
+    public init(line: Int, word: Int, surface: String, morphemeID: String? = nil) {
       self.line = line
       self.word = word
       self.surface = surface
+      self.morphemeID = morphemeID
     }
   }
 
@@ -689,6 +705,42 @@
   }
 
   extension TEIRenderer {
+    /// Resolve the IDs in a filed quote in order. An <m> may be cited
+    /// alone or inside a <w>. Only the former has its own word number.
+    public static func quoteSpans(of ids: [String], on page: TEIPage) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
+      guard !ids.isEmpty else { return nil }
+      let projection = TEIProjection.of(markup: page.markup)
+      let units = projection.units
+      func position(_ unit: TEIProjection.Unit, part: String? = nil) -> TEIWordPosition {
+        .init(line: unit.line, word: unit.number, surface: unit.surface, morphemeID: part)
+      }
+      func member(_ place: TEIWordPlace) -> TEIProjection.Unit? {
+        units.first { $0.line == place.line && $0.number == place.word }
+      }
+      lazy var phrases = Self.phrases(of: page)
+      var spans: [(start: TEIWordPosition, end: TEIWordPosition)] = []
+      for id in ids {
+        guard !id.isEmpty else { return nil }
+        if let part = projection.morphemes[id] {
+          guard !part.isEmpty, let word = units.first(where: { $0.range.contains(part.lowerBound) }),
+            word.element == "w", part.upperBound <= word.range.upperBound
+          else { return nil }
+          let at = position(word, part: id)
+          spans.append((at, at))
+        } else if let unit = units.first(where: { ($0.id.isEmpty ? $0.zones.first : $0.id) == id }) {
+          let at = position(unit)
+          spans.append((at, at))
+        } else if let phrase = phrases.first(where: { $0.id == id }),
+          let first = phrase.words.first.flatMap(member), let last = phrase.words.last.flatMap(member)
+        {
+          spans.append((position(first), position(last)))
+        } else {
+          return nil
+        }
+      }
+      return spans
+    }
+
     /// A page's words as a quote's anchor counts them
     /// (`tei-line-word-v5`), in reading order: each its place, its surface
     /// as written on this page and what its `<w>` says of it. A word broken
@@ -810,11 +862,16 @@
         return fresh
       }
       let projection = projected(at)
+      let units = projection.units
+      if start.morphemeID != nil || end.morphemeID != nil {
+        guard start == end, endFrameID == nil || endFrameID == frameID else { return nil }
+      }
       // Each word's whole surface: a word broken over the page break is its
       // parts on the pages it runs over.
       func located(_ position: TEIWordPosition, on index: Int) -> TEIProjection.Unit? {
+        let onPage = index == at ? units : projected(index).units
         guard
-          let unit = projected(index).units.first(where: { $0.line == position.line && $0.number == position.word })
+          let unit = onPage.first(where: { $0.line == position.line && $0.number == position.word })
         else { return nil }
         var surface = unit.surface
         if unit.runsOn {
@@ -855,7 +912,15 @@
       func located(_ position: TEIWordPosition) -> TEIProjection.Unit? { located(position, on: at) }
       guard let first = located(start), let last = located(end), first.range.lowerBound < last.range.upperBound
       else { return nil }
-      let title = first.range.lowerBound..<last.range.upperBound
+      let title: Range<Int>
+      if let id = start.morphemeID {
+        guard let part = projection.morphemes[id], !part.isEmpty, first.element == "w",
+          first.range.contains(part.lowerBound), part.upperBound <= first.range.upperBound
+        else { return nil }
+        title = part
+      } else {
+        title = first.range.lowerBound..<last.range.upperBound
+      }
       var highlights: [String: [TEIHighlight]] = [:]
       func ordered(_ index: Int) -> [TEIProjection.Sentence] {
         projected(index).sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }

@@ -6,6 +6,45 @@ import XMLUtilities
 /// counts a page. The offsets below are gnorium-python's `diplomatic_text`
 /// of the same pages.
 final class TEIQuoteTests: XCTestCase {
+  func testNamedMorphemesKeepTheirPrintedLettersAndTheParentsWordNumber() throws {
+    let xml = """
+      <TEI><text><body><pb n="p. 5" facs="a/full/max/0/default.jpg"/><p><s>\
+      <w xml:id="word" facs="#z"><choice><orig><m xml:id="stem">herald</m><m xml:id="suffix">rie</m></orig>\
+      <reg><m xml:id="normal">heraldry</m></reg></choice></w> <w xml:id="after">after</w>.</s></p></body></text></TEI>
+      """
+    let pages = TEIRenderer.pages(in: xml)
+    let page = try XCTUnwrap(pages.first)
+    let words = TEIRenderer.words(of: page)
+    XCTAssertEqual(words.prefix(2).map(\.surface), ["heraldrie", "after"])
+    XCTAssertEqual(words.first?.zones, ["z"])
+    XCTAssertEqual(words[1].place.word, 2)
+    let spans = try XCTUnwrap(TEIRenderer.quoteSpans(of: ["stem", "suffix", "word"], on: page))
+    XCTAssertEqual(spans.map(\.start.word), [1, 1, 1])
+    XCTAssertEqual(spans.map(\.start.morphemeID), ["stem", "suffix", nil])
+    for (span, range) in zip(spans, [0..<6, 6..<9, 0..<9]) {
+      let marks = try XCTUnwrap(TEIRenderer.quote(in: pages, frameID: "a", start: span.start, end: span.end)?["a"])
+      XCTAssertEqual(marks.filter { $0.kind == .title }.map(\.range), [range])
+      XCTAssertEqual(marks.filter { $0.kind == .sentence }.map(\.range), [0..<16])
+    }
+    XCTAssertNil(TEIRenderer.quoteSpans(of: ["normal"], on: page))
+    XCTAssertNil(TEIRenderer.quote(in: pages, frameID: "a", start: spans[0].start, end: spans[1].end))
+    let wrong = TEIWordPosition(line: 1, word: 2, surface: "after", morphemeID: "suffix")
+    XCTAssertNil(TEIRenderer.quote(in: pages, frameID: "a", start: wrong, end: wrong))
+  }
+
+  func testNamedPartsUseScalarOffsetsAndRejectAmbiguousIDs() throws {
+    let xml = """
+      <TEI><text><body><pb facs="a/full/max/0/default.jpg"/><p><s><w xml:id="word">\
+      <m xml:id="x">e\u{301}</m><m xml:id="y">e\u{301}</m></w></s></p></body></text></TEI>
+      """
+    let pages = TEIRenderer.pages(in: xml)
+    let span = try XCTUnwrap(TEIRenderer.quoteSpans(of: ["y"], on: pages[0])?.first)
+    let marks = try XCTUnwrap(TEIRenderer.quote(in: pages, frameID: "a", start: span.start, end: span.end)?["a"])
+    XCTAssertEqual(marks.first { $0.kind == .title }?.range, 2..<4)
+    let duplicate = xml.replacingOccurrences(of: "xml:id=\"y\"", with: "xml:id=\"x\"")
+    XCTAssertNil(TEIRenderer.quoteSpans(of: ["x"], on: TEIRenderer.pages(in: duplicate)[0]))
+  }
+
   let document = """
     <TEI><text><body>\
     <pb n="1" facs="https://example.org/iiif/p0/full/1300,/0/default.jpg"/><p><s>Before.</s></p>\
