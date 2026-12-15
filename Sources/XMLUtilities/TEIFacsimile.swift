@@ -114,6 +114,7 @@
     public let layout: String
     /// Its `<surface>`'s `@rendition` (`#ground-…`; "" where none).
     public let surfaceRendition: String
+    private let leaf: Leaf?
 
     public init(
       id: String, points: [Double], surfaceULX: Double = 0, surfaceULY: Double = 0, surfaceLRX: Double = 1000,
@@ -133,6 +134,7 @@
       self.body = body
       self.derived = derived
       self.layout = layout
+      self.leaf = Leaf(in: layout)
       self.surfaceRendition = surfaceRendition
     }
 
@@ -235,53 +237,58 @@
       return nil
     }
 
-    /// The leaf's box on the scan in its pixels (its zone, `type="leaf"`):
-    /// left, top, right, bottom; nil where it keeps none.
+    /// Parse the immutable layout once. A volume reuses the same bounds
+    /// for its median paper size, margins, side, and every rendered layer.
+    private struct Leaf: Sendable, Equatable {
+      let left: Double
+      let right: Double
+      let top: Double
+      let bottom: Double
+
+      private static let pattern = try! NSRegularExpression(pattern: #"<zone\b[^>]*\btype=(["'])leaf\1[^>]*/>"#)
+
+      init?(in layout: String) {
+        guard !layout.isEmpty,
+          let match = Self.pattern.firstMatch(in: layout, range: NSRange(layout.startIndex..., in: layout)),
+          let range = Range(match.range, in: layout)
+        else { return nil }
+        let points = XMLFormatter.attribute("points", in: String(layout[range])).split(whereSeparator: \.isWhitespace)
+          .map { $0.split(separator: ",").compactMap(TEIFacsimile.finiteDouble) }.filter { $0.count == 2 }
+        guard let first = points.first else { return nil }
+        var loX = first[0], hiX = first[0], loY = first[1], hiY = first[1]
+        for point in points.dropFirst() {
+          loX = min(loX, point[0]); hiX = max(hiX, point[0])
+          loY = min(loY, point[1]); hiY = max(hiY, point[1])
+        }
+        left = loX; right = hiX; top = loY; bottom = hiY
+      }
+    }
+
+    /// The leaf's box on the scan in its pixels (its zone, type="leaf").
     var leafBox: (left: Double, top: Double, right: Double, bottom: Double)? {
-      guard let range = layout.range(of: #"<zone\b[^>]*\btype=(["'])leaf\1[^>]*/>"#, options: .regularExpression),
+      guard let leaf, leaf.right > leaf.left, leaf.bottom > leaf.top,
         surfaceLRX > surfaceULX, surfaceLRY > surfaceULY
-      else { return nil }
-      let points = XMLFormatter.attribute("points", in: String(layout[range])).split(whereSeparator: \.isWhitespace)
-        .map { $0.split(separator: ",").compactMap(TEIFacsimile.finiteDouble) }.filter { $0.count == 2 }
-      guard let left = points.map({ $0[0] }).min(), let right = points.map({ $0[0] }).max(),
-        let top = points.map({ $0[1] }).min(), let bottom = points.map({ $0[1] }).max(), right > left, bottom > top
       else { return nil }
       func x(_ value: Double) -> Double { (value - surfaceULX) / (surfaceLRX - surfaceULX) * frameWidth }
       func y(_ value: Double) -> Double { (value - surfaceULY) / (surfaceLRY - surfaceULY) * frameHeight }
-      return (x(left), y(top), x(right), y(bottom))
+      return (x(leaf.left), y(leaf.top), x(leaf.right), y(leaf.bottom))
     }
 
     /// The leaf's width on the scan, in its pixels: its zone (`type="leaf"`,
     /// gnorium-python `facsimile.LEAF`) kept with the scan's structure
     /// (`layout`). The whole scan where it keeps none, as the measuring
     /// takes a scan whose leaf it found no edge of (`layout_measure.leaf_box`).
-    public var paperWidth: Double { paperSize.width }
-
-    /// The leaf's height on the scan, as `paperWidth` its width: the whole
-    /// scan's where it keeps no leaf.
-    public var paperHeight: Double { paperSize.height }
-
-    /// The leaf's size on the scan (`paperWidth`, `paperHeight`), each
-    /// extent the whole scan's where its zone gives none.
-    private var paperSize: (width: Double, height: Double) {
-      guard let range = layout.range(of: #"<zone\b[^>]*\btype=(["'])leaf\1[^>]*/>"#, options: .regularExpression) else {
-        return (frameWidth, frameHeight)
-      }
-      let points = XMLFormatter.attribute("points", in: String(layout[range])).split(whereSeparator: \.isWhitespace)
-        .map { $0.split(separator: ",").compactMap(TEIFacsimile.finiteDouble) }.filter { $0.count == 2 }
-      func extent(_ axis: Int, from low: Double, to high: Double, scan: Double) -> Double {
-        let values = points.map { $0[axis] }
-        guard high > low, let first = values.min(), let last = values.max(), last > first else { return scan }
-        return (last - first) / (high - low) * scan
-      }
-      return (
-        extent(0, from: surfaceULX, to: surfaceLRX, scan: frameWidth),
-        extent(1, from: surfaceULY, to: surfaceLRY, scan: frameHeight)
-      )
+    public var paperWidth: Double {
+      guard let leaf, surfaceLRX > surfaceULX, leaf.right > leaf.left else { return frameWidth }
+      return (leaf.right - leaf.left) / (surfaceLRX - surfaceULX) * frameWidth
     }
 
-    /// Its zone's style, as written: its type, `font-size` in the scan's
-    /// pixels; "" where it was not measured.
+    /// Fall back independently for each axis when a leaf has no extent.
+    public var paperHeight: Double {
+      guard let leaf, surfaceLRY > surfaceULY, leaf.bottom > leaf.top else { return frameHeight }
+      return (leaf.bottom - leaf.top) / (surfaceLRY - surfaceULY) * frameHeight
+    }
+
     var style: String {
       body > 0 ? "font-size:" + TEIRendition.Length(value: body, unit: "px").text : ""
     }
@@ -316,7 +323,7 @@
     }
 
     private static let blockPattern = try! NSRegularExpression(
-      pattern: #"\s*<facsimile\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?<!/)>[\s\S]*?</facsimile>"#)
+      pattern: #"<facsimile\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?<!/)>[\s\S]*?</facsimile>"#)
     private static let surfacePattern = try! NSRegularExpression(
       pattern: #"<surface\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?<!/)>[\s\S]*?</surface>"#)
     private static let zoneIDPattern = try! NSRegularExpression(
@@ -324,8 +331,9 @@
 
     /// The facsimile blocks of a document, as written ("" where it has none).
     public static func blocks(in xml: String) -> String {
-      matches(of: blockPattern, in: xml).map { String(xml[$0]).trimmingCharacters(in: .whitespacesAndNewlines) }
-        .joined()
+      // Starting at the tag avoids rescanning every suffix of a long run of
+      // whitespace before the next tag. Exterior indentation is never copied.
+      matches(of: blockPattern, in: xml).map { xml[$0] }.joined()
     }
 
     /// Every box zone the markup's surfaces hold, in surface order. A zone of
@@ -611,10 +619,10 @@
         return document
       }
       var declared = document
-      if let old = declared.range(of: #"\s*<rendition\b[^>]*xml:id="text-block"[^>]*>[^<]*</rendition>"#, options: .regularExpression) {
+      if let old = declared.range(of: #"(?<!\s)\s*<rendition\b[^>]*xml:id="text-block"[^>]*>[^<]*</rendition>"#, options: .regularExpression) {
         declared.removeSubrange(old)
       }
-      if let emptied = declared.range(of: #"\s*<tagsDecl>\s*</tagsDecl>"#, options: .regularExpression) {
+      if let emptied = declared.range(of: #"(?<!\s)\s*<tagsDecl>\s*</tagsDecl>"#, options: .regularExpression) {
         declared.removeSubrange(emptied)
       }
       guard let typeArea = workTypeArea(in: declared) else { return declared }
@@ -640,8 +648,12 @@
     /// scan), and a pointer to anything but a zone of the document (a page
     /// break's image address) is none.
     public static func references(in markup: String) -> [String] {
+      references(in: markup, tags: TEIMarkup.tagRanges(in: markup))
+    }
+
+    static func references(in markup: String, tags: [Range<String.Index>]) -> [String] {
       var refs: [String] = []
-      for tagRange in TEIMarkup.tagRanges(in: markup) {
+      for tagRange in tags {
         let slice = markup[tagRange]
         guard slice.hasPrefix("<"), !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?") else {
           continue
@@ -845,7 +857,7 @@
       if let open = laid.range(of: "<facsimile"), let close = laid.range(of: "</facsimile>", range: open.upperBound..<laid.endIndex) {
         laid.insert(contentsOf: surfaces, at: close.lowerBound)
         if surfaces.isEmpty,
-          let emptied = laid.range(of: #"\s*<facsimile\b[^>]*>\s*</facsimile>"#, options: .regularExpression)
+          let emptied = laid.range(of: #"(?<!\s)\s*<facsimile\b[^>]*>\s*</facsimile>"#, options: .regularExpression)
         {
           laid.removeSubrange(emptied)
         }
@@ -1038,7 +1050,7 @@
       }
       guard let range, written[range] == from else { return nil }
       written.replaceSubrange(range, with: to)
-      if let emptied = written.range(of: #"\s*<facsimile\b[^>]*>\s*</facsimile>"#, options: .regularExpression) {
+      if let emptied = written.range(of: #"(?<!\s)\s*<facsimile\b[^>]*>\s*</facsimile>"#, options: .regularExpression) {
         written.removeSubrange(emptied)
       }
       return written

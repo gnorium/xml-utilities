@@ -27,7 +27,10 @@ final class TEIEncodingTests: XCTestCase {
       words.map(\.surface), ["12", "Iohn", "yͤ", "wor", "teh", "1611", "."],
       "what is supplied is not on the surface")
 
+    let batch = TEIRenderer.encodings(of: page, at: [words[1].place, words[2].place, .init(line: 99, word: 1)])
+    XCTAssertEqual(batch.count, 2)
     let john = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[1].place))
+    XCTAssertEqual(batch[words[1].place], john)
     XCTAssertEqual(john.map(\.element), ["p", "s", "persName", "w"])
     XCTAssertEqual(john.first { $0.element == "persName" }?.attribute("ref"), "https://viaf.org/viaf/1")
     XCTAssertEqual(john.first { $0.element == "persName" }?.relation, .around)
@@ -35,6 +38,7 @@ final class TEIEncodingTests: XCTestCase {
     XCTAssertEqual(john.first { $0.element == "p" }?.text, "", "a block's text is not the gloss's")
 
     let the = try XCTUnwrap(TEIRenderer.encoding(of: page, at: words[2].place))
+    XCTAssertEqual(batch[words[2].place], the)
     XCTAssertEqual(the.filter { $0.relation == .within }.map(\.element), ["choice", "abbr", "expan"])
     XCTAssertEqual(the.first { $0.element == "expan" }?.text, "the")
 

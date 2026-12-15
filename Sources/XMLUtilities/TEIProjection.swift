@@ -689,6 +689,27 @@
   }
 
   extension TEIRenderer {
+    /// A text-only quote can name the exact scalars it selected in the
+    /// submitted sentence, without an anchor into a saved transcription.
+    /// Let the projection handle paragraph boundaries and XML escapes.
+    /// Never relocate a selection by looking for a similar word.
+    public static func submittedHighlights(
+      in page: TEIPage, sentences: [(text: String, selections: [Range<Int>])]
+    ) -> [TEIHighlight] {
+      let projection = TEIProjection.of(markup: page.markup)
+      guard projection.sentences.count == sentences.count else { return [] }
+      var marks: [TEIHighlight] = []
+      for (sentence, submitted) in zip(projection.sentences, sentences) {
+        let line = sentence.range
+        guard projection.scalars[line].elementsEqual(submitted.text.unicodeScalars) else { continue }
+        marks.append(.init(line, kind: .sentence))
+        for span in submitted.selections where span.lowerBound >= 0 && span.upperBound <= line.count && !span.isEmpty {
+          marks.append(.init((line.lowerBound + span.lowerBound)..<(line.lowerBound + span.upperBound), kind: .title))
+        }
+      }
+      return marks
+    }
+
     /// A page's words as a quote's anchor counts them
     /// (`tei-line-word-v5`), in reading order: each its place, its surface
     /// as written on this page and what its `<w>` says of it. A word broken
@@ -800,18 +821,26 @@
     ) -> [String: [TEIHighlight]]? {
       let ids = pages.map { serviceID(ofFacsimile: $0.facsimileURL) }
       guard let at = ids.firstIndex(of: frameID) else { return nil }
-      let projections = pages.map { TEIProjection.of(markup: $0.markup) }
-      let projection = projections[at]
+      // A quote normally needs only its own leaf. A broken word or an
+      // explicitly continued sentence can take us beyond its two neighbours.
+      var projections: [Int: TEIProjection] = [:]
+      func projected(_ index: Int) -> TEIProjection {
+        if let cached = projections[index] { return cached }
+        let fresh = TEIProjection.of(markup: pages[index].markup)
+        projections[index] = fresh
+        return fresh
+      }
+      let projection = projected(at)
       // Each word's whole surface: a word broken over the page break is its
       // parts on the pages it runs over.
       func located(_ position: TEIWordPosition, on index: Int) -> TEIProjection.Unit? {
         guard
-          let unit = projections[index].units.first(where: { $0.line == position.line && $0.number == position.word })
+          let unit = projected(index).units.first(where: { $0.line == position.line && $0.number == position.word })
         else { return nil }
         var surface = unit.surface
         if unit.runsOn {
-          for following in projections.dropFirst(index + 1) {
-            let continuation = following.leadingContinuation
+          for following in pages.indices.dropFirst(index + 1) {
+            let continuation = projected(following).leadingContinuation
             surface += continuation.text
             if continuation.ends { break }
           }
@@ -823,7 +852,7 @@
         guard at + 1 < ids.count, ids[at + 1] == endFrameID, let first = located(start, on: at),
           let last = located(end, on: at + 1)
         else { return nil }
-        let next = projections[at + 1]
+        let next = projected(at + 1)
         // Each page's part of the sentence and of the words: the first
         // page from the first word on, the next up to the last.
         func sentence(_ page: TEIProjection, holding offset: Int) -> Range<Int>? {
@@ -848,36 +877,41 @@
       guard let first = located(start), let last = located(end), first.range.lowerBound < last.range.upperBound
       else { return nil }
       let title = first.range.lowerBound..<last.range.upperBound
-      // Every sentence of the pages in reading order, page by page.
-      var sequence: [(page: Int, sentence: TEIProjection.Sentence)] = []
-      for (index, page) in projections.enumerated() {
-        sequence += page.sentences
-          .sorted { $0.range.lowerBound < $1.range.lowerBound }
-          .map { (index, $0) }
-      }
       var highlights: [String: [TEIHighlight]] = [:]
-      let own = sequence.indices
-        .filter { i in
-          sequence[i].page == at && sequence[i].sentence.range.lowerBound <= title.lowerBound
-            && title.upperBound <= sequence[i].sentence.range.upperBound
-        }
-        .min { sequence[$0].sentence.range.count < sequence[$1].sentence.range.count }
-      if let own {
+      func ordered(_ index: Int) -> [TEIProjection.Sentence] {
+        projected(index).sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
+      }
+      let here = ordered(at)
+      if let own = here.indices.filter({ i in
+        here[i].range.lowerBound <= title.lowerBound && title.upperBound <= here[i].range.upperBound
+      }).min(by: { here[$0].range.count < here[$1].range.count }) {
         var low = own
         var high = own
         let continued = ["M", "F"]
         let continuing = ["I", "M"]
-        if ["I", "M", "F"].contains(sequence[own].sentence.part) {
-          while continued.contains(sequence[low].sentence.part), low > 0,
-            continuing.contains(sequence[low - 1].sentence.part)
-          {
-            low -= 1
+        var sequence = here.map { (page: at, sentence: $0) }
+        var before = at
+        while continued.contains(sequence[low].sentence.part) {
+          if low == 0 {
+            while low == 0 && before > 0 {
+              before -= 1
+              let earlier = ordered(before).map { (page: before, sentence: $0) }
+              sequence.insert(contentsOf: earlier, at: 0)
+              low += earlier.count
+              high += earlier.count
+            }
           }
-          while continuing.contains(sequence[high].sentence.part), high + 1 < sequence.count,
-            continued.contains(sequence[high + 1].sentence.part)
-          {
-            high += 1
+          guard low > 0, continuing.contains(sequence[low - 1].sentence.part) else { break }
+          low -= 1
+        }
+        var after = at
+        while continuing.contains(sequence[high].sentence.part) {
+          while high + 1 == sequence.count && after + 1 < pages.count {
+            after += 1
+            sequence += ordered(after).map { (page: after, sentence: $0) }
           }
+          guard high + 1 < sequence.count, continued.contains(sequence[high + 1].sentence.part) else { break }
+          high += 1
         }
         for entry in sequence[low...high] {
           highlights[ids[entry.page], default: []].append(.init(entry.sentence.range, kind: .sentence))
@@ -896,17 +930,19 @@
     /// The words a quote reads, in reading order (user, 2026-10-09):
     /// each page's words (`words(of:)`) that its sentence highlight
     /// (`quote`) covers, by the page they start on. Empty where the
-    /// anchor no longer reads.
+    /// anchor no longer reads. The gloss title follows the word marks,
+    /// even when the anchor predates explicit forms.
     public static func quoteWords(
       in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition, endFrameID: String? = nil
-    ) -> [(frameID: String, word: TEIWord)] {
+    ) -> [(frameID: String, word: TEIWord, isTitle: Bool)] {
       guard let highlights = quote(in: pages, frameID: frameID, start: start, end: end, endFrameID: endFrameID)
       else { return [] }
-      var found: [(frameID: String, word: TEIWord)] = []
+      var found: [(frameID: String, word: TEIWord, isTitle: Bool)] = []
       for page in pages {
         let id = serviceID(ofFacsimile: page.facsimileURL)
         let sentences = (highlights[id] ?? []).filter { $0.kind == .sentence }.map(\.range)
         guard !sentences.isEmpty else { continue }
+        let titles = (highlights[id] ?? []).filter { $0.kind == .title }.map(\.range)
         for unit in TEIProjection.of(markup: page.markup).units
         where sentences.contains(where: { $0.overlaps(unit.range) }) {
           found.append(
@@ -915,7 +951,8 @@
               TEIWord(
                 place: .init(line: unit.line, word: unit.number), surface: unit.surface, element: unit.element,
                 lemma: unit.lemma, morphology: unit.msd, language: unit.language, wordClass: unit.wordClass,
-                zones: unit.zones, id: unit.id)
+                zones: unit.zones, id: unit.id),
+              titles.contains { $0.overlaps(unit.range) }
             ))
         }
       }

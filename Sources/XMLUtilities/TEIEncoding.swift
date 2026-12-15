@@ -81,13 +81,32 @@
     /// element, and every element within it, in document order; a
     /// `<choice>`'s every reading with it. Nil where no word is there.
     public static func encoding(of page: TEIPage, at place: TEIWordPlace) -> [TEIEncoding]? {
+      encodings(of: page, at: [place])[place]
+    }
+
+    /// A sentence's words share the same document, projection and element spans.
+    public static func encodings(of page: TEIPage, at places: Set<TEIWordPlace>) -> [TEIWordPlace: [TEIEncoding]] {
+      guard !places.isEmpty else { return [:] }
       let root = TEIMarkup.document(TEIProjection.normalized(page.markup))
       let projection = TEIProjection(root)
-      guard let unit = projection.units.first(where: { $0.line == place.line && $0.number == place.word })
-      else { return nil }
       var spans: [ObjectIdentifier: Range<Int>] = [:]
       measure(root, into: &spans)
       let all = elements(of: root)
+      var result: [TEIWordPlace: [TEIEncoding]] = [:]
+      for unit in projection.units {
+        let place = TEIWordPlace(line: unit.line, word: unit.number)
+        if places.contains(place), result[place] == nil {
+          result[place] = encodings(of: unit, among: all, spans: spans)
+        }
+      }
+      return result
+    }
+
+    private static func encodings(
+      of unit: TEIProjection.Unit,
+      among all: [(element: TEIMarkup.Element, path: [TEIMarkup.Element])],
+      spans: [ObjectIdentifier: Range<Int>]
+    ) -> [TEIEncoding] {
       let tokens: Set<String> = ["w", "m", "pc", "mi", "mn", "mo", "ms", "mtext"]
       var own: Set<ObjectIdentifier> = []
       for entry in all where tokens.contains(entry.element.name) {

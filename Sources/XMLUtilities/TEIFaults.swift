@@ -93,7 +93,11 @@
     /// is how a reader is told, before they accept, that a correction of a
     /// label also dropped four lines of verse.
     public static func textWeight(of markup: String) -> Int {
-      lines(in: markup)
+      textWeight(of: lines(in: markup))
+    }
+
+    private static func textWeight(of lines: [TEILine]) -> Int {
+      lines
         .filter { line in
           switch line.kind {
           case .text, .heading, .speaker, .stage, .table, .note: return true
@@ -109,9 +113,14 @@
   extension TEIRenderer {
     /// Read one page against the rules and report what it breaks.
     public static func faults(in page: TEIPage) -> [TEIFault] {
+      page.faults { checkFaults(in: page) }
+    }
+
+    private static func checkFaults(in page: TEIPage) -> [TEIFault] {
       var faults: [TEIFault] = []
       let markup = page.markup
-      let sides = sideLabels(in: markup)
+      let tags = TEIMarkup.tagRanges(in: markup)
+      let sides = sideLabels(in: markup, tags: tags)
 
       // The image's label is the authority on what its sides are called—whatever
       // the manifest that produced it happens to call them. No rule
@@ -129,8 +138,11 @@
       // A reading that is one short word and nothing else is a statement about
       // the page rather than a transcription of it. The threshold is what makes
       // this general: no list of words to keep in step with a prompt.
-      let reading = textWeight(of: markup)
-      let readingLines = lines(in: markup).filter { line in
+      // Faults concern what was transcribed, before the viewer's supplied
+      // lines, highlights or rendition. Project that text just once.
+      let transcript = lines(in: markup)
+      let reading = textWeight(of: transcript)
+      let readingLines = transcript.filter { line in
         if case .text = line.kind { return true }
         return false
       }
@@ -138,10 +150,10 @@
         faults.append(
           .init(kind: .literalBlank, detail: readingLines.map(\.text).joined(separator: " ")))
       }
-      if let prose = descriptiveProse(in: markup) {
+      if let prose = descriptiveProse(in: markup, tags: tags) {
         faults.append(.init(kind: .description, detail: prose))
       }
-      if let tag = unbalancedElement(in: markup) {
+      if let tag = unbalancedElement(in: markup, tags: tags) {
         faults.append(.init(kind: .unbalanced, detail: tag))
       }
       // A stored page keeps a box as a zone: never a bbox, never a reference
@@ -149,22 +161,22 @@
       // pointer may name—a figure's box, the text block, a word's polygon
       // on the scan (gnorium-python `facsimile.facsimile_violations`: the
       // same rule, the same pages in both suites).
-      let hasBboxAttr = TEIMarkup.tagRanges(in: markup).contains { range in
+      let hasBboxAttr = markup.contains("bbox") && tags.contains { range in
         let token = markup[range]
         guard let info = TEIMarkup.tagInfo(of: token), !info.isClosing else { return false }
         return TEIMarkup.attributes(in: String(token)).keys.contains("bbox")
       }
       if hasBboxAttr {
         faults.append(.init(kind: .zone, detail: "bbox"))
-      } else if let missing = TEIFacsimile.references(in: markup).first(where: { !page.zoneIDs.contains($0) }) {
+      } else if let missing = TEIFacsimile.references(in: markup, tags: tags).first(where: { !page.zoneIDs.contains($0) }) {
         faults.append(.init(kind: .zone, detail: "#" + missing))
       }
       return faults
     }
 
-    static func sideLabels(in markup: String) -> [String] {
+    static func sideLabels(in markup: String, tags: [Range<String.Index>]? = nil) -> [String] {
       var labels: [String] = []
-      for range in TEIMarkup.tagRanges(in: markup) {
+      for range in tags ?? TEIMarkup.tagRanges(in: markup) {
         let token = markup[range]
         guard token.hasPrefix("<"), token.hasSuffix(">"),
           !token.hasPrefix("<!--"), !token.hasPrefix("<![CDATA["),
@@ -212,12 +224,11 @@
     /// A long unbroken sentence about the page, where lines of a transcription
     /// would be. A transcript keeps its line breaks; prose about a binding has
     /// none to keep.
-    static func descriptiveProse(in markup: String) -> String? {
-      let tags = TEIMarkup.tagRanges(in: markup)
+    static func descriptiveProse(in markup: String, tags: [Range<String.Index>]? = nil) -> String? {
       var openContentStart: String.Index?
       var depth = 0
       var hasLB = false
-      for range in tags {
+      for range in tags ?? TEIMarkup.tagRanges(in: markup) {
         guard let info = TEIMarkup.tagInfo(of: markup[range]) else { continue }
         if openContentStart == nil {
           if info.name == "p" && !info.isClosing && !info.isSelfClosing {
@@ -388,10 +399,10 @@
     }
 
     /// Each element's openings less its closings.
-    static func balance(of markup: String) -> [String: Int] {
+    static func balance(of markup: String, tags: [Range<String.Index>]? = nil) -> [String: Int] {
       let voids: Set<String> = ["pb", "lb", "gap", "cb", "space", "milestone", "graphic"]
       var counts: [String: Int] = [:]
-      for range in TEIMarkup.tokenRanges(in: markup, includeText: false) {
+      for range in tags ?? TEIMarkup.tagRanges(in: markup) {
         let raw = markup[range]
         guard raw.hasPrefix("<"), raw.hasSuffix(">") else { continue }
         let tag = raw.dropFirst().dropLast()
@@ -408,8 +419,8 @@
       return counts.filter { $0.value != 0 }
     }
 
-    static func unbalancedElement(in markup: String) -> String? {
-      let counts = balance(of: markup)
+    static func unbalancedElement(in markup: String, tags: [Range<String.Index>]? = nil) -> String? {
+      let counts = balance(of: markup, tags: tags)
       return counts.keys.sorted().first
     }
   }

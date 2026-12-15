@@ -11,6 +11,13 @@
     /// roster of a long book wants every page's label and markup, the
     /// reader one page's lines (user, 2026-10-11).
     public var lines: [TEILine] { reading.lines }
+    /// The roster, reader, and progress indicator all ask this of the
+    /// same immutable page. Keep the result for the lifetime of that page.
+    public var hasMarkup: Bool { reading.hasMarkup(markup) }
+
+    /// Faults depend on this exact page's label and zone IDs, as well as
+    /// its markup. A different page always has a separate Reading.
+    func faults(_ check: () -> [TEIFault]) -> [TEIFault] { reading.faults(check) }
     private let reading: Reading
     /// The page's own markup, for a reader who wants to see the tags.
     public let markup: String
@@ -310,8 +317,28 @@
       private let lock = NSLock()
       private var read: (@Sendable () -> [TEILine])?
       private var cached: [TEILine] = []
+      private var marked: Bool?
+      private var checked: [TEIFault]?
 
       init(_ read: @escaping @Sendable () -> [TEILine]) { self.read = read }
+
+      func hasMarkup(_ markup: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let marked { return marked }
+        let value = TEIRenderer.hasMarkup(markup)
+        marked = value
+        return value
+      }
+
+      func faults(_ check: () -> [TEIFault]) -> [TEIFault] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let checked { return checked }
+        let value = check()
+        checked = value
+        return value
+      }
 
       var lines: [TEILine] {
         lock.lock()
@@ -771,13 +798,29 @@
       // A long document's pages, once read, are read again from memory:
       // a page of a long book read its page list several times a request
       // (user, 2026-10-11). Its lines are read once too (`TEIPage.lines`).
-      guard highlights.isEmpty, xml.utf8.count >= PageIndex.threshold else {
+      guard xml.utf8.count >= PageIndex.threshold else {
         return readPages(in: xml, highlights: highlights, marksWords: marksWords)
       }
-      if let pages = PageIndex.shared.pages(of: xml, marksWords: marksWords) { return pages }
-      let pages = readPages(in: xml, highlights: highlights, marksWords: marksWords)
-      PageIndex.shared.keep(pages, of: xml, marksWords: marksWords)
-      return pages
+      let pages: [TEIPage]
+      if let found = PageIndex.shared.pages(of: xml, marksWords: marksWords) {
+        pages = found
+      } else {
+        // The reading layer can change without changing a single page break,
+        // zone or rendition. Share those immutable values across both layers.
+        if let other = PageIndex.shared.pages(of: xml, marksWords: !marksWords) {
+          pages = other.map { reading($0, highlights: [], marksWords: marksWords) }
+        } else {
+          pages = readPages(in: xml, highlights: [:], marksWords: marksWords)
+        }
+        PageIndex.shared.keep(pages, of: xml, marksWords: marksWords)
+      }
+      guard !highlights.isEmpty else { return pages }
+      // Quote marks belong to this response alone. Only pages with marks
+      // need a different lazy reading. Never put their lines in PageIndex.
+      return pages.map { page in
+        guard let marks = highlights[serviceID(ofFacsimile: page.facsimileURL)], !marks.isEmpty else { return page }
+        return reading(page, highlights: marks, marksWords: marksWords)
+      }
     }
 
     /// The pages of the last few long documents read, by their whole text:
@@ -833,30 +876,50 @@
       let textBlocks = TEIFacsimile.textBlocks(in: facsimile)
       let workPage = TEIFacsimile.workPage(of: textBlocks)
       let renditions = TEIRendition.declarations(in: TEIMarkup.document(xml))
-      return pageSpans(in: xml).map { open, range in
-        // Trimmed, as the page holds it: a quote's highlights are counted
-        // in the page's own markup (`quote(in:)`), so the reading drawn
-        // must count from the same first character, or every mark lands a
-        // character off (Hamlet Q1's "of" marked "o", user 2026-10-31).
-        let markup = String(xml[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let marked = highlights[serviceID(ofFacsimile: open.facsimileURL)] ?? []
-        let textBlock = TEIFacsimile.textBlock(of: open.facsimileURL, label: open.label, in: textBlocks)
-        let typeArea = TEIPage.typeArea(renditions: renditions, textBlock: textBlock, workPage: workPage)
-        return TEIPage(
-          label: open.label,
-          facsimileURL: open.facsimileURL,
-          markup: markup,
-          zones: zones, zoneIDs: zoneIDs, renditions: renditions,
-          textBlock: textBlock,
-          workPage: workPage,
-          ink: TEIPage.ink(ofBreak: String(xml[open.tag]))
-        ) {
-          let read = lines(
-            in: markup, highlights: marked, marksWords: marksWords, zones: zones, renditions: renditions,
-            textBlock: textBlock)
-          return TEIPage.placedByZone(
-            read, typeArea: TEIPage.leafTypeArea(of: textBlock, lines: read) ?? typeArea, textBlock: textBlock)
+      // Preserve the first block for an image or an unillustrated label.
+      // Walking the full list for every page normalized the same URLs O(n²) times.
+      var byService: [String: TEITextBlock] = [:]
+      var byLabel: [String: TEITextBlock] = [:]
+      for block in textBlocks {
+        if block.frameURL.isEmpty {
+          if !block.label.isEmpty, byLabel[block.label] == nil { byLabel[block.label] = block }
+        } else {
+          let id = serviceID(ofFacsimile: block.frameURL)
+          if byService[id] == nil { byService[id] = block }
         }
+      }
+      return pageSpans(in: xml).map { open, range in
+        let markup = String(xml[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = serviceID(ofFacsimile: open.facsimileURL)
+        return reading(
+          label: open.label, facsimileURL: open.facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
+          renditions: renditions, textBlock: byService[id] ?? byLabel[open.label], workPage: workPage,
+          ink: TEIPage.ink(ofBreak: String(xml[open.tag])), highlights: highlights[id] ?? [], marksWords: marksWords)
+      }
+    }
+
+    private static func reading(_ page: TEIPage, highlights: [TEIHighlight], marksWords: Bool) -> TEIPage {
+      reading(
+        label: page.label, facsimileURL: page.facsimileURL, markup: page.markup, zones: page.zones, zoneIDs: page.zoneIDs,
+        renditions: page.renditions, textBlock: page.textBlock, workPage: page.workPage, ink: page.ink,
+        highlights: highlights, marksWords: marksWords)
+    }
+
+    private static func reading(
+      label: String, facsimileURL: String, markup: String, zones: [String: TEIZone], zoneIDs: Set<String>,
+      renditions: [String: String], textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?,
+      ink: String?, highlights: [TEIHighlight], marksWords: Bool
+    ) -> TEIPage {
+      TEIPage(
+        label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
+        renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink
+      ) {
+        let read = lines(
+          in: markup, highlights: highlights, marksWords: marksWords, zones: zones, renditions: renditions,
+          textBlock: textBlock)
+        let area = TEIPage.leafTypeArea(of: textBlock, lines: read)
+          ?? TEIPage.typeArea(renditions: renditions, textBlock: textBlock, workPage: workPage)
+        return TEIPage.placedByZone(read, typeArea: area, textBlock: textBlock)
       }
     }
 
@@ -1548,29 +1611,24 @@
       // scan has it. Then a speech, a speaker, a stage direction, a verse
       // line, a stanza or a head names what its words are and never where
       // they stand (`measuredWrappers`).
-      func measures(_ element: TEIMarkup.Element) -> Bool {
-        element.elements.contains { ($0.name == "lb" && zone(of: $0) != nil) || measures($0) }
+      func hasMeasuredLines() -> Bool {
+        guard !zones.isEmpty else { return false }
+        var pending = [owner]
+        while let element = pending.popLast() {
+          if element.name == "lb", zone(of: element) != nil { return true }
+          for case .element(let child) in element.children { pending.append(child) }
+        }
+        return false
       }
-      let measured = measures(owner)
-      // The elements whose white space is kept as written: inside an
-      // `xml:space="preserve"`, until an `xml:space="default"` says otherwise.
-      var preserving: Set<ObjectIdentifier> = []
-      func mark(_ element: TEIMarkup.Element, _ inherited: Bool) {
-        let declared = element.attribute("xml:space")
-        let preserve = declared == "preserve" ? true : (declared == "default" ? false : inherited)
-        if preserve { preserving.insert(ObjectIdentifier(element)) }
-        for child in element.elements { mark(child, preserve) }
+      let measured = hasMeasuredLines()
+
+      func preserves(_ element: TEIMarkup.Element, inheriting inherited: Bool) -> Bool {
+        switch element.attribute("xml:space") {
+        case "preserve": return true
+        case "default": return false
+        default: return inherited
+        }
       }
-      mark(owner, inheritedPreservation)
-      // The block each element's text is set in, by its `@corresp`.
-      var segments: [ObjectIdentifier: String] = [:]
-      func assignSegments(_ element: TEIMarkup.Element, _ inherited: String) {
-        let own = element.attribute("corresp")
-        let segment = !own.isEmpty && !TEIParallel.inline.contains(element.name) ? own : inherited
-        segments[ObjectIdentifier(element)] = segment
-        for child in element.elements { assignSegments(child, segment) }
-      }
-      assignSegments(owner, "")
       var lines: [TEILine] = []
       var runs: [TEILine.Run] = []
       var currentKind: TEILine.Kind = .text
@@ -1668,23 +1726,28 @@
       /// Whether an element's first content breaks the line: a line break,
       /// or a vertical space, which stands between lines.
       func opensWithBreak(_ element: TEIMarkup.Element) -> Bool {
-        for node in element.children {
-          switch node {
-          case .text(let text):
-            if text.contains(where: { !$0.isWhitespace }) { return false }
-          case .element(let child):
-            switch child.name {
-            case "lb": return true
-            case "space":
-              switch TEIRenderer.spaceMeasure(of: child) {
-              case .lines, .length(_, vertical: true): return true
-              case .characters, .length(_, vertical: false): return false
+        var first = element
+        outer: while true {
+          for node in first.children {
+            switch node {
+            case .text(let text):
+              if text.contains(where: { !$0.isWhitespace }) { return false }
+            case .element(let child):
+              switch child.name {
+              case "lb": return true
+              case "space":
+                switch TEIRenderer.spaceMeasure(of: child) {
+                case .lines, .length(_, vertical: true): return true
+                case .characters, .length(_, vertical: false): return false
+                }
+              default:
+                first = child
+                continue outer
               }
-            default: return opensWithBreak(child)
             }
           }
+          return false
         }
-        return false
       }
       /// Whether an element's words begin a line: nothing set on the line
       /// before them, or a line break first in it.
@@ -1724,11 +1787,69 @@
         return ([TEIRendition.box(of: setting)] + ink.map(String.init)).filter { !$0.isEmpty }.joined(separator: " ")
       }
 
-      func walk(
-        _ owner: TEIMarkup.Element, kind: TEILine.Kind = .text,
-        rend: String = "", inlineRend: String = "", alternative: String = "", zone initialZone: TEIZone? = nil,
-        gloss: Int? = nil, opened: Int = 0, including: (TEIMarkup.Node) -> Bool = { _ in true }
+      func setting(of element: TEIMarkup.Element) -> String {
+        let attributes = element.attributes
+        guard attributes["rendition"] != nil || attributes["rend"] != nil || attributes["style"] != nil else {
+          return ""
+        }
+        let referenced = element.attribute("rendition").split(whereSeparator: \.isWhitespace)
+          .compactMap { renditions[String($0.dropFirst())] }.joined(separator: " ")
+        let raw = element.attribute("rend").split(whereSeparator: \.isWhitespace)
+          .filter { !$0.lowercased().hasPrefix("css:") }.joined(separator: " ")
+        return [raw, referenced, TEIRendition.tokens(element.attribute("style"))]
+          .filter { !$0.isEmpty }.joined(separator: " ")
+      }
+
+      // Keep the traversal on the heap. Each recursive call used to reserve
+      // storage for every rendering branch, exhausting a worker's stack on
+      // ordinary nested verse, even before reaching the innermost glyph.
+      // Only open ancestors are retained. Closing actions run before the
+      // parent's next child, including when an element has no children.
+      struct Reading {
+        let owner: TEIMarkup.Element
+        let kind: TEILine.Kind
+        let rend: String
+        let inlineRend: String
+        let alternative: String
+        let zone: TEIZone?
+        let gloss: Int?
+        let opened: Int
+        let preserved: Bool
+        let segment: String
+        let onExit: (() -> Void)?
+        var next = 0
+      }
+
+      var stack: [Reading] = []
+      func descend(
+        _ element: TEIMarkup.Element, kind: TEILine.Kind = .text,
+        rend: String = "", inlineRend: String = "", alternative: String = "", zone: TEIZone? = nil,
+        gloss: Int? = nil, opened: Int = 0, through choice: TEIMarkup.Element? = nil, onExit: (() -> Void)? = nil
       ) {
+        let inherited = stack.last?.preserved ?? inheritedPreservation
+        let preserved = preserves(element, inheriting: choice.map { preserves($0, inheriting: inherited) } ?? inherited)
+        let own = element.attribute("corresp")
+        let segment = !own.isEmpty && !TEIParallel.inline.contains(element.name) ? own : stack.last?.segment ?? ""
+        stack.append(Reading(
+          owner: element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
+          zone: zone, gloss: gloss, opened: opened, preserved: preserved, segment: segment, onExit: onExit))
+      }
+
+      descend(owner)
+      while let frame = stack.last {
+        let owner = frame.owner
+        let index = frame.next
+        guard index < owner.children.count else {
+          stack.removeLast()
+          frame.onExit?()
+          continue
+        }
+        stack[stack.count - 1].next += 1
+        let node = owner.children[index]
+        let kind = frame.kind, rend = frame.rend, inlineRend = frame.inlineRend
+        let alternative = frame.alternative, initialZone = frame.zone
+        let gloss = frame.gloss, opened = frame.opened
+
         /// What a run of no word inside `element` is opened by: the element,
         /// unless it is a block, whose runs keep the one around it.
         func glossing(_ element: TEIMarkup.Element) -> Int? {
@@ -1744,296 +1865,294 @@
         func joined(_ extra: String) -> String {
           [inlineRend, extra].filter { !$0.isEmpty }.joined(separator: " ")
         }
-        for (index, node) in owner.children.enumerated() where including(node) {
-          switch node {
-          case .text(let text):
-            let preserved = preserving.contains(ObjectIdentifier(owner))
-            // White space alone between elements is no line's setting (a
-            // speech's last line, the white space before the next speech
-            // read after it, stays the speech's).
-            if preserved || text.contains(where: { !$0.isWhitespace }) { begin(kind, rend) }
-            if !text.isEmpty {
-              if alternative.isEmpty {
-                for piece in pieces(of: text, at: owner.projected[index], in: highlights, words: words) {
-                  var run = TEILine.Run(
-                    text: piece.text, rend: inlineRend, highlight: piece.highlight, word: piece.word,
-                    zone: initialZone, element: runElement(of: piece.word, text: piece.text), preserved: preserved)
-                  run.segment = segments[ObjectIdentifier(owner)] ?? ""
-                  runs.append(run)
-                }
-              } else {
-                // A run with an alternative stays whole: it is read on hover
-                // as one.
-                let first = pieces(of: text, at: owner.projected[index], in: highlights, words: words).first
+        switch node {
+        case .text(let text):
+          let preserved = frame.preserved
+          // White space alone between elements is no line's setting (a
+          // speech's last line, the white space before the next speech
+          // read after it, stays the speech's).
+          if preserved || text.contains(where: { !$0.isWhitespace }) { begin(kind, rend) }
+          if !text.isEmpty {
+            if alternative.isEmpty {
+              for piece in pieces(of: text, at: owner.projected[index], in: highlights, words: words) {
                 var run = TEILine.Run(
-                  text: text, rend: inlineRend, alternative: alternative, highlight: first?.highlight,
-                  word: first?.word, zone: initialZone, element: runElement(of: first?.word, text: text), preserved: preserved)
-                run.segment = segments[ObjectIdentifier(owner)] ?? ""
+                  text: piece.text, rend: inlineRend, highlight: piece.highlight, word: piece.word,
+                  zone: initialZone, element: runElement(of: piece.word, text: piece.text), preserved: preserved)
+                run.segment = frame.segment
                 runs.append(run)
               }
+            } else {
+              // A run with an alternative stays whole: it is read on hover
+              // as one.
+              let first = pieces(of: text, at: owner.projected[index], in: highlights, words: words).first
+              var run = TEILine.Run(
+                text: text, rend: inlineRend, alternative: alternative, highlight: first?.highlight,
+                word: first?.word, zone: initialZone, element: runElement(of: first?.word, text: text), preserved: preserved)
+              run.segment = frame.segment
+              runs.append(run)
             }
-          case .element(let element):
-            let referenced = element.attribute("rendition").split(whereSeparator: \.isWhitespace).compactMap { renditions[String($0.dropFirst())] }.joined(separator: " ")
-            let rawRend = element.attribute("rend").split(whereSeparator: \.isWhitespace)
-              .filter { !$0.lowercased().hasPrefix("css:") }
-              .map(String.init)
-              .joined(separator: " ")
-            let ownRend = [rawRend, referenced, TEIRendition.tokens(element.attribute("style"))].filter { !$0.isEmpty }.joined(separator: " ")
-            // Its setting as a block in the one around it (CSS's cascade,
-            // `TEIRendition.cascade`), read once the text before it is set:
-            // whether it is the first thing its parent opens.
-            func blockRend() -> String {
-              TEIRendition.cascade(rend, ownRend, .block(first: lines.count == opened && runs.isEmpty))
+          }
+        case .element(let element):
+          if owner.name == "figure", element.name == "figDesc" || element.name == "desc" { continue }
+          let ownRend = setting(of: element)
+          // Its setting as a block in the one around it (CSS's cascade,
+          // `TEIRendition.cascade`), read once the text before it is set:
+          // whether it is the first thing its parent opens.
+          func blockRend() -> String {
+            TEIRendition.cascade(rend, ownRend, .block(first: lines.count == opened && runs.isEmpty))
+          }
+          switch element.name {
+          case "formula" where element.elements.contains(where: { $0.name == "math" }):
+            begin(kind, rend)
+            let formula = math(element, highlights: highlights, words: words)
+            runs.append(.init(text: formula.text, rend: inlineRend, kind: .math(formula.math)))
+          case "hi":
+            // Passing the inherited setting down the tree restores it when
+            // a nested span closes, including across physical line breaks.
+            // A decorated initial is the first letter of its word, and its
+            // zone, where it names one, rides on the letter's run.
+            let initial = ownRend.split(whereSeparator: \.isWhitespace).contains("initial")
+            descend(
+              element, kind: kind, rend: rend, inlineRend: joined(ownRend),
+              alternative: alternative, zone: initial ? zone(of: element) : initialZone, gloss: glossing(element),
+              opened: opened)
+          case "seg" where !element.attribute("facs").isEmpty:
+            // A line the print sets on another's row, naming its own zone
+            // (gnorium-python `base_tei._rows`: a turnover beside the line
+            // it stands on, Hamlet Q1 p. 58's "(ſir."): a line of its own
+            // that shares the row of the line before it (`sharesLine`), set
+            // at its own place across by its own setting alone (its type
+            // is its block's, which it stands in).
+            flush()
+            lineBroken = false
+            descend(
+              element, kind: kind, rend: ownRend, inlineRend: inlineRend, alternative: alternative,
+              zone: initialZone, gloss: glossing(element), opened: opened, onExit: flush)
+          case "pc" where !ownRend.isEmpty, "seg" where !ownRend.isEmpty:
+            // A phrase's own setting is its words', as a <hi>'s is: a
+            // contents leader's dots set at their printed pitch
+            // (`<pc style="word-spacing:…">`), never the whole line's.
+            descend(
+              element, kind: kind, rend: rend, inlineRend: joined(ownRend), alternative: alternative,
+              zone: initialZone, gloss: glossing(element), opened: opened)
+          case "g" where TEIRenderer.ligatures.contains(String(element.attribute("ref").drop { $0 == "#" })):
+            // A ligature as typeset (user, 2026-10-31): its letters, drawn
+            // with the face's ligature where the face has one (`ligature`,
+            // web-components `TEIView`); its text the plain letters.
+            descend(
+              element, kind: kind, rend: rend, inlineRend: joined(TEIRenderer.ligature), alternative: alternative,
+              zone: initialZone, gloss: glossing(element), opened: opened)
+          case "facsimile", "teiHeader", "tagsDecl", "rendition":
+            // Where the page's figures sit, not what it reads.
+            continue
+          case "choice":
+            // The surface reading (orig, sic, abbr) is the reading; the
+            // regularized, corrected or expanded form rides beside it.
+            let children = element.elements
+            let surface =
+              ["orig", "sic", "abbr"].lazy.compactMap { name in children.first { $0.name == name } }.first
+              ?? children.first
+            let beside = children.first { ["reg", "corr", "expan"].contains($0.name) }
+            if let surface {
+              descend(
+                surface, kind: kind, rend: rend, inlineRend: inlineRend,
+                alternative: beside.map { $0.textContent } ?? alternative, gloss: glossing(surface), through: element)
             }
-            switch element.name {
-            case "formula" where element.elements.contains(where: { $0.name == "math" }):
-              begin(kind, rend)
-              let formula = math(element, highlights: highlights, words: words)
-              runs.append(.init(text: formula.text, rend: inlineRend, kind: .math(formula.math)))
-            case "hi":
-              // Passing the inherited setting down the tree restores it when
-              // a nested span closes, including across physical line breaks.
-              // A decorated initial is the first letter of its word, and its
-              // zone, where it names one, rides on the letter's run.
-              let initial = ownRend.split(whereSeparator: \.isWhitespace).contains("initial")
-              walk(
-                element, kind: kind, rend: rend, inlineRend: joined(ownRend),
-                alternative: alternative, zone: initial ? zone(of: element) : initialZone, gloss: glossing(element),
-                opened: opened)
-            case "seg" where !element.attribute("facs").isEmpty:
-              // A line the print sets on another's row, naming its own zone
-              // (gnorium-python `base_tei._rows`: a turnover beside the line
-              // it stands on, Hamlet Q1 p. 58's "(ſir."): a line of its own
-              // that shares the row of the line before it (`sharesLine`), set
-              // at its own place across by its own setting alone (its type
-              // is its block's, which it stands in).
-              flush()
-              lineBroken = false
-              walk(
-                element, kind: kind, rend: ownRend, inlineRend: inlineRend, alternative: alternative,
-                zone: initialZone, gloss: glossing(element), opened: opened)
-              flush()
-            case "pc" where !ownRend.isEmpty, "seg" where !ownRend.isEmpty:
-              // A phrase's own setting is its words', as a <hi>'s is: a
-              // contents leader's dots set at their printed pitch
-              // (`<pc style="word-spacing:…">`), never the whole line's.
-              walk(
-                element, kind: kind, rend: rend, inlineRend: joined(ownRend), alternative: alternative,
-                zone: initialZone, gloss: glossing(element), opened: opened)
-            case "g" where TEIRenderer.ligatures.contains(String(element.attribute("ref").drop { $0 == "#" })):
-              // A ligature as typeset (user, 2026-10-31): its letters, drawn
-              // with the face's ligature where the face has one (`ligature`,
-              // web-components `TEIView`); its text the plain letters.
-              walk(
-                element, kind: kind, rend: rend, inlineRend: joined(TEIRenderer.ligature), alternative: alternative,
-                zone: initialZone, gloss: glossing(element), opened: opened)
-            case "facsimile", "teiHeader", "tagsDecl", "rendition":
-              // Where the page's figures sit, not what it reads.
-              continue
-            case "choice":
-              // The surface reading (orig, sic, abbr) is the reading; the
-              // regularized, corrected or expanded form rides beside it.
-              let children = element.elements
-              let surface =
-                ["orig", "sic", "abbr"].lazy.compactMap { name in children.first { $0.name == name } }.first
-                ?? children.first
-              let beside = children.first { ["reg", "corr", "expan"].contains($0.name) }
-              if let surface {
-                walk(
-                  surface, kind: kind, rend: rend, inlineRend: inlineRend,
-                  alternative: beside.map { $0.textContent } ?? alternative, gloss: glossing(surface))
-              }
-            case "supplied":
-              // Not on the surface: set apart in square brackets, as an
-              // edition sets what it supplies.
-              begin(kind, rend)
-              let bracket = pieces(
-                of: "[", at: element.projectedStart.map { .init(start: $0, counted: false) }, in: highlights,
-                words: words
-              ).first
-              let supplied = words?.index(of: element) ?? gloss
-              runs.append(
-                .init(
-                  text: "[", rend: joined("supplied"), highlight: bracket?.highlight, word: bracket?.word,
-                  element: bracket?.word == nil ? supplied : nil))
-              walk(element, kind: kind, rend: rend, inlineRend: joined("supplied"), gloss: supplied)
-              runs.append(
-                .init(
-                  text: "]", rend: joined("supplied"), highlight: bracket?.highlight, word: bracket?.word,
-                  element: bracket?.word == nil ? supplied : nil))
-            case "del", "add":
-              // The makers' own deletions and additions, read in place.
-              walk(
-                element, kind: kind, rend: rend, inlineRend: joined(element.name),
-                alternative: alternative, gloss: glossing(element))
-            case "note":
-              flush()
-              // An owner's mark stands on the scan alone; a copy's binding
-              // lettering is its binder's work, set in the reading as well
-              // (`isOwnersMark`).
-              if isOwnersMark(element) { continue }
-              let setting = blockRend()
-              blockPending = true
-              // A note is set apart from the text it annotates by a
-              // paragraph's space, before and after.
-              paragraphPending = true
-              let entry = lines.count
-              let outerBox = currentBox
-              let boxed = TEIRendition.drawsBox(setting)
-              if boxed { currentBox = boxRend(setting) }
-              walk(
-                element, kind: .note(place: element.attribute("place")),
-                rend: boxed ? TEIRendition.inside(box: setting) : setting,
-                inlineRend: inlineRend, gloss: glossing(element), opened: entry)
+          case "supplied":
+            // Not on the surface: set apart in square brackets, as an
+            // edition sets what it supplies.
+            begin(kind, rend)
+            let bracket = pieces(
+              of: "[", at: element.projectedStart.map { .init(start: $0, counted: false) }, in: highlights,
+              words: words
+            ).first
+            let supplied = words?.index(of: element) ?? gloss
+            runs.append(
+              .init(
+                text: "[", rend: joined("supplied"), highlight: bracket?.highlight, word: bracket?.word,
+                element: bracket?.word == nil ? supplied : nil))
+            let closing = TEILine.Run(
+              text: "]", rend: joined("supplied"), highlight: bracket?.highlight, word: bracket?.word,
+              element: bracket?.word == nil ? supplied : nil)
+            descend(element, kind: kind, rend: rend, inlineRend: joined("supplied"), gloss: supplied) {
+              runs.append(closing)
+            }
+          case "del", "add":
+            // The makers' own deletions and additions, read in place.
+            descend(
+              element, kind: kind, rend: rend, inlineRend: joined(element.name),
+              alternative: alternative, gloss: glossing(element))
+          case "note":
+            flush()
+            // An owner's mark stands on the scan alone; a copy's binding
+            // lettering is its binder's work, set in the reading as well
+            // (`isOwnersMark`).
+            if isOwnersMark(element) { continue }
+            let setting = blockRend()
+            blockPending = true
+            // A note is set apart from the text it annotates by a
+            // paragraph's space, before and after.
+            paragraphPending = true
+            let entry = lines.count
+            let outerBox = currentBox
+            let boxed = TEIRendition.drawsBox(setting)
+            if boxed { currentBox = boxRend(setting) }
+            descend(
+              element, kind: .note(place: element.attribute("place")),
+              rend: boxed ? TEIRendition.inside(box: setting) : setting,
+              inlineRend: inlineRend, gloss: glossing(element), opened: entry) {
               flush()
               if !boxed { close(from: entry, setting) }
               currentBox = outerBox
               blockPending = true
               paragraphPending = true
-            case "space":
-              // Space the source leaves, as much as it says, a decimal too
-              // (bounded above, `spacesAreBounded`): so many blank lines, or
-              // a gap in the line so many characters wide or that long.
-              // Never collapsed.
-              let quantity = Double(element.attribute("quantity")) ?? 1
-              switch spaceMeasure(of: element) {
-              case .lines:
-                flush()
-                append(.init(kind: .space(quantity: quantity, unit: "lines"), text: " "))
-              case .length(let unit, vertical: true):
-                flush()
-                append(.init(kind: .space(quantity: quantity, unit: unit), text: " "))
-              case .characters, .length(_, vertical: false):
-                let unit = element.attribute("unit")
-                begin(kind, rend)
-                // Inside a quote it is the quote's (user, 2026-10-31): the
-                // quote is its words and the space between them, one mark.
-                runs.append(
-                  .init(
-                    text: " ", rend: joined("space"), kind: .space(quantity: quantity, unit: unit.isEmpty ? "chars" : unit),
-                    highlight: element.projectedStart.flatMap { highlight(at: $0, in: highlights) },
-                    element: gloss, preserved: true))
-              }
-            case "cb":
+            }
+          case "space":
+            // Space the source leaves, as much as it says, a decimal too
+            // (bounded above, `spacesAreBounded`): so many blank lines, or
+            // a gap in the line so many characters wide or that long.
+            // Never collapsed.
+            let quantity = Double(element.attribute("quantity")) ?? 1
+            switch spaceMeasure(of: element) {
+            case .lines:
               flush()
-              // A block the column break falls inside runs on into the
-              // next column, as a paragraph runs on across a page break:
-              // its lines before the break its initial part, after it its
-              // final one (`TEILine.part`), so its last line in the column
-              // is set full and its first in the next takes no indent.
-              if !blockPending, let start = lines.lastIndex(where: \.opensBlock) {
-                for index in start..<lines.count {
-                  lines[index].part = lines[index].part == "F" ? "M" : lines[index].part.isEmpty ? "I" : lines[index].part
-                }
-                columnPart = "F"
-              } else {
-                columnPart = ""
+              append(.init(kind: .space(quantity: quantity, unit: "lines"), text: " "))
+            case .length(let unit, vertical: true):
+              flush()
+              append(.init(kind: .space(quantity: quantity, unit: unit), text: " "))
+            case .characters, .length(_, vertical: false):
+              let unit = element.attribute("unit")
+              begin(kind, rend)
+              // Inside a quote it is the quote's (user, 2026-10-31): the
+              // quote is its words and the space between them, one mark.
+              runs.append(
+                .init(
+                  text: " ", rend: joined("space"), kind: .space(quantity: quantity, unit: unit.isEmpty ? "chars" : unit),
+                  highlight: element.projectedStart.flatMap { highlight(at: $0, in: highlights) },
+                  element: gloss, preserved: true))
+            }
+          case "cb":
+            flush()
+            // A block the column break falls inside runs on into the
+            // next column, as a paragraph runs on across a page break:
+            // its lines before the break its initial part, after it its
+            // final one (`TEILine.part`), so its last line in the column
+            // is set full and its first in the next takes no indent.
+            if !blockPending, let start = lines.lastIndex(where: \.opensBlock) {
+              for index in start..<lines.count {
+                lines[index].part = lines[index].part == "F" ? "M" : lines[index].part.isEmpty ? "I" : lines[index].part
               }
-              currentColumn += 1
-              currentColumnRend = rend
+              columnPart = "F"
+            } else {
+              columnPart = ""
+            }
+            currentColumn += 1
+            currentColumnRend = rend
+            blockPending = true
+            lineBroken = true
+            breakInWord = false
+            breakReflow = false
+            reflowBreakOnNextLB = false
+          case "lb":
+            flush()
+            breakZone = zone(of: element)
+            lineBroken = true
+            breakInWord = element.name == "lb" && element.attribute("break") == "no"
+            if reflowBreakOnNextLB {
+              breakReflow = true
+              reflowBreakOnNextLB = false
+            }
+          case "pb":
+            // Its page-level renditions (gnorium-python `base_tei.page_pair`:
+            // the page's ground and its default ink as the print has them)
+            // are never a line's: the reader maps that pair to its theme
+            // (user, 2026-10-25), save an ink that is no theme color, the
+            // page's own (`TEIPage.ink`, user, 2026-10-30); every other ink
+            // and fill is drawn as encoded.
+            flush()
+            currentColumn = 0
+            currentColumnRend = ""
+            lineBroken = true
+            breakReflow = false
+            reflowBreakOnNextLB = false
+            let label = expandedLeafLabel(element.attribute("n"))
+            if !label.isEmpty { append(.init(kind: .mark, text: label, element: words?.index(of: element))) }
+          case "gap":
+            flush()
+            let reason = element.attribute("reason")
+            // The setting it stands in (a running head that is all gap is set where the head is: Hamlet
+            // Q1's worn heads, user 2026-10-28, drawn at the measure's left). Keep `breakZone` on the
+            // gap line (leaving `breakZone` intact in case text follows on the same line) so gap-only
+            // lines carry their scan zone for the structure overlay to ignore (mirroring Python's
+            // `structure_check._gap_only_zones`).
+            var gapLine = TEILine(
+              kind: .gap(reason: reason), text: reason.isEmpty ? "gap" : reason, rend: rend,
+              element: words?.index(of: element))
+            gapLine.gapZone = breakZone
+            append(gapLine)
+          case "milestone" where element.attribute("unit") == "document":
+            flush()
+            append(.init(kind: .documentBoundary, text: ""))
+          case "milestone" where ownRend.split(whereSeparator: \.isWhitespace).contains("rule"):
+            // A printed rule (`<milestone unit="section" rend="rule"/>`),
+            // set as a block of its own.
+            flush()
+            append(.init(kind: .rule, text: "", rend: blockRend()))
+          case let name where ["docAuthor", "docDate", "docEdition"].contains(name)
+            && !TEIRenderer.titlePageStructure.contains(owner.name):
+            // Within a byline, an imprint or a title, a phrase of it.
+            descend(
+              element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
+              zone: initialZone, gloss: glossing(element))
+          case let name where measured && TEIRenderer.measuredWrappers.contains(name):
+            // On a measured page its words stand on the measured lines
+            // they are printed on: a run-in speech prefix on its speech's
+            // line, a verse line or a stanza on its lines, no line broken,
+            // no block's space added—only a line break (`<lb/>`) places a
+            // line (user, 2026-11-09: wrapping Hamlet Q1's speech prefixes
+            // in `<speaker>` set every line after them a line low). Its
+            // renditions are the measured settings an `<ab>`'s are:
+            // beginning a line, it sets the lines it begins by them—their
+            // leading, indent, alignment and margins (user, 2026-11-10:
+            // Hamlet Q1 p. 5's `<ab rendition>` moved onto its speeches'
+            // `<sp>` set every line at the default leading, 13 em past the
+            // type area), and its block closes after the line it ends in.
+            // Begun within a line, only its type and ink are its words'
+            // (`TEIRendition.asInline`).
+            let atStart = beginsLine(element)
+            if atStart, TEIRendition.placesLines(ownRend) {
+              flush()
+              let entry = lines.count
+              // Begun on a later line of the block it is in, it takes none
+              // of that block's first-line indent (`TEIRendition.laterLine`).
+              let first = lines.count == opened
+              let setting = TEIRendition.cascade(
+                first ? rend : TEIRendition.laterLine(rend), TEIRenderer.blockSetting(of: ownRend),
+                .block(first: first))
+              let type = TEIRenderer.typeSetting(of: ownRend)
               blockPending = true
-              lineBroken = true
-              breakInWord = false
-              breakReflow = false
-              reflowBreakOnNextLB = false
-            case "lb":
-              flush()
-              breakZone = zone(of: element)
-              lineBroken = true
-              breakInWord = element.name == "lb" && element.attribute("break") == "no"
-              if reflowBreakOnNextLB {
-                breakReflow = true
-                reflowBreakOnNextLB = false
-              }
-            case "pb":
-              // Its page-level renditions (gnorium-python `base_tei.page_pair`:
-              // the page's ground and its default ink as the print has them)
-              // are never a line's: the reader maps that pair to its theme
-              // (user, 2026-10-25), save an ink that is no theme color, the
-              // page's own (`TEIPage.ink`, user, 2026-10-30); every other ink
-              // and fill is drawn as encoded.
-              flush()
-              currentColumn = 0
-              currentColumnRend = ""
-              lineBroken = true
-              breakReflow = false
-              reflowBreakOnNextLB = false
-              let label = expandedLeafLabel(element.attribute("n"))
-              if !label.isEmpty { append(.init(kind: .mark, text: label, element: words?.index(of: element))) }
-            case "gap":
-              flush()
-              let reason = element.attribute("reason")
-              // The setting it stands in (a running head that is all gap is set where the head is: Hamlet
-              // Q1's worn heads, user 2026-10-28, drawn at the measure's left). Keep `breakZone` on the
-              // gap line (leaving `breakZone` intact in case text follows on the same line) so gap-only
-              // lines carry their scan zone for the structure overlay to ignore (mirroring Python's
-              // `structure_check._gap_only_zones`).
-              var gapLine = TEILine(
-                kind: .gap(reason: reason), text: reason.isEmpty ? "gap" : reason, rend: rend,
-                element: words?.index(of: element))
-              gapLine.gapZone = breakZone
-              append(gapLine)
-            case "milestone" where element.attribute("unit") == "document":
-              flush()
-              append(.init(kind: .documentBoundary, text: ""))
-            case "milestone" where ownRend.split(whereSeparator: \.isWhitespace).contains("rule"):
-              // A printed rule (`<milestone unit="section" rend="rule"/>`),
-              // set as a block of its own.
-              flush()
-              append(.init(kind: .rule, text: "", rend: blockRend()))
-            case let name where ["docAuthor", "docDate", "docEdition"].contains(name)
-              && !TEIRenderer.titlePageStructure.contains(owner.name):
-              // Within a byline, an imprint or a title, a phrase of it.
-              walk(
-                element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
-                zone: initialZone, gloss: glossing(element))
-            case let name where measured && TEIRenderer.measuredWrappers.contains(name):
-              // On a measured page its words stand on the measured lines
-              // they are printed on: a run-in speech prefix on its speech's
-              // line, a verse line or a stanza on its lines, no line broken,
-              // no block's space added—only a line break (`<lb/>`) places a
-              // line (user, 2026-11-09: wrapping Hamlet Q1's speech prefixes
-              // in `<speaker>` set every line after them a line low). Its
-              // renditions are the measured settings an `<ab>`'s are:
-              // beginning a line, it sets the lines it begins by them—their
-              // leading, indent, alignment and margins (user, 2026-11-10:
-              // Hamlet Q1 p. 5's `<ab rendition>` moved onto its speeches'
-              // `<sp>` set every line at the default leading, 13 em past the
-              // type area), and its block closes after the line it ends in.
-              // Begun within a line, only its type and ink are its words'
-              // (`TEIRendition.asInline`).
-              if beginsLine(element), TEIRendition.placesLines(ownRend) {
-                flush()
-                let entry = lines.count
-                // Begun on a later line of the block it is in, it takes none
-                // of that block's first-line indent (`TEIRendition.laterLine`).
-                let first = lines.count == opened
-                let setting = TEIRendition.cascade(
-                  first ? rend : TEIRendition.laterLine(rend), TEIRenderer.blockSetting(of: ownRend),
-                  .block(first: first))
-                let type = TEIRenderer.typeSetting(of: ownRend)
-                blockPending = true
-                walk(
-                  element, kind: kind, rend: setting, inlineRend: type.isEmpty ? inlineRend : joined(type),
-                  alternative: alternative, zone: initialZone, gloss: glossing(element), opened: entry)
+              descend(
+                element, kind: kind, rend: setting, inlineRend: type.isEmpty ? inlineRend : joined(type),
+                alternative: alternative, zone: initialZone, gloss: glossing(element), opened: entry) {
                 if holdsText() {
                   closingAfterLine.append((entry, setting))
                 } else {
                   close(from: entry, setting)
                   blockPending = true
                 }
-              } else {
-                let breaks = beginsLine(element) && name != "speaker"
-                if breaks {
-                  if holdsText() {
-                    reflowBreakOnNextLB = true
-                  } else {
-                    breakReflow = true
-                  }
+              }
+            } else {
+              let breaks = atStart && name != "speaker"
+              if breaks {
+                if holdsText() {
+                  reflowBreakOnNextLB = true
+                } else {
+                  breakReflow = true
                 }
-                walk(
-                  element, kind: kind, rend: rend, inlineRend: joined(TEIRendition.asInline(ownRend)),
-                  alternative: alternative, zone: initialZone, gloss: glossing(element), opened: opened)
+              }
+              descend(
+                element, kind: kind, rend: rend, inlineRend: joined(TEIRendition.asInline(ownRend)),
+                alternative: alternative, zone: initialZone, gloss: glossing(element), opened: opened) {
                 if breaks && (name == "stage" || name == "head") {
                   if holdsText() {
                     reflowBreakOnNextLB = true
@@ -2042,49 +2161,50 @@
                   }
                 }
               }
-            case let name where measured && (name == "p" || name == "ab") && !beginsLine(element):
-              // On a measured page a speech's block that begins in the line
-              // its run-in prefix opened (`<sp><lb/><speaker>Fort.</speaker>
-              // <ab>Where is…</ab></sp>`) continues that line: only a line
-              // break places a line (user, 2026-11-09: Hamlet Q1 p. 8's prose
-              // speeches set each prefix on a line of its own). Its own type
-              // and ink are its words' (`TEIRendition.asInline`).
-              walk(
-                element, kind: kind, rend: rend, inlineRend: joined(TEIRendition.asInline(ownRend)),
-                alternative: alternative, zone: initialZone, gloss: glossing(element), opened: opened)
-            case "p", "lg", "l", "head", "div", "speaker", "stage", "fw", "item", "docTitle", "titlePart",
-              "docImprint", "byline", "docAuthor", "docDate", "docEdition", "epigraph", "argument", "imprimatur", "entry":
-              flush()
-              let setting = blockRend()
-              let entry = lines.count
-              blockPending = true
-              let isParagraph = element.name == "p" || element.name == "lg"
-              if isParagraph { paragraphPending = true }
-              // An epigraph boxes its lines: set as a whole by its rend,
-              // its lines by their own. A block with a printed box
-              // (`border-style`) sets its lines in it: the box's own setting
-              // is the box's, the rest of its setting its lines'.
-              let epigraph = element.name == "epigraph"
-              let bordered = !epigraph && TEIRendition.drawsBox(setting)
-              let setsBox = epigraph || bordered
-              let outerBox = currentBox
-              if epigraph { currentBox = ownRend }
-              if bordered { currentBox = boxRend(setting) }
-              // A block begins a line of its own; only furniture set beside
-              // furniture (a page number, then a running head) shares one.
-              if element.name != "fw" { lineBroken = true }
-              let blockKind: TEILine.Kind
-              switch element.name {
-              case "head": blockKind = .heading
-              case "speaker": blockKind = .speaker
-              case "stage": blockKind = .stage
-              case "fw": blockKind = .forme(.from(element.attribute("type")))
-              default: blockKind = kind
-              }
-              walk(
-                element, kind: blockKind,
-                rend: epigraph ? rend : bordered ? TEIRendition.inside(box: setting) : setting,
-                inlineRend: inlineRend, gloss: glossing(element), opened: entry)
+            }
+          case let name where measured && (name == "p" || name == "ab") && !beginsLine(element):
+            // On a measured page a speech's block that begins in the line
+            // its run-in prefix opened (`<sp><lb/><speaker>Fort.</speaker>
+            // <ab>Where is…</ab></sp>`) continues that line: only a line
+            // break places a line (user, 2026-11-09: Hamlet Q1 p. 8's prose
+            // speeches set each prefix on a line of its own). Its own type
+            // and ink are its words' (`TEIRendition.asInline`).
+            descend(
+              element, kind: kind, rend: rend, inlineRend: joined(TEIRendition.asInline(ownRend)),
+              alternative: alternative, zone: initialZone, gloss: glossing(element), opened: opened)
+          case "p", "lg", "l", "head", "div", "speaker", "stage", "fw", "item", "docTitle", "titlePart",
+            "docImprint", "byline", "docAuthor", "docDate", "docEdition", "epigraph", "argument", "imprimatur", "entry":
+            flush()
+            let setting = blockRend()
+            let entry = lines.count
+            blockPending = true
+            let isParagraph = element.name == "p" || element.name == "lg"
+            if isParagraph { paragraphPending = true }
+            // An epigraph boxes its lines: set as a whole by its rend,
+            // its lines by their own. A block with a printed box
+            // (`border-style`) sets its lines in it: the box's own setting
+            // is the box's, the rest of its setting its lines'.
+            let epigraph = element.name == "epigraph"
+            let bordered = !epigraph && TEIRendition.drawsBox(setting)
+            let setsBox = epigraph || bordered
+            let outerBox = currentBox
+            if epigraph { currentBox = ownRend }
+            if bordered { currentBox = boxRend(setting) }
+            // A block begins a line of its own; only furniture set beside
+            // furniture (a page number, then a running head) shares one.
+            if element.name != "fw" { lineBroken = true }
+            let blockKind: TEILine.Kind
+            switch element.name {
+            case "head": blockKind = .heading
+            case "speaker": blockKind = .speaker
+            case "stage": blockKind = .stage
+            case "fw": blockKind = .forme(.from(element.attribute("type")))
+            default: blockKind = kind
+            }
+            descend(
+              element, kind: blockKind,
+              rend: epigraph ? rend : bordered ? TEIRendition.inside(box: setting) : setting,
+              inlineRend: inlineRend, gloss: glossing(element), opened: entry) {
               flush()
               if !setsBox { close(from: entry, setting) }
               if element.name == "p" || element.name == "entry" {
@@ -2109,88 +2229,85 @@
               if isParagraph { paragraphPending = true }
               if setsBox { currentBox = outerBox }
               if element.name != "fw" { lineBroken = true }
-            case "table":
-              flush()
-              let children = element.elements
-              let caption = children.filter { $0.name == "head" }.flatMap {
-                rendering(
-                  from: $0, highlights: highlights, words: words, zones: zones,
-                  inheritedPreservation: preserving.contains(ObjectIdentifier($0)), renditions: renditions)
-              }
-              let rows = children.filter { $0.name == "row" }.map { row in
-                TEITable.Row(
-                  cells: row.elements.filter { $0.name == "cell" }.map { cell in
-                    TEITable.Cell(
-                      lines: rendering(
-                        from: cell, highlights: highlights, words: words, zones: zones,
-                        inheritedPreservation: preserving.contains(ObjectIdentifier(cell)), renditions: renditions),
-                      isLabel: row.attribute("role") == "label"
-                        || cell.attribute("role") == "label",
-                      rows: max(1, Int(cell.attribute("rows")) ?? 1),
-                      columns: max(1, Int(cell.attribute("cols")) ?? 1)
-                    )
-                  })
-              }
-              let table = TEITable(caption: caption, rows: rows, type: element.attribute("type"))
-              let text = (caption + rows.flatMap { $0.cells.flatMap(\.lines) }).map(\.text).joined(
-                separator: " ")
-              append(.init(kind: .table(table), text: text, rend: blockRend()))
-            case "figure":
-              flush()
-              let descriptions = element.elements.filter {
-                $0.name == "figDesc" || $0.name == "desc"
-              }
-              let description = descriptions.flatMap {
-                rendering(from: $0, inheritedPreservation: preserving.contains(ObjectIdentifier($0)), renditions: renditions)
-              }.map(\.text)
-                .joined(separator: " ")
-              let drawing = element.elements.first {
-                $0.name == "graphic" && $0.attribute("mimeType") == TEIRenderer.drawingMIMEType
-              }
-              // Its own setting (gnorium-python `base_tei._figure`: its size and its place across, in
-              // the body's em, as the scan has them), which a page set in its type area draws it at.
-              append(
-                .init(
-                  kind: .figure(
-                    type: element.attribute("type"), zone: zone(of: element),
-                    graphic: drawing.map { $0.attribute("url") }.flatMap {
-                      Self.isSafeURL($0, allowFragment: false) ? $0 : nil
-                    }),
-                  text: description, rend: blockRend(), element: words?.index(of: element)))
-              // Captions, tables, and diagram labels remain readable even when
-              // the graphic has no usable crop. figDesc is descriptive metadata.
-              // Its caption's text that is no word opens the figure's gloss.
-              walk(element, kind: kind, rend: rend, inlineRend: inlineRend, gloss: words?.index(of: element) ?? gloss) {
-                node in
-                if case .element(let child) = node {
-                  return child.name != "figDesc" && child.name != "desc"
-                }
-                return true
-              }
+            }
+          case "table":
+            flush()
+            let tablePreserves = preserves(element, inheriting: frame.preserved)
+            let children = element.elements
+            let caption = children.filter { $0.name == "head" }.flatMap {
+              rendering(
+                from: $0, highlights: highlights, words: words, zones: zones,
+                inheritedPreservation: tablePreserves, renditions: renditions)
+            }
+            let rows = children.filter { $0.name == "row" }.map { row in
+              TEITable.Row(
+                cells: row.elements.filter { $0.name == "cell" }.map { cell in
+                  TEITable.Cell(
+                    lines: rendering(
+                      from: cell, highlights: highlights, words: words, zones: zones,
+                      inheritedPreservation: preserves(row, inheriting: tablePreserves), renditions: renditions),
+                    isLabel: row.attribute("role") == "label"
+                      || cell.attribute("role") == "label",
+                    rows: max(1, Int(cell.attribute("rows")) ?? 1),
+                    columns: max(1, Int(cell.attribute("cols")) ?? 1)
+                  )
+                })
+            }
+            let table = TEITable(caption: caption, rows: rows, type: element.attribute("type"))
+            let text = (caption + rows.flatMap { $0.cells.flatMap(\.lines) }).map(\.text).joined(
+              separator: " ")
+            append(.init(kind: .table(table), text: text, rend: blockRend()))
+          case "figure":
+            flush()
+            let descriptions = element.elements.filter {
+              $0.name == "figDesc" || $0.name == "desc"
+            }
+            let description = descriptions.flatMap {
+              rendering(from: $0, inheritedPreservation: preserves(element, inheriting: frame.preserved), renditions: renditions)
+            }.map(\.text)
+              .joined(separator: " ")
+            let drawing = element.elements.first {
+              $0.name == "graphic" && $0.attribute("mimeType") == TEIRenderer.drawingMIMEType
+            }
+            // Its own setting (gnorium-python `base_tei._figure`: its size and its place across, in
+            // the body's em, as the scan has them), which a page set in its type area draws it at.
+            append(
+              .init(
+                kind: .figure(
+                  type: element.attribute("type"), zone: zone(of: element),
+                  graphic: drawing.map { $0.attribute("url") }.flatMap {
+                    Self.isSafeURL($0, allowFragment: false) ? $0 : nil
+                  }),
+                text: description, rend: blockRend(), element: words?.index(of: element)))
+            // Captions, tables, and diagram labels remain readable even when
+            // the graphic has no usable crop. figDesc is descriptive metadata.
+            // Its caption's text that is no word opens the figure's gloss.
+            descend(element, kind: kind, rend: rend, inlineRend: inlineRend, gloss: words?.index(of: element) ?? gloss) {
               flush()
               blockPending = true
-            case "ab":
-              // An anonymous block (gnorium-python `base_tei`: a run of
-              // lines set alike, or one on a ground of its own—a shaded box,
-              // a tinted panel, user, 2026-10-25: `background-color`,
-              // `base_tei.fills`—or in a printed rule): a block of its own;
-              // boxed, its box draws the ground as encoded, in every
-              // theme, and its inset, and its lines are set inside it. Its
-              // ink and its type's size are its words' own.
-              flush()
-              let entry = lines.count
-              blockPending = true
-              lineBroken = true
-              let setting = TEIRendition.cascade(
-                rend, TEIRenderer.blockSetting(of: ownRend), .block(first: lines.count == opened && runs.isEmpty))
-              let type = TEIRenderer.typeSetting(of: ownRend)
-              let boxed = TEIRendition.drawsBox(setting)
-              let outerBox = currentBox
-              if boxed { currentBox = boxRend(setting) }
-              walk(
-                element, kind: kind, rend: boxed ? TEIRendition.inside(box: setting) : setting,
-                inlineRend: type.isEmpty ? inlineRend : joined(type), alternative: alternative, zone: initialZone,
-                gloss: glossing(element), opened: entry)
+            }
+          case "ab":
+            // An anonymous block (gnorium-python `base_tei`: a run of
+            // lines set alike, or one on a ground of its own—a shaded box,
+            // a tinted panel, user, 2026-10-25: `background-color`,
+            // `base_tei.fills`—or in a printed rule): a block of its own;
+            // boxed, its box draws the ground as encoded, in every
+            // theme, and its inset, and its lines are set inside it. Its
+            // ink and its type's size are its words' own.
+            flush()
+            let entry = lines.count
+            blockPending = true
+            lineBroken = true
+            let setting = TEIRendition.cascade(
+              rend, TEIRenderer.blockSetting(of: ownRend), .block(first: lines.count == opened && runs.isEmpty))
+            let type = TEIRenderer.typeSetting(of: ownRend)
+            let boxed = TEIRendition.drawsBox(setting)
+            let outerBox = currentBox
+            if boxed { currentBox = boxRend(setting) }
+            descend(
+              element, kind: kind, rend: boxed ? TEIRendition.inside(box: setting) : setting,
+              inlineRend: type.isEmpty ? inlineRend : joined(type), alternative: alternative, zone: initialZone,
+              gloss: glossing(element), opened: entry) {
               flush()
               if !boxed { close(from: entry, setting) }
               Self.markReflowBreaks(in: &lines, from: entry, setting: setting, textBlock: textBlock)
@@ -2199,25 +2316,24 @@
               breakReflow = false
               reflowBreakOnNextLB = false
               if boxed { currentBox = outerBox }
-            default:
-              // Words, punctuation, sentences, glyphs, names, dates, numbers,
-              // quotes and references add nothing to the reading but
-              // their text. How an element around a block's text is set
-              // (a title page's, a closer's: align, indent, hanging) is
-              // its lines' setting; its inline rendition is none of it.
-              let setting = TEIRenderer.blockSetting(of: ownRend)
-              // Its ink and its type's size (a stamp's blue, a byline's
-              // smaller type) are its words' own, as a <hi>'s would be.
-              let type = TEIRenderer.typeSetting(of: ownRend)
-              walk(
-                element, kind: kind, rend: setting.isEmpty ? rend : TEIRendition.cascade(rend, setting, .inline),
-                inlineRend: type.isEmpty ? inlineRend : joined(type),
-                alternative: alternative, zone: initialZone, gloss: glossing(element), opened: opened)
             }
+          default:
+            // Words, punctuation, sentences, glyphs, names, dates, numbers,
+            // quotes and references add nothing to the reading but
+            // their text. How an element around a block's text is set
+            // (a title page's, a closer's: align, indent, hanging) is
+            // its lines' setting; its inline rendition is none of it.
+            let setting = TEIRenderer.blockSetting(of: ownRend)
+            // Its ink and its type's size (a stamp's blue, a byline's
+            // smaller type) are its words' own, as a <hi>'s would be.
+            let type = TEIRenderer.typeSetting(of: ownRend)
+            descend(
+              element, kind: kind, rend: setting.isEmpty ? rend : TEIRendition.cascade(rend, setting, .inline),
+              inlineRend: type.isEmpty ? inlineRend : joined(type),
+              alternative: alternative, zone: initialZone, gloss: glossing(element), opened: opened)
           }
         }
       }
-      walk(owner)
       flush()
       closeAtBreak()
       // Only gap-only lines keep their scan zone; a line that holds both a gap and transcribed text

@@ -138,6 +138,9 @@ final class TEIQuoteTests: XCTestCase {
     XCTAssertEqual(highlights["https://example.org/iiif/p1"], [.init(22..<34, kind: .sentence), .init(30..<34, kind: .title)])
     XCTAssertEqual(highlights["https://example.org/iiif/p2"], [.init(0..<13, kind: .sentence)])
     XCTAssertNil(highlights["https://example.org/iiif/p0"])
+    let words = TEIRenderer.quoteWords(in: pages, frameID: "https://example.org/iiif/p1", start: word, end: word)
+    XCTAssertEqual(words.filter(\.isTitle).map(\.word.surface), ["word"])
+    XCTAssertTrue(words.contains { $0.word.surface == "goes" && !$0.isTitle })
 
     let read = TEIRenderer.pages(in: document, highlights: highlights)
     func marked(_ page: TEIPage) -> [String] {
