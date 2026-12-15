@@ -32,6 +32,24 @@ final class TEIQuoteTests: XCTestCase {
     XCTAssertNil(TEIRenderer.quote(in: pages, frameID: "a", start: wrong, end: wrong))
   }
 
+  func testSeveralFormsShareOneContinuedSentenceAndOneStaleFormRejectsTheGroup() throws {
+    let xml = """
+      <TEI><text><body><pb facs="a/full/max/0/default.jpg"/><p><s part="I">They \
+      <w xml:id="w1"><m xml:id="m1">re</m>turn</w> and <w xml:id="w2">stay</w></s>\
+      <pb facs="b/full/max/0/default.jpg"/><s part="F">there.</s></p></body></text></TEI>
+      """
+    let pages = TEIRenderer.pages(in: xml)
+    var spans = try XCTUnwrap(TEIRenderer.quoteSpans(of: ["m1", "w2", "m1"], on: pages[0]))
+    let marks = try XCTUnwrap(TEIRenderer.quote(in: pages, frameID: "a", spans: spans))
+    XCTAssertEqual(marks["a"]?.filter { $0.kind == .title }.map(\.range), [5..<7, 16..<20])
+    XCTAssertEqual(marks["a"]?.filter { $0.kind == .sentence }.count, 1)
+    XCTAssertEqual(marks["b"]?.filter { $0.kind == .sentence }.count, 1)
+    let stale = TEIWordPosition(line: 1, word: 1, surface: "Something else")
+    spans.append((stale, stale))
+    XCTAssertNil(TEIRenderer.quote(in: pages, frameID: "a", spans: spans))
+    XCTAssertNil(TEIRenderer.quote(in: pages, frameID: "a", spans: []))
+  }
+
   func testNamedPartsUseScalarOffsetsAndRejectAmbiguousIDs() throws {
     let xml = """
       <TEI><text><body><pb facs="a/full/max/0/default.jpg"/><p><s><w xml:id="word">\

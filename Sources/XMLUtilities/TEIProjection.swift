@@ -850,6 +850,17 @@
       in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition,
       endFrameID: String? = nil
     ) -> [String: [TEIHighlight]]? {
+      quote(in: pages, frameID: frameID, spans: [(start, end)], endFrameID: endFrameID)
+    }
+
+    /// All selected forms on one page. Share the projection, its word
+    /// numbers and any continued sentences. If one anchor has gone stale,
+    /// the selection as a whole cannot stand for the filed evidence.
+    public static func quote(
+      in pages: [TEIPage], frameID: String, spans: [(start: TEIWordPosition, end: TEIWordPosition)],
+      endFrameID: String? = nil
+    ) -> [String: [TEIHighlight]]? {
+      guard !spans.isEmpty else { return nil }
       let ids = pages.map { serviceID(ofFacsimile: $0.facsimileURL) }
       guard let at = ids.firstIndex(of: frameID) else { return nil }
       // A quote normally needs only its own leaf. A broken word or an
@@ -863,9 +874,6 @@
       }
       let projection = projected(at)
       let units = projection.units
-      if start.morphemeID != nil || end.morphemeID != nil {
-        guard start == end, endFrameID == nil || endFrameID == frameID else { return nil }
-      }
       // Each word's whole surface: a word broken over the page break is its
       // parts on the pages it runs over.
       func located(_ position: TEIWordPosition, on index: Int) -> TEIProjection.Unit? {
@@ -884,90 +892,110 @@
         guard TEIProjection.fold(surface) == TEIProjection.fold(position.surface) else { return nil }
         return unit
       }
-      if let endFrameID, endFrameID != frameID {
-        guard at + 1 < ids.count, ids[at + 1] == endFrameID, let first = located(start, on: at),
-          let last = located(end, on: at + 1)
-        else { return nil }
-        let next = projected(at + 1)
-        // Each page's part of the sentence and of the words: the first
-        // page from the first word on, the next up to the last.
-        func sentence(_ page: TEIProjection, holding offset: Int) -> Range<Int>? {
-          page.sentences.filter { $0.range.contains(offset) }.min { $0.range.count < $1.range.count }?.range
-        }
-        var highlights: [String: [TEIHighlight]] = [:]
-        let opening = sentence(projection, holding: first.range.lowerBound)
-          ?? (first.range.lowerBound..<projection.size)
-        let closing = sentence(next, holding: max(last.range.upperBound - 1, 0))
-          ?? (0..<last.range.upperBound)
-        highlights[frameID] = [
-          .init(min(opening.lowerBound, first.range.lowerBound)..<projection.size, kind: .sentence),
-          .init(first.range.lowerBound..<projection.size, kind: .title),
-        ]
-        highlights[endFrameID] = [
-          .init(0..<max(closing.upperBound, last.range.upperBound), kind: .sentence),
-          .init(0..<last.range.upperBound, kind: .title),
-        ]
-        return highlights
-      }
-      func located(_ position: TEIWordPosition) -> TEIProjection.Unit? { located(position, on: at) }
-      guard let first = located(start), let last = located(end), first.range.lowerBound < last.range.upperBound
-      else { return nil }
-      let title: Range<Int>
-      if let id = start.morphemeID {
-        guard let part = projection.morphemes[id], !part.isEmpty, first.element == "w",
-          first.range.contains(part.lowerBound), part.upperBound <= first.range.upperBound
-        else { return nil }
-        title = part
-      } else {
-        title = first.range.lowerBound..<last.range.upperBound
-      }
-      var highlights: [String: [TEIHighlight]] = [:]
+      var sorted: [Int: [TEIProjection.Sentence]] = [:]
       func ordered(_ index: Int) -> [TEIProjection.Sentence] {
-        projected(index).sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        if let cached = sorted[index] { return cached }
+        let sentences = projected(index).sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        sorted[index] = sentences
+        return sentences
       }
       let here = ordered(at)
-      if let own = here.indices.filter({ i in
-        here[i].range.lowerBound <= title.lowerBound && title.upperBound <= here[i].range.upperBound
-      }).min(by: { here[$0].range.count < here[$1].range.count }) {
-        var low = own
-        var high = own
-        let continued = ["M", "F"]
-        let continuing = ["I", "M"]
-        var sequence = here.map { (page: at, sentence: $0) }
-        var before = at
-        while continued.contains(sequence[low].sentence.part) {
-          if low == 0 {
-            while low == 0 && before > 0 {
-              before -= 1
-              let earlier = ordered(before).map { (page: before, sentence: $0) }
-              sequence.insert(contentsOf: earlier, at: 0)
-              low += earlier.count
-              high += earlier.count
+      func marks(from start: TEIWordPosition, to end: TEIWordPosition) -> [String: [TEIHighlight]]? {
+        if start.morphemeID != nil || end.morphemeID != nil {
+          guard start == end, endFrameID == nil || endFrameID == frameID else { return nil }
+        }
+        if let endFrameID, endFrameID != frameID {
+          guard at + 1 < ids.count, ids[at + 1] == endFrameID, let first = located(start, on: at),
+            let last = located(end, on: at + 1)
+          else { return nil }
+          let next = projected(at + 1)
+          // Each page's part of the sentence and of the words: the first
+          // page from the first word on, the next up to the last.
+          func sentence(_ page: TEIProjection, holding offset: Int) -> Range<Int>? {
+            page.sentences.filter { $0.range.contains(offset) }.min { $0.range.count < $1.range.count }?.range
+          }
+          var highlights: [String: [TEIHighlight]] = [:]
+          let opening = sentence(projection, holding: first.range.lowerBound)
+            ?? (first.range.lowerBound..<projection.size)
+          let closing = sentence(next, holding: max(last.range.upperBound - 1, 0))
+            ?? (0..<last.range.upperBound)
+          highlights[frameID] = [
+            .init(min(opening.lowerBound, first.range.lowerBound)..<projection.size, kind: .sentence),
+            .init(first.range.lowerBound..<projection.size, kind: .title),
+          ]
+          highlights[endFrameID] = [
+            .init(0..<max(closing.upperBound, last.range.upperBound), kind: .sentence),
+            .init(0..<last.range.upperBound, kind: .title),
+          ]
+          return highlights
+        }
+        guard let first = located(start, on: at), let last = located(end, on: at),
+          first.range.lowerBound < last.range.upperBound
+        else { return nil }
+        let title: Range<Int>
+        if let id = start.morphemeID {
+          guard let part = projection.morphemes[id], !part.isEmpty, first.element == "w",
+            first.range.contains(part.lowerBound), part.upperBound <= first.range.upperBound
+          else { return nil }
+          title = part
+        } else {
+          title = first.range.lowerBound..<last.range.upperBound
+        }
+        var highlights: [String: [TEIHighlight]] = [:]
+        if let own = here.indices.filter({ i in
+          here[i].range.lowerBound <= title.lowerBound && title.upperBound <= here[i].range.upperBound
+        }).min(by: { here[$0].range.count < here[$1].range.count }) {
+          var low = own
+          var high = own
+          let continued = ["M", "F"]
+          let continuing = ["I", "M"]
+          var sequence = here.map { (page: at, sentence: $0) }
+          var before = at
+          while continued.contains(sequence[low].sentence.part) {
+            if low == 0 {
+              while low == 0 && before > 0 {
+                before -= 1
+                let earlier = ordered(before).map { (page: before, sentence: $0) }
+                sequence.insert(contentsOf: earlier, at: 0)
+                low += earlier.count
+                high += earlier.count
+              }
             }
+            guard low > 0, continuing.contains(sequence[low - 1].sentence.part) else { break }
+            low -= 1
           }
-          guard low > 0, continuing.contains(sequence[low - 1].sentence.part) else { break }
-          low -= 1
-        }
-        var after = at
-        while continuing.contains(sequence[high].sentence.part) {
-          while high + 1 == sequence.count && after + 1 < pages.count {
-            after += 1
-            sequence += ordered(after).map { (page: after, sentence: $0) }
+          var after = at
+          while continuing.contains(sequence[high].sentence.part) {
+            while high + 1 == sequence.count && after + 1 < pages.count {
+              after += 1
+              sequence += ordered(after).map { (page: after, sentence: $0) }
+            }
+            guard high + 1 < sequence.count, continued.contains(sequence[high + 1].sentence.part) else { break }
+            high += 1
           }
-          guard high + 1 < sequence.count, continued.contains(sequence[high + 1].sentence.part) else { break }
-          high += 1
+          for entry in sequence[low...high] {
+            highlights[ids[entry.page], default: []].append(.init(entry.sentence.range, kind: .sentence))
+          }
+        } else {
+          // The words' lines: from the line end before the first to the line end after the last.
+          let breaks = projection.breaks
+          let from = first.line >= 2 && first.line - 2 < breaks.count ? breaks[first.line - 2] : 0
+          let to = last.line - 1 < breaks.count ? breaks[last.line - 1] : projection.size
+          highlights[frameID, default: []].append(.init(min(from, title.lowerBound)..<max(to, title.upperBound), kind: .sentence))
         }
-        for entry in sequence[low...high] {
-          highlights[ids[entry.page], default: []].append(.init(entry.sentence.range, kind: .sentence))
-        }
-      } else {
-        // The words' lines: from the line end before the first to the line end after the last.
-        let breaks = projection.breaks
-        let from = first.line >= 2 && first.line - 2 < breaks.count ? breaks[first.line - 2] : 0
-        let to = last.line - 1 < breaks.count ? breaks[last.line - 1] : projection.size
-        highlights[frameID, default: []].append(.init(min(from, title.lowerBound)..<max(to, title.upperBound), kind: .sentence))
+        highlights[frameID, default: []].append(.init(title, kind: .title))
+        return highlights
       }
-      highlights[frameID, default: []].append(.init(title, kind: .title))
+      if spans.count == 1 { return marks(from: spans[0].start, to: spans[0].end) }
+      var highlights: [String: [TEIHighlight]] = [:]
+      for span in spans {
+        guard let own = marks(from: span.start, to: span.end) else { return nil }
+        for (id, ranges) in own {
+          for mark in ranges where !(highlights[id]?.contains(mark) ?? false) {
+            highlights[id, default: []].append(mark)
+          }
+        }
+      }
       return highlights
     }
 
