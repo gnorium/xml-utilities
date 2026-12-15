@@ -103,12 +103,15 @@ final class TEIQuoteTests: XCTestCase {
     XCTAssertEqual(place(of: "The"), .init(line: 1, word: 1))
     XCTAssertEqual(place(of: "Compu-"), .init(line: 1, word: 2))
     XCTAssertEqual(place(of: "tors"), .init(line: 1, word: 2))
-    XCTAssertEqual(place(of: ","), .init(line: 1, word: 3))
-    XCTAssertEqual(place(of: "e"), .init(line: 1, word: 4))
-    XCTAssertEqual(place(of: "ry"), .init(line: 1, word: 4))
+    // A divided word keeps its starting place. Following tokens are on
+    // the next physical line, even across break="no" (tei-line-word-v6).
+    XCTAssertEqual(place(of: ","), .init(line: 2, word: 1))
+    XCTAssertEqual(place(of: "e"), .init(line: 2, word: 2))
+    XCTAssertEqual(place(of: "ry"), .init(line: 2, word: 2))
     XCTAssertNil(place(of: " "))
     let words = TEIRenderer.words(of: .init(label: "", facsimileURL: "", lines: [], markup: markup))
     XCTAssertEqual(words.map(\.surface), ["The", "Compu-tors", ",", "vry"])
+    XCTAssertEqual(words.map(\.place), ["The", "tors", ",", "ry"].compactMap(place))
     XCTAssertEqual(words[1].wordClass, "noun")
     XCTAssertEqual(words[1].element, "w")
     XCTAssertEqual(words[2].element, "pc")

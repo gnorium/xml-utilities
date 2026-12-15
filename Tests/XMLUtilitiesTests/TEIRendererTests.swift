@@ -2,6 +2,39 @@ import XCTest
 import XMLUtilities
 
 final class TEIRendererTests: XCTestCase {
+  /// A divisional heading can start well below the work's normal top line.
+  /// The heading and the measured block agree on the white above it (Q1 p. 3).
+  func testInsetHeadingKeepsItsMeasuredHeadWithinTheWorksLeaf() throws {
+    func area(_ content: String, block: String = "200,250 800,250 800,800 200,800") throws -> TEIPageTypeArea {
+      let image = "https://example.org/page/full/max/0/default.jpg"
+      let xml = ##"""
+        <TEI><teiHeader><encodingDesc><tagsDecl>
+        <rendition xml:id="text-block" scheme="css" selector="text">font-size:10px;inline-size:60em;block-size:70em;margin:10em 20em 20em 20em;max-inline-size:100em</rendition>
+        </tagsDecl></encodingDesc></teiHeader><facsimile>
+        <surface n="1" ulx="0" uly="0" lrx="1000" lry="1000"><graphic url="\##(image)" width="1000px" height="1000px"/>
+        <zone type="leaf" points="0,0 1000,0 1000,1000 0,1000"/>
+        <zone type="textblock" points="\##(block)" style="font-size:10px"/>
+        <zone xml:id="L1" ulx="250" uly="250" lrx="750" lry="270"/>
+        </surface></facsimile><text><body><pb n="1" facs="\##(image)"/>\##(content)</body></text></TEI>
+        """##
+      return try XCTUnwrap(TEIRenderer.pages(in: xml).first?.typeArea)
+    }
+    let heading = ##"<head><lb facs="#L1"/>The Tragicall Hiſtorie of</head>"##
+    let inset = try area(heading)
+    XCTAssertEqual(inset.head, 25, accuracy: 0.001)
+    XCTAssertEqual(inset.height, 55, accuracy: 0.001)
+    XCTAssertEqual(inset.head + inset.height + inset.foot, 100, accuracy: 0.001)
+    XCTAssertEqual(inset.measure, 60)
+    // The untagged reading and the refined heading stand on the same line.
+    XCTAssertEqual(try area(##"<ab><lb facs="#L1"/>A</ab>"##), inset)
+    // Preserve explicit leading space, full blocks and inconclusive measurements.
+    XCTAssertEqual(try area(#"<space dim="vertical" quantity="15" unit="em"/>"# + heading).head, 10)
+    XCTAssertEqual(try area(##"<head style="margin-block-start:15em"><lb facs="#L1"/>A</head>"##).head, 10)
+    XCTAssertEqual(try area(heading, block: "200,250 800,250 800,950 200,950").head, 10)
+    XCTAssertEqual(try area("<head>A</head>").head, 10)
+    XCTAssertEqual(try area(heading, block: "200,150 800,150 800,800 200,800").head, 10)
+  }
+
   /// A document's language is what its own data says: its text's
   /// xml:lang, else its header's langUsage; never its letters.
   func testADocumentsLanguageIsWhatItsDataSays() {

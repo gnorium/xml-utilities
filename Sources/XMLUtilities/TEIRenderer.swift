@@ -108,7 +108,7 @@
     /// off its lettering; as filed, before Integration, it is its leaf.
     public var typeArea: TEIPageTypeArea? {
       Self.leafTypeArea(of: textBlock, lines: lines)
-        ?? Self.typeArea(renditions: renditions, textBlock: textBlock, workPage: workPage)
+        ?? Self.typeArea(renditions: renditions, textBlock: textBlock, workPage: workPage, first: lines.first)
     }
 
     /// The page's scan's width in the em the page is set in (TEIView's
@@ -166,7 +166,8 @@
     }
 
     static func typeArea(
-      renditions: [String: String], textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?
+      renditions: [String: String], textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?,
+      first: TEILine?
     ) -> TEIPageTypeArea? {
       guard let work = TEIRendition.typeArea(in: renditions) ?? textBlock?.typeArea else { return nil }
       var page: (width: Double, height: Double)?
@@ -176,9 +177,30 @@
       {
         page = (textBlock.paperWidth / work.body, textBlock.paperHeight / work.body)
       }
+      let inset = page == nil ? firstLineInset(first, in: textBlock, work: work) : 0
       return TEIPageTypeArea(
-        measure: work.measure, height: work.height, head: work.head, foot: work.foot, inner: work.inner,
+        measure: work.measure, height: work.height - inset, head: work.head + inset, foot: work.foot, inner: work.inner,
         outer: work.outer, recto: textBlock?.recto ?? true, pageWidth: page?.width ?? 0, pageHeight: page?.height ?? 0)
+    }
+
+    /// A short text block may start well below the usual first
+    /// line (Hamlet Q1 p. 3). Keep that space within the work's leaf only
+    /// when the first line confirms the measured block. A leading
+    /// <space> is already a line of its own, so it cannot count twice.
+    private static func firstLineInset(_ first: TEILine?, in block: TEITextBlock?, work: TEIWorkTypeArea) -> Double {
+      guard let first, isMainText(first), first.box.isEmpty, let zone = first.zone,
+        let block, !block.derived, let leaf = block.leafBox, leaf.bottom > leaf.top,
+        let margins = block.margins, let size = block.size,
+        TEIRendition.css(from: first.rend, only: ["margin-block-start"]).isEmpty
+      else { return 0 }
+      let line = zone.percent
+      let lineHeight = line.height / 100 * block.frameHeight
+      let top = line.y / 100 * block.frameHeight - leaf.top
+      guard lineHeight > 0, abs(top - margins.head) <= lineHeight else { return 0 }
+      let scale = (work.head + work.height + work.foot) / (leaf.bottom - leaf.top)
+      let inset = margins.head * scale - work.head
+      guard inset > lineHeight * scale, size.height > 0, inset + size.height * scale <= work.height else { return 0 }
+      return inset
     }
 
     /// A figure's setting (gnorium-python `base_tei._figure`): its size and
@@ -918,7 +940,7 @@
           in: markup, highlights: highlights, marksWords: marksWords, zones: zones, renditions: renditions,
           textBlock: textBlock)
         let area = TEIPage.leafTypeArea(of: textBlock, lines: read)
-          ?? TEIPage.typeArea(renditions: renditions, textBlock: textBlock, workPage: workPage)
+          ?? TEIPage.typeArea(renditions: renditions, textBlock: textBlock, workPage: workPage, first: read.first)
         return TEIPage.placedByZone(read, typeArea: area, textBlock: textBlock)
       }
     }

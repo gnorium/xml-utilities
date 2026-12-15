@@ -65,10 +65,12 @@ final class TEIEncodingTests: XCTestCase {
     XCTAssertNil(runs.first { $0.text == "12" }?.element, "numbers and punctuation are words too")
     XCTAssertNil(runs.first { $0.text == "1611" }?.element)
     XCTAssertNil(runs.first { $0.text == "." }?.element)
-    let folio = try XCTUnwrap(page.lines.first { if case .forme = $0.kind { return true } else { return false } }?.element)
+    // The folio is a word. The page-number element is reached through its place.
+    let folio = try XCTUnwrap(runs.first { $0.text == "12" }?.word)
+    XCTAssertEqual(folio, .init(line: 1, word: 1))
     let gap = try XCTUnwrap(page.lines.first { if case .gap = $0.kind { return true } else { return false } }?.element)
 
-    let fw = try XCTUnwrap(TEIRenderer.encoding(of: page, element: folio))
+    let fw = try XCTUnwrap(TEIRenderer.encoding(of: page, at: folio))
     XCTAssertEqual(fw.map(\.element), ["fw"])
     XCTAssertEqual(fw.first?.attribute("type"), "pageNum")
     XCTAssertEqual(fw.first?.text, "12")
@@ -90,12 +92,15 @@ final class TEIEncodingTests: XCTestCase {
     XCTAssertEqual(encoding.map(\.element), ["figure", "head", "figDesc"])
     XCTAssertEqual(encoding.first { $0.element == "head" }?.text, "The Globe, 1612")
     XCTAssertEqual(encoding.first { $0.element == "figDesc" }?.text, "A round playhouse.")
-    // Every word, comma and number of the caption opens its own gloss; the white space between them, the figure's.
+    // Caption words have their own gloss. Spaces cannot create invisible targets.
     let runs = page.lines.flatMap(\.runs)
     XCTAssertNil(runs.first { $0.text == "Globe" }?.element)
     XCTAssertNil(runs.first { $0.text == "," }?.element)
     XCTAssertNil(runs.first { $0.text == "1612" }?.element)
-    XCTAssertEqual(runs.first { $0.text == " " }?.element, figure)
+    let spaces = runs.filter { $0.text == " " }
+    XCTAssertFalse(spaces.isEmpty)
+    XCTAssertTrue(spaces.allSatisfy { $0.word == nil && $0.element == nil })
+    XCTAssertTrue(["Globe", ",", "1612"].allSatisfy { text in runs.contains { $0.text == text && $0.word != nil } })
   }
 
   func testSplitWordsKeepTheAncestorsOfEveryOwnedPart() throws {
