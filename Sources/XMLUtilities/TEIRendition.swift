@@ -397,7 +397,20 @@ public enum TEIRendition {
   /// The renditions a TEI document, page or header declares (its work
   /// type area and type scale among them), as `TEIPage.renditions` keeps them.
   public static func declarations(of xml: String) -> [String: String] {
-    declarations(in: TEIMarkup.document(xml))
+    // A manuscript can have tens of thousands of word zones but just a
+    // few declarations in the header. Keep the full parser for fragments,
+    // later declarations (including qualified names), and ambiguous ends.
+    if xml.utf8.count >= TEIRenderer.PageIndex.threshold,
+      let close = xml.range(of: "</teiHeader>", options: .literal),
+      xml.range(of: "<rendition", options: .literal, range: close.upperBound..<xml.endIndex) == nil,
+      xml.range(of: ":rendition", options: .literal, range: close.upperBound..<xml.endIndex) == nil
+    {
+      let prefix = String(xml[..<close.upperBound])
+      if !prefix.contains("<!--"), !prefix.contains("<![CDATA["), !prefix.contains("<!DOCTYPE") {
+        return declarations(in: TEIMarkup.document(prefix))
+      }
+    }
+    return declarations(in: TEIMarkup.document(xml))
   }
 
   // MARK: - The witness's renditions in a header

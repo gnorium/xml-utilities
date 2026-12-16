@@ -897,7 +897,7 @@
       let zoneIDs = TEIFacsimile.zoneIDs(in: facsimile)
       let textBlocks = TEIFacsimile.textBlocks(in: facsimile)
       let workPage = TEIFacsimile.workPage(of: textBlocks)
-      let renditions = TEIRendition.declarations(in: TEIMarkup.document(xml))
+      let renditions = TEIRendition.declarations(of: xml)
       // Preserve the first block for an image or an unillustrated label.
       // Walking the full list for every page normalized the same URLs O(n²) times.
       var byService: [String: TEITextBlock] = [:]

@@ -50,6 +50,25 @@ final class TEIRendererTests: XCTestCase {
     XCTAssertNil(TEIRenderer.language(in: "<TEI><text><body><p>שלום</p></body></text></TEI>"))
   }
 
+  func testAHeaderBeforeALongFacsimileKeepsItsLanguageAndAllRenditions() throws {
+    let declaration = #"<rendition xml:id="size-3" scheme="css">font-size:1.4em</rendition>"#
+    let header = "<teiHeader><encodingDesc><tagsDecl>\(declaration)</tagsDecl></encodingDesc><textClass/></teiHeader>"
+    let volume = "<TEI>" + header + "<facsimile>" + String(repeating: " ", count: 275_000) + "</facsimile>"
+    let body = #"<text n="a > b" xml:lang="heb"><body><pb facs="a/full/max/0/default.jpg"/><ab>שלום</ab></body></text></TEI>"#
+    let xml = volume + body
+    XCTAssertEqual(TEIRenderer.language(in: xml), "heb")
+    let expected = TEIRendition.declarations(of: header)
+    XCTAssertNotNil(expected["size-3"])
+    let page = try XCTUnwrap(TEIRenderer.pages(in: xml).first)
+    XCTAssertEqual(page.renditions, expected)
+    for name in ["rendition", "tei:rendition"] {
+      let extra = "<\(name) xml:id='size-4' scheme='css'>font-size:1.8em</\(name)>"
+      let later = TEIRendition.declarations(of: volume + extra + body)
+      XCTAssertNotNil(later["size-4"])
+      XCTAssertEqual(later, TEIRendition.declarations(of: header + extra))
+    }
+  }
+
   /// A translation's runs carry the source block they translate, as its
   /// segment names it: the block's `@corresp`, never a phrase's.
   func testATranslationsRunsNameTheirSegment() throws {

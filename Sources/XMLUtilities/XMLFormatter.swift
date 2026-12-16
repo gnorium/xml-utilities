@@ -193,8 +193,18 @@
     }
 
     static func opening(_ name: String, in markup: String) -> String? {
-      guard let range = markup.range(of: "<\(name)(?=[\\s>])(?:\"[^\"]*\"|'[^']*'|[^'\">])*>", options: .regularExpression) else { return nil }
-      return String(markup[range])
+      // A whole facsimile can precede the text. Seek the literal prefix
+      // first, then scan just its tag, respecting quoted attribute values.
+      let prefix = "<" + name
+      var start = markup.startIndex
+      while let found = markup.range(of: prefix, options: .literal, range: start..<markup.endIndex) {
+        start = found.upperBound
+        guard start < markup.endIndex else { return nil }
+        guard markup[start] == ">" || markup[start].isWhitespace else { continue }
+        guard let end = TEIMarkup.tagCloseIndex(in: markup, from: found.lowerBound) else { return nil }
+        return String(markup[found.lowerBound...end])
+      }
+      return nil
     }
 
     /// The outer text, including title pages and other front/back matter.
