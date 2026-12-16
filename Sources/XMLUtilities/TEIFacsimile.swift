@@ -340,36 +340,73 @@
     /// a surface that declares no extent (its coordinates in the image's own
     /// pixels, which only the manifest knows) is left out.
     public static func orderedZones(in markup: String) -> [TEIZone] {
-      var found: [TEIZone] = []
+      measurements(in: markup, for: .boxes).boxes
+    }
+
+    enum Measurement { case boxes, textBlocks, both }
+
+    /// Boxes and text blocks share the same surface dimensions and zones.
+    /// Read one surface at a time so a long book never needs two XML walks
+    /// or a tree containing every word polygon at once.
+    static func measurements(in markup: String, for part: Measurement) -> (boxes: [TEIZone], blocks: [TEITextBlock]) {
+      var boxes: [TEIZone] = []
+      var blocks: [TEITextBlock] = []
       for range in matches(of: surfacePattern, in: markup) {
-        let root = TEIMarkup.document(String(markup[range]))
+        let written = String(markup[range])
+        let root = TEIMarkup.document(written)
         guard let surface = root.elements.first(where: { $0.name == "surface" }),
           let left = finiteDouble(surface.attribute("ulx")), let top = finiteDouble(surface.attribute("uly")),
           let right = finiteDouble(surface.attribute("lrx")), let bottom = finiteDouble(surface.attribute("lry")),
           right > left, bottom > top
         else { continue }
         let surfaceRendition = surface.attribute("rendition")
-        for zone in surface.elements where zone.name == "zone" {
-          let id = zone.attribute("xml:id")
-          guard !id.isEmpty, let ulx = finiteDouble(zone.attribute("ulx")), let uly = finiteDouble(zone.attribute("uly")),
-            let lrx = finiteDouble(zone.attribute("lrx")), let lry = finiteDouble(zone.attribute("lry")), lrx > ulx, lry > uly
-          else { continue }
-          found.append(
-            TEIZone(
-              id: id, ulx: ulx, uly: uly, lrx: lrx, lry: lry, surfaceULX: left, surfaceULY: top, surfaceLRX: right,
-              surfaceLRY: bottom, type: zone.attribute("type"), rendition: zone.attribute("rendition"),
+        if part != .textBlocks {
+          for zone in surface.elements where zone.name == "zone" {
+            let id = zone.attribute("xml:id")
+            guard !id.isEmpty, let ulx = finiteDouble(zone.attribute("ulx")), let uly = finiteDouble(zone.attribute("uly")),
+              let lrx = finiteDouble(zone.attribute("lrx")), let lry = finiteDouble(zone.attribute("lry")), lrx > ulx, lry > uly
+            else { continue }
+            boxes.append(
+              TEIZone(
+                id: id, ulx: ulx, uly: uly, lrx: lrx, lry: lry, surfaceULX: left, surfaceULY: top, surfaceLRX: right,
+                surfaceLRY: bottom, type: zone.attribute("type"), rendition: zone.attribute("rendition"),
+                surfaceRendition: surfaceRendition))
+          }
+        }
+        guard part != .boxes else { continue }
+        let graphic = surface.elements.first { $0.name == "graphic" }
+        func pixels(_ name: String) -> Double {
+          let text = graphic?.attribute(name) ?? ""
+          return finiteDouble(text.hasSuffix("px") ? String(text.dropLast(2)) : text) ?? 0
+        }
+        for zone in surface.elements where zone.name == "zone" && zone.attribute("type") == textBlockType {
+          let points = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
+            $0.split(separator: ",").map(finiteDouble)
+          }
+          guard points.count == 8, points.allSatisfy({ $0 != nil }) else { continue }
+          let body = TEIRendition.Setting(TEIRendition.typeAreaTokens(zone.attribute("style"))).length("font-size")
+          blocks.append(
+            TEITextBlock(
+              id: zone.attribute("xml:id"), points: points.compactMap { $0 }, surfaceULX: left, surfaceULY: top,
+              surfaceLRX: right, surfaceLRY: bottom, frameWidth: pixels("width"), frameHeight: pixels("height"),
+              frameURL: graphic?.attribute("url") ?? "", label: surface.attribute("n"), body: body?.value ?? 0,
+              derived: zone.attribute("subtype") == derivedSubtype, layout: layoutZones(in: written),
               surfaceRendition: surfaceRendition))
         }
       }
-      return found
+      return (boxes, blocks)
     }
 
     /// Every zone the markup's surfaces hold, by its `xml:id`. A zone of a
     /// surface that declares no extent (its coordinates in the image's own
     /// pixels, which only the manifest knows) is left out.
     public static func zones(in markup: String) -> [String: TEIZone] {
+      indexed(orderedZones(in: markup))
+    }
+
+    static func indexed(_ zones: [TEIZone]) -> [String: TEIZone] {
       var found: [String: TEIZone] = [:]
-      for zone in orderedZones(in: markup) { found[zone.id] = zone }
+      for zone in zones { found[zone.id] = zone }
       return found
     }
 
@@ -449,6 +486,10 @@
     /// around them. Such a line has no baseline: it is seated on its box's
     /// foot. None where the page has no measured text block.
     public static func layout(of page: TEIPage) -> [LayoutZone] {
+      page.structure.layout.value { readLayout(of: page) }
+    }
+
+    private static func readLayout(of page: TEIPage) -> [LayoutZone] {
       guard let block = page.textBlock else { return [] }
       let measured = layout(of: block)
       guard measured.isEmpty, block.fractions.count == 8 else { return measured }
@@ -494,36 +535,7 @@
     /// order. A zone whose points are not four corners, or whose surface
     /// declares no extent, is left out.
     public static func textBlocks(in markup: String) -> [TEITextBlock] {
-      var found: [TEITextBlock] = []
-      for range in matches(of: surfacePattern, in: markup) {
-        let root = TEIMarkup.document(String(markup[range]))
-        guard let surface = root.elements.first(where: { $0.name == "surface" }),
-          let left = finiteDouble(surface.attribute("ulx")), let top = finiteDouble(surface.attribute("uly")),
-          let right = finiteDouble(surface.attribute("lrx")), let bottom = finiteDouble(surface.attribute("lry")),
-          right > left, bottom > top
-        else { continue }
-        let surfaceRendition = surface.attribute("rendition")
-        let graphic = surface.elements.first { $0.name == "graphic" }
-        func pixels(_ name: String) -> Double {
-          let text = graphic?.attribute(name) ?? ""
-          return finiteDouble(text.hasSuffix("px") ? String(text.dropLast(2)) : text) ?? 0
-        }
-        for zone in surface.elements where zone.name == "zone" && zone.attribute("type") == textBlockType {
-          let points = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
-            $0.split(separator: ",").map(finiteDouble)
-          }
-          guard points.count == 8, points.allSatisfy({ $0 != nil }) else { continue }
-          let body = TEIRendition.Setting(TEIRendition.typeAreaTokens(zone.attribute("style"))).length("font-size")
-          found.append(
-            TEITextBlock(
-              id: zone.attribute("xml:id"), points: points.compactMap { $0 }, surfaceULX: left, surfaceULY: top,
-              surfaceLRX: right, surfaceLRY: bottom, frameWidth: pixels("width"), frameHeight: pixels("height"),
-              frameURL: graphic?.attribute("url") ?? "", label: surface.attribute("n"), body: body?.value ?? 0,
-              derived: zone.attribute("subtype") == derivedSubtype, layout: layoutZones(in: String(markup[range])),
-              surfaceRendition: surfaceRendition))
-        }
-      }
-      return found
+      measurements(in: markup, for: .textBlocks).blocks
     }
 
     /// The text block of the page that reads `facsimileURL` (labeled

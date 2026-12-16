@@ -50,6 +50,58 @@ final class TEIRendererTests: XCTestCase {
     XCTAssertNil(TEIRenderer.language(in: "<TEI><text><body><p>שלום</p></body></text></TEI>"))
   }
 
+  func testAReaderKeepsTheSameBoxesAndTextBlocksAsTheIndividualMeasurements() throws {
+    let image = "https://example.org/book/1/full/max/0/default.jpg"
+    let facsimile = """
+      <facsimile>
+        <surface n="1" ulx="10" uly="20" lrx="1010" lry="1020">
+          <graphic url="\(image)" width="1000px" height="1000px"/>
+          <zone xml:id="initial" ulx="100" uly="150" lrx="150" lry="250"/>
+          <zone type="textblock" xml:id="area" points="100,100 900,100 900,900 100,900"/>
+          <zone type="word" xml:id="word" points="110,140 135,140 135,170 110,170"/>
+        </surface>
+        <surface n="2" ulx="0" uly="0" lrx="0" lry="40">
+          <zone xml:id="no-width" ulx="1" uly="2" lrx="5" lry="6"/>
+          <zone type="textblock" xml:id="bad" points="1,2 5,2 5,6 1,6"/>
+        </surface>
+      </facsimile>
+      """
+    let xml = "<TEI>\(facsimile)<text><body><pb n='1' facs='\(image)'/><p>One</p></body></text></TEI>"
+    let page = try XCTUnwrap(TEIRenderer.pages(in: xml).first)
+    XCTAssertEqual(page.zones, TEIFacsimile.zones(in: facsimile))
+    XCTAssertEqual(Set(page.zones.keys), ["initial"])
+    XCTAssertEqual(page.zoneIDs, ["initial", "area", "word", "no-width", "bad"])
+    let blocks = TEIFacsimile.textBlocks(in: facsimile)
+    XCTAssertEqual(blocks.map(\.id), ["area"])
+    XCTAssertEqual(page.textBlock, blocks.first)
+    XCTAssertEqual(TEIFacsimile.layout(of: page).map(\.id), ["word"])
+  }
+
+  func testConcurrentQuotesShareOnlyTheUnmarkedPageAndFollowTheExactSource() throws {
+    let image = "https://example.org/book/1"
+    let padding = String(repeating: " ", count: 275_000)
+    let document = """
+      <TEI>\(padding)<text><body><pb n="1" facs="\(image)/full/max/0/default.jpg"/>
+      <p><s><w xml:id="left">one</w> <w xml:id="right">two</w>.</s></p></body></text></TEI>
+      """
+    let page = try XCTUnwrap(TEIRenderer.pages(in: document).first)
+    DispatchQueue.concurrentPerform(iterations: 24) { index in
+      let left = index.isMultiple(of: 2)
+      guard let spans = TEIRenderer.quoteSpans(of: [left ? "left" : "right"], on: page),
+        let marks = TEIRenderer.quote(in: [page], frameID: image, spans: spans),
+        let highlighted = TEIRenderer.pages(in: document, highlights: marks, marksWords: true).first
+      else { return XCTFail("The requested quote was lost") }
+      XCTAssertEqual(highlighted.lines.flatMap(\.runs).filter { $0.highlight == .title }.map(\.text), [left ? "one" : "two"])
+      XCTAssertEqual(TEIRenderer.words(of: highlighted), TEIRenderer.words(of: page))
+    }
+    let unchanged = try XCTUnwrap(TEIRenderer.pages(in: document, marksWords: true).first)
+    XCTAssertTrue(unchanged.lines.flatMap(\.runs).allSatisfy { $0.highlight == nil })
+    let edited = document.replacingOccurrences(of: ">two<", with: ">six<")
+    let revised = try XCTUnwrap(TEIRenderer.pages(in: edited, marksWords: true).first)
+    XCTAssertEqual(TEIRenderer.words(of: revised).map(\.surface), ["one", "six", "."])
+    XCTAssertEqual(TEIRenderer.words(of: page).map(\.surface), ["one", "two", "."])
+  }
+
   func testAHeaderBeforeALongFacsimileKeepsItsLanguageAndAllRenditions() throws {
     let declaration = #"<rendition xml:id="size-3" scheme="css">font-size:1.4em</rendition>"#
     let header = "<teiHeader><encodingDesc><tagsDecl>\(declaration)</tagsDecl></encodingDesc><textClass/></teiHeader>"

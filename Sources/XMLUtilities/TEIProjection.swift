@@ -42,7 +42,7 @@
   /// each symbol it prints a word (`symbols`), a mark that could not be read
   /// (TEI's gap in a MathML `<semantics>`, `isMathGap`) one U+FFFC as a gap
   /// is; a `<formula>` without MathML is left out.
-  struct TEIProjection {
+  struct TEIProjection: Sendable {
     /// Where a text node starts, and whether the projection counts it: one it
     /// leaves out stands at the point where it would be.
     struct Position {
@@ -709,8 +709,8 @@
     /// alone or inside a <w>. Only the former has its own word number.
     public static func quoteSpans(of ids: [String], on page: TEIPage) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
       guard !ids.isEmpty else { return nil }
-      let projection = TEIProjection.of(markup: page.markup)
-      let units = projection.units
+      let projection = page.projection
+      let units = page.units
       func position(_ unit: TEIProjection.Unit, part: String? = nil) -> TEIWordPosition {
         .init(line: unit.line, word: unit.number, surface: unit.surface, morphemeID: part)
       }
@@ -747,7 +747,7 @@
     /// over the page break is its part on this page; the part a page begins
     /// with belongs to the previous page's word.
     public static func words(of page: TEIPage) -> [TEIWord] {
-      TEIProjection.of(markup: page.markup).units.map {
+      page.units.map {
         TEIWord(
           place: .init(line: $0.line, word: $0.number), surface: $0.surface, element: $0.element,
           lemma: $0.lemma, morphology: $0.msd, language: $0.language, wordClass: $0.wordClass, zones: $0.zones,
@@ -767,7 +767,7 @@
     /// page opens with continues the page before and is a sentence of its
     /// own here.
     public static func sentences(of page: TEIPage) -> [TEIWordPlace: Int] {
-      let projection = TEIProjection.of(markup: page.markup)
+      let projection = page.projection
       let ordered = projection.sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
       // Each <s>'s sentence: its parts one.
       var numbers: [Int] = []
@@ -783,7 +783,7 @@
         open = sentence.part == "I" || sentence.part == "M" ? numbers.last : nil
       }
       var found: [TEIWordPlace: Int] = [:]
-      for unit in projection.units {
+      for unit in page.units {
         let start = unit.range.lowerBound
         let holding = ordered.indices.filter { ordered[$0].range.contains(start) }
         guard let smallest = holding.min(by: { ordered[$0].range.count < ordered[$1].range.count }) else { continue }
@@ -800,12 +800,12 @@
     /// word broken over the page break is its whole surface, its parts on
     /// the pages it runs over, as an anchor names it (`quote(in:)`).
     public static func sentenceElements(in pages: [TEIPage]) -> [[TEISentence]] {
-      let projections = pages.map { TEIProjection.of(markup: $0.markup) }
+      let projections = pages.map(\.projection)
       return projections.indices.map { index in
         let projection = projections[index]
         let ordered = projection.sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
         var held: [[TEIWord]] = Array(repeating: [], count: ordered.count)
-        for unit in projection.units {
+        for unit in pages[index].units {
           let start = unit.range.lowerBound
           let holding = ordered.indices.filter { ordered[$0].range.contains(start) }
           guard let smallest = holding.min(by: { ordered[$0].range.count < ordered[$1].range.count }) else {
@@ -865,26 +865,19 @@
       guard let at = ids.firstIndex(of: frameID) else { return nil }
       // A quote normally needs only its own leaf. A broken word or an
       // explicitly continued sentence can take us beyond its two neighbours.
-      var projections: [Int: TEIProjection] = [:]
-      func projected(_ index: Int) -> TEIProjection {
-        if let cached = projections[index] { return cached }
-        let fresh = TEIProjection.of(markup: pages[index].markup)
-        projections[index] = fresh
-        return fresh
-      }
-      let projection = projected(at)
-      let units = projection.units
+      let projection = pages[at].projection
+      let units = pages[at].units
       // Each word's whole surface: a word broken over the page break is its
       // parts on the pages it runs over.
       func located(_ position: TEIWordPosition, on index: Int) -> TEIProjection.Unit? {
-        let onPage = index == at ? units : projected(index).units
+        let onPage = index == at ? units : pages[index].units
         guard
           let unit = onPage.first(where: { $0.line == position.line && $0.number == position.word })
         else { return nil }
         var surface = unit.surface
         if unit.runsOn {
           for following in pages.indices.dropFirst(index + 1) {
-            let continuation = projected(following).leadingContinuation
+            let continuation = pages[following].projection.leadingContinuation
             surface += continuation.text
             if continuation.ends { break }
           }
@@ -895,7 +888,7 @@
       var sorted: [Int: [TEIProjection.Sentence]] = [:]
       func ordered(_ index: Int) -> [TEIProjection.Sentence] {
         if let cached = sorted[index] { return cached }
-        let sentences = projected(index).sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        let sentences = pages[index].projection.sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
         sorted[index] = sentences
         return sentences
       }
@@ -908,7 +901,7 @@
           guard at + 1 < ids.count, ids[at + 1] == endFrameID, let first = located(start, on: at),
             let last = located(end, on: at + 1)
           else { return nil }
-          let next = projected(at + 1)
+          let next = pages[at + 1].projection
           // Each page's part of the sentence and of the words: the first
           // page from the first word on, the next up to the last.
           func sentence(_ page: TEIProjection, holding offset: Int) -> Range<Int>? {
@@ -1015,7 +1008,7 @@
         let sentences = (highlights[id] ?? []).filter { $0.kind == .sentence }.map(\.range)
         guard !sentences.isEmpty else { continue }
         let titles = (highlights[id] ?? []).filter { $0.kind == .title }.map(\.range)
-        for unit in TEIProjection.of(markup: page.markup).units
+        for unit in page.units
         where sentences.contains(where: { $0.overlaps(unit.range) }) {
           found.append(
             (
@@ -1042,12 +1035,12 @@
       }
       var excludedByPage = highlights.mapValues { $0.filter { $0.kind == .title }.map(\.range) }
       if let at = pages.firstIndex(where: { serviceID(ofFacsimile: $0.facsimileURL) == frameID }),
-        TEIProjection.of(markup: pages[at].markup).units.first(where: {
+        pages[at].units.first(where: {
           $0.line == end.line && $0.number == end.word
         })?.runsOn == true
       {
         for page in pages.dropFirst(at + 1) {
-          let projection = TEIProjection.of(markup: page.markup)
+          let projection = page.projection
           let id = serviceID(ofFacsimile: page.facsimileURL)
           for word in projection.words {
             guard word.part == "M" || word.part == "F" else { break }
@@ -1062,7 +1055,7 @@
       for page in pages {
         let id = serviceID(ofFacsimile: page.facsimileURL)
         guard seenIDs.insert(id).inserted, let marked = highlights[id] else { continue }
-        let projection = TEIProjection.of(markup: page.markup)
+        let projection = page.projection
         let excluded = excludedByPage[id] ?? []
         for sentence in marked where sentence.kind == .sentence {
           var fragment = ""

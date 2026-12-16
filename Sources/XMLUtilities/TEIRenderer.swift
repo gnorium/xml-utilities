@@ -19,6 +19,35 @@
     /// its markup. A different page always has a separate Reading.
     func faults(_ check: () -> [TEIFault]) -> [TEIFault] { reading.faults(check) }
     private let reading: Reading
+
+    /// A highlighted reading has fresh lines, but the same printed words
+    /// and measurements. Keep just these immutable values with the page.
+    /// The XML nodes themselves are mutable during projection and stay local.
+    struct Structure: Sendable {
+      let projection = Once<TEIProjection>()
+      let units = Once<[TEIProjection.Unit]>()
+      let layout = Once<[TEIFacsimile.LayoutZone]>()
+      let elementZones = Once<[(element: Int, zone: TEIZone)]>()
+    }
+
+    final class Once<Value: Sendable>: @unchecked Sendable {
+      private let lock = NSLock()
+      private var stored: Value?
+
+      func value(_ read: () -> Value) -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        if let stored { return stored }
+        let result = read()
+        stored = result
+        return result
+      }
+    }
+
+    let structure: Structure
+    var projection: TEIProjection { structure.projection.value { TEIProjection.of(markup: markup) } }
+    var units: [TEIProjection.Unit] { structure.units.value { projection.units } }
+
     /// The page's own markup, for a reader who wants to see the tags.
     public let markup: String
     /// The document's zones (its `<facsimile>`'s, by `xml:id`): where the
@@ -60,8 +89,9 @@
       label: String, facsimileURL: String, markup: String, zones: [String: TEIZone], zoneIDs: Set<String>? = nil,
       renditions: [String: String] = [:], textBlock: TEITextBlock? = nil,
       workPage: (width: Double, height: Double)? = nil, ink: String? = nil,
-      read: @escaping @Sendable () -> [TEILine]
+      structure: Structure = Structure(), read: @escaping @Sendable () -> [TEILine]
     ) {
+      self.structure = structure
       self.label = label
       self.facsimileURL = facsimileURL
       self.reading = Reading(read)
@@ -893,9 +923,9 @@
       in xml: String, highlights: [String: [TEIHighlight]], marksWords: Bool
     ) -> [TEIPage] {
       let facsimile = TEIFacsimile.blocks(in: xml)
-      let zones = TEIFacsimile.zones(in: facsimile)
+      let (boxes, textBlocks) = TEIFacsimile.measurements(in: facsimile, for: .both)
+      let zones = TEIFacsimile.indexed(boxes)
       let zoneIDs = TEIFacsimile.zoneIDs(in: facsimile)
-      let textBlocks = TEIFacsimile.textBlocks(in: facsimile)
       let workPage = TEIFacsimile.workPage(of: textBlocks)
       let renditions = TEIRendition.declarations(of: xml)
       // Preserve the first block for an image or an unillustrated label.
@@ -924,17 +954,17 @@
       reading(
         label: page.label, facsimileURL: page.facsimileURL, markup: page.markup, zones: page.zones, zoneIDs: page.zoneIDs,
         renditions: page.renditions, textBlock: page.textBlock, workPage: page.workPage, ink: page.ink,
-        highlights: highlights, marksWords: marksWords)
+        highlights: highlights, marksWords: marksWords, structure: page.structure)
     }
 
     private static func reading(
       label: String, facsimileURL: String, markup: String, zones: [String: TEIZone], zoneIDs: Set<String>,
       renditions: [String: String], textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?,
-      ink: String?, highlights: [TEIHighlight], marksWords: Bool
+      ink: String?, highlights: [TEIHighlight], marksWords: Bool, structure: TEIPage.Structure = .init()
     ) -> TEIPage {
       TEIPage(
         label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
-        renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink
+        renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink, structure: structure
       ) {
         let read = lines(
           in: markup, highlights: highlights, marksWords: marksWords, zones: zones, renditions: renditions,
@@ -1427,8 +1457,13 @@
     /// 0–1000 space, resolved from its own `@facs`, its descendants'
     /// `@facs`, or the `<lb facs="#…"/>` immediately preceding it.
     public static func elementZones(of page: TEIPage) -> [(element: Int, zone: TEIZone)] {
+      page.structure.elementZones.value { readElementZones(of: page) }
+    }
+
+    private static func readElementZones(of page: TEIPage) -> [(element: Int, zone: TEIZone)] {
       let root = TEIMarkup.document(TEIProjection.normalized(page.markup))
       let all = elements(of: root)
+      guard all.contains(where: { isCopyEvidence($0.element) }) else { return [] }
       func pointers(in facs: String) -> [String] {
         facs.split(whereSeparator: \.isWhitespace).compactMap {
           $0.hasPrefix("#") ? String($0.dropFirst()) : nil
