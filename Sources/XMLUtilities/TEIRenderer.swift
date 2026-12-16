@@ -813,6 +813,22 @@
       }
     }
 
+    private static let printedPageRegex = try! NSRegularExpression(
+      pattern: #"<biblScope\b[^>]*\bunit\s*=\s*["']page["'][^>]*>([^<]*)</biblScope>"#)
+
+    /// The page printed on the source the document cites, as its
+    /// `<biblScope unit="page">` gives it (a quote's Source box's Page, user
+    /// 2026-11-01); nil where it gives none.
+    public static func printedPage(of teiXml: String) -> String? {
+      PageIndex.read(\.printedPage, in: teiXml) {
+        // One or two (user, 2026-11-02): "p. 23", or "p. 23–p. 24".
+        let pages = printedPageRegex.matches(in: teiXml, range: NSRange(teiXml.startIndex..., in: teiXml)).compactMap {
+          Swift.Range($0.range(at: 1), in: teiXml).map { teiXml[$0].trimmingCharacters(in: .whitespacesAndNewlines) }
+        }.filter { !$0.isEmpty }
+        return pages.isEmpty ? nil : pages.joined(separator: "–")
+      }
+    }
+
     /// The `<teiHeader>` of a document as written, where it declares one:
     /// where its renditions declare the witness's type area or type scale
     /// (`TEIRendition.declarations`, as a session reads the declared type,
@@ -822,12 +838,14 @@
     /// not declare its type. A testament's Header pane shows it as code,
     /// read-only, independent of the XML pane (user, 2026-10-21).
     public static func declaredHeader(of document: String) -> String? {
-      guard
-        let range = document.range(
-          of: #"<teiHeader\b[^>]*?(?:/>|>[\s\S]*?</teiHeader>)"#, options: .regularExpression)
-      else { return nil }
-      let header = String(document[range])
-      return TEIRendition.declarations(of: header).isEmpty ? nil : XMLFormatter.prettified(header)
+      PageIndex.read(\.header, in: document) {
+        guard
+          let range = document.range(
+            of: #"<teiHeader\b[^>]*?(?:/>|>[\s\S]*?</teiHeader>)"#, options: .regularExpression)
+        else { return nil }
+        let header = String(document[range])
+        return TEIRendition.declarations(of: header).isEmpty ? nil : XMLFormatter.prettified(header)
+      }
     }
 
     /// Split the body at the page breaks that carry a facsimile.
@@ -885,7 +903,30 @@
       static let capacity = 4
 
       private let lock = NSLock()
-      private var entries: [(xml: String, marksWords: Bool, pages: [TEIPage])] = []
+      /// Independent of highlights and whether words are marked. No extra
+      /// document is retained. A short fragment or an unindexed document is
+      /// read directly. Never parse XML under the shared index lock.
+      struct Details: Sendable {
+        let language = TEIPage.Once<String?>()
+        let header = TEIPage.Once<String?>()
+        let printedPage = TEIPage.Once<String?>()
+        let surfaces = TEIPage.Once<TEIFacsimile.SurfaceIndex>()
+      }
+      private var entries: [(xml: String, marksWords: Bool, pages: [TEIPage], details: Details)] = []
+
+      func details(of xml: String) -> Details? {
+        guard xml.utf8.count >= Self.threshold else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.first { Self.same($0.xml, xml) }?.details
+      }
+
+      static func read<Value: Sendable>(
+        _ field: KeyPath<Details, TEIPage.Once<Value>>, in xml: String, _ compute: () -> Value
+      ) -> Value {
+        guard let details = shared.details(of: xml) else { return compute() }
+        return details[keyPath: field].value(compute)
+      }
 
       func pages(of xml: String, marksWords: Bool) -> [TEIPage]? {
         lock.lock()
@@ -903,7 +944,8 @@
         if let existing = entries.firstIndex(where: { $0.marksWords == marksWords && Self.same($0.xml, xml) }) {
           entries.remove(at: existing)
         }
-        entries.append((xml, marksWords, pages))
+        let details = entries.first { Self.same($0.xml, xml) }?.details ?? Details()
+        entries.append((xml, marksWords, pages, details))
         if entries.count > Self.capacity { entries.removeFirst() }
       }
 
@@ -2823,15 +2865,17 @@
     /// `<langUsage>` (gnorium-python `tei_header`, the work's language). A
     /// tag as TEI writes it ("heb", "san-Latn"); nil where it says none.
     public static func language(in xml: String) -> String? {
-      if let text = XMLFormatter.opening("text", in: xml) {
-        let lang = XMLFormatter.attribute("xml:lang", in: text)
-        if !lang.isEmpty { return lang }
+      PageIndex.read(\.language, in: xml) {
+        if let text = XMLFormatter.opening("text", in: xml) {
+          let lang = XMLFormatter.attribute("xml:lang", in: text)
+          if !lang.isEmpty { return lang }
+        }
+        guard let usage = xml.range(of: #"<langUsage\b[\s\S]*?</langUsage>"#, options: .regularExpression),
+          let language = xml[usage].range(of: #"<language\b[^>]*>"#, options: .regularExpression)
+        else { return nil }
+        let ident = XMLFormatter.attribute("ident", in: String(xml[language]))
+        return ident.isEmpty ? nil : ident
       }
-      guard let usage = xml.range(of: #"<langUsage\b[\s\S]*?</langUsage>"#, options: .regularExpression),
-        let language = xml[usage].range(of: #"<language\b[^>]*>"#, options: .regularExpression)
-      else { return nil }
-      let ident = XMLFormatter.attribute("ident", in: String(xml[language]))
-      return ident.isEmpty ? nil : ident
     }
 
     /// The image service a facsimile URL is a request against: everything

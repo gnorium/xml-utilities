@@ -102,6 +102,38 @@ final class TEIRendererTests: XCTestCase {
     XCTAssertEqual(TEIRenderer.words(of: page).map(\.surface), ["one", "two", "."])
   }
 
+  func testIndexedFacsimilesKeepDocumentOrderAndNeverReuseAnEditedSource() throws {
+    let service = "https://example.org/book/a"
+    let labelOnly = "<surface n='8'><desc>recto</desc></surface>"
+    let image = "<surface n='8'><graphic url='\(service)/full/max/0/default.jpg'/></surface>"
+    let second = "<surface n='9'><desc>verso</desc></surface>"
+    let excerpt = """
+      <TEI><teiHeader><fileDesc><sourceDesc><bibl>
+        <biblScope unit="page">p. 8</biblScope><biblScope unit='page'>p. 9</biblScope>
+      </bibl></sourceDesc></fileDesc></teiHeader>
+      <facsimile>\(labelOnly)\(image)\(second)</facsimile>
+      <text xml:lang="eng"><body><pb n="8" facs="\(service)/full/500,/0/default.jpg"/><p>Thy</p>
+      <pb n="9" facs="b/full/max/0/default.jpg"/><p>Mother</p></body></text></TEI>
+      """
+    for document in [excerpt, String(repeating: " ", count: 275_000) + excerpt] {
+      let pages = TEIRenderer.pages(in: document)
+      let first = try XCTUnwrap(pages.first)
+      XCTAssertEqual(TEIFacsimile.surface(of: first, in: document), labelOnly)
+      XCTAssertEqual(TEIFacsimile.surfaces(of: pages, in: document), [image, second])
+      XCTAssertEqual(TEIRenderer.language(in: document), "eng")
+      XCTAssertEqual(TEIRenderer.printedPage(of: document), "p. 8–p. 9")
+      XCTAssertNil(TEIRenderer.declaredHeader(of: document))
+
+      let revision = document.replacingOccurrences(of: "eng", with: "heb")
+        .replacingOccurrences(of: "recto", with: "front").replacingOccurrences(of: "p. 9", with: "p. X")
+      let revised = try XCTUnwrap(TEIRenderer.pages(in: revision, marksWords: true).first)
+      XCTAssertEqual(TEIRenderer.language(in: revision), "heb")
+      XCTAssertEqual(TEIRenderer.printedPage(of: revision), "p. 8–p. X")
+      XCTAssertTrue(TEIFacsimile.surface(of: revised, in: revision).contains("front"))
+      XCTAssertEqual(TEIFacsimile.surface(of: first, in: document), labelOnly)
+    }
+  }
+
   func testAHeaderBeforeALongFacsimileKeepsItsLanguageAndAllRenditions() throws {
     let declaration = #"<rendition xml:id="size-3" scheme="css">font-size:1.4em</rendition>"#
     let header = "<teiHeader><encodingDesc><tagsDecl>\(declaration)</tagsDecl></encodingDesc><textClass/></teiHeader>"

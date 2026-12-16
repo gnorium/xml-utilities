@@ -996,33 +996,52 @@
       return nil
     }
 
-    /// The surface a document holds for a page (`surfaceRange`), as
-    /// written; "" where it holds none.
-    public static func surface(of page: TEIPage, in document: String) -> String {
-      surfaceRange(of: page.facsimileURL, label: page.label, in: document).map { String(document[$0]) } ?? ""
-    }
+    /// A slice of an indexed document keeps the original spelling without
+    /// copying the book's XML into a second array of strings. Slices compared
+    /// below always belong to the same document.
+    struct SurfaceIndex: Sendable {
+      private var byService: [String: Substring] = [:]
+      private var byLabel: [String: Substring] = [:]
 
-    /// The surfaces a document holds for `pages`, in their order
-    /// (`surface(of:in:)` for each), the facsimile read once: a page at a
-    /// time read it whole for every page, minutes for a long book's
-    /// revision (dev, 2026-10-26).
-    public static func surfaces(of pages: [TEIPage], in document: String) -> [String] {
-      var byService: [String: String] = [:]
-      var byLabel: [String: String] = [:]
-      for range in matches(of: surfacePattern, in: document) {
-        let slice = document[range]
-        let (graphic, label) = surfaceIdentity(of: slice)
-        if graphic.isEmpty {
-          if !label.isEmpty, byLabel[label] == nil { byLabel[label] = String(slice) }
-        } else {
-          let service = TEIRenderer.serviceID(ofFacsimile: graphic)
-          if byService[service] == nil { byService[service] = String(slice) }
+      init(in document: String) {
+        for range in matches(of: surfacePattern, in: document) {
+          let slice = document[range]
+          let (graphic, label) = surfaceIdentity(of: slice)
+          if graphic.isEmpty {
+            if !label.isEmpty, byLabel[label] == nil { byLabel[label] = slice }
+          } else {
+            let service = TEIRenderer.serviceID(ofFacsimile: graphic)
+            if byService[service] == nil { byService[service] = slice }
+          }
         }
       }
-      return pages.map { page in
+
+      func surface(of page: TEIPage, preferImage: Bool) -> String {
         let service = TEIRenderer.serviceID(ofFacsimile: page.facsimileURL)
-        return byService[service] ?? (page.label.isEmpty ? nil : byLabel[page.label]) ?? ""
+        let label = byLabel[page.label]
+        guard let image = byService[service] else { return label.map(String.init) ?? "" }
+        // A single surface follows surfaceRange's document order. A full
+        // list has always preferred a service match to a label alone.
+        if !preferImage, let label, label.startIndex < image.startIndex { return String(label) }
+        return String(image)
       }
+    }
+
+    /// The surface a document holds for a page (as surfaceRange finds it).
+    /// An edit still resolves ranges in the exact string being mutated.
+    public static func surface(of page: TEIPage, in document: String) -> String {
+      if let details = TEIRenderer.PageIndex.shared.details(of: document) {
+        let index = details.surfaces.value { SurfaceIndex(in: document) }
+        return index.surface(of: page, preferImage: false)
+      }
+      return surfaceRange(of: page.facsimileURL, label: page.label, in: document).map { String(document[$0]) } ?? ""
+    }
+
+    /// The surfaces of the requested pages in their order. Read a long
+    /// document's facsimile once even when turning through individual leaves.
+    public static func surfaces(of pages: [TEIPage], in document: String) -> [String] {
+      let index = TEIRenderer.PageIndex.read(\.surfaces, in: document) { SurfaceIndex(in: document) }
+      return pages.map { index.surface(of: $0, preferImage: true) }
     }
 
     /// A headed page (`TEIRendition.headedPage`) with its surface as its
