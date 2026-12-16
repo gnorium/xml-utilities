@@ -466,4 +466,23 @@ final class TEIQuoteTests: XCTestCase {
     let none = TEIWordPosition(line: 6, word: 1, surface: "But")
     XCTAssertNil(TEIRenderer.quote(in: pages, frameID: page, start: none, end: none))
   }
+
+  /// `tei-line-word-v7` parity with gnorium-python `quotes/text.py`:
+  /// leading `<fw>` furniture before `<w part="F">` does not stop the
+  /// continuation from being skipped, and an intervening `<note>` does not
+  /// sever an intra-page `<w part="I">…<w part="F">` broken word.
+  func testBrokenWordsTrackFurnitureAndNotesSeparately() throws {
+    let doc = """
+      <TEI><text><body>\
+      <pb n="1" facs="https://example.org/iiif/b0/full/1300,/0/default.jpg"/>\
+      <p><w part="I">ser</w><note>gloss</note><lb break="no"/><w part="F">uants</w> <w part="I">king</w></p>\
+      <pb n="2" facs="https://example.org/iiif/b1/full/1300,/0/default.jpg"/>\
+      <fw type="header"><w>HAMLET</w></fw>\
+      <p><w part="F">dom</w> <w>here</w></p>\
+      </body></text></TEI>
+      """
+    let pages = TEIRenderer.pages(in: doc)
+    XCTAssertEqual(TEIRenderer.words(of: pages[0]).map(\.surface), ["seruants", "gloss", "king"])
+    XCTAssertEqual(TEIRenderer.words(of: pages[1]).map(\.surface), ["HAMLET", "here"])
+  }
 }

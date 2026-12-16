@@ -114,6 +114,11 @@
       // description, a sound's or an event's. Never a word of an anchor.
       "figDesc", "desc",
     ]
+    /// Words on the page that are not its text (gnorium-python `FURNITURE`):
+    /// speech prefixes, running heads, catchwords, signatures, page numbers,
+    /// labels, plus `<note type="provenance">` and `<note type="binding">`.
+    private static let furnitureElements: Set<String> = ["speaker", "fw", "label"]
+    private static let furnitureNoteTypes: Set<String> = ["provenance", "binding"]
     /// What starts a line (gnorium-python `LINE_STARTS`): a verse line and a
     /// block; the first child of an `<sp>` too.
     private static let lineStarts: Set<String> = ["l", "p", "head", "item", "note", "fw", "cell", "ab"]
@@ -162,8 +167,12 @@
     /// Each `<pc>` outside any `<w>` or `<formula>` whose text has no white
     /// space (a single mark, never a spaced contents leader), in document order.
     private(set) var marks: [Word] = []
+    /// Spans of page furniture (`FURNITURE`, provenance/binding `<note>`).
+    private(set) var furniture: [Range<Int>] = []
+    /// Spans of `<note>` elements, used to avoid severing intra-page broken words.
+    private(set) var noteSpans: [Range<Int>] = []
     /// Where each line after the first starts, in document order
-    /// (`tei-line-word-v6`, gnorium-python `ANCHOR_VERSION`): after each
+    /// (`tei-line-word-v7`, gnorium-python `ANCHOR_VERSION`): after each
     /// `<lb/>` (`break="no"` too) and at the start of each verse line, block
     /// and first child of an `<sp>`, once text has been read since the last
     /// start, so an `<lb/>` at a block's start is the same line.
@@ -292,6 +301,15 @@
       }
       if element.name == "s", size > start {
         sentences.append(.init(range: start..<size, part: element.attribute("part"), id: element.attribute("xml:id")))
+      }
+      if size > start,
+        Self.furnitureElements.contains(element.name)
+          || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type")))
+      {
+        furniture.append(start..<size)
+      }
+      if element.name == "note", size > start {
+        noteSpans.append(start..<size)
       }
       if element.name == "formula", size > start {
         formulas.append(start..<size)
@@ -458,12 +476,22 @@
       return found
     }
 
-    /// The page's words as anchors count them, in order: its `<w>`s, its
-    /// single-mark `<pc>`s, the symbols each `<formula>` prints (`symbols`),
-    /// and any token of text none of them covers. The parts of a
+    /// Whether `range` lies inside page furniture (`FURNITURE` or provenance/binding note).
+    private func isFurniture(_ range: Range<Int>) -> Bool {
+      furniture.contains { $0.lowerBound <= range.lowerBound && range.upperBound <= $0.upperBound }
+    }
+
+    /// The first `<note>` span enclosing `range`, if any.
+    private func enclosingNote(_ range: Range<Int>) -> Range<Int>? {
+      noteSpans.first { $0.lowerBound <= range.lowerBound && range.upperBound <= $0.upperBound }
+    }
+
+    /// The page's words as anchors count them (`tei-line-word-v7`), in order:
+    /// its `<w>`s, its single-mark `<pc>`s, the symbols each `<formula>` prints
+    /// (`symbols`), and any token of text none of them covers. The parts of a
     /// word broken over lines are one word; a page's leading continuation
-    /// (`<w part="M|F">` before any word of its own) is the previous page's
-    /// word.
+    /// (`<w part="M|F">` before any non-furniture word of its own) is the
+    /// previous page's word.
     var units: [Unit] {
       func mergeRanges(_ input: [Range<Int>]) -> [Range<Int>] {
         let nonEmpty: [Range<Int>] = input.filter { !$0.isEmpty }.sorted { (a: Range<Int>, b: Range<Int>) -> Bool in
@@ -550,35 +578,73 @@
         .sorted { $0.0.lowerBound < $1.0.lowerBound }
       var found: [Unit] = []
       var perLine: [Int: Int] = [:]
-      for (range, part, word) in items {
-        if let part, part == "M" || part == "F" {
-          if var last = found.last, last.runsOn {
-            last.ranges.append(range)
-            last.surface += text(range)
-            last.runsOn = part == "M"
-            last.zones += word?.zones.filter { !last.zones.contains($0) } ?? []
-            found[found.count - 1] = last
-            continue
-          }
-          if found.isEmpty { continue }
-        }
+      @inline(__always)
+      func add(_ range: Range<Int>, _ part: String?, _ word: Word?) -> Int {
         let line = line(at: range.lowerBound)
         perLine[line, default: 0] += 1
         found.append(
           .init(
             line: line, number: perLine[line]!, ranges: [range], surface: text(range),
             runsOn: part == "I" || part == "M", element: word?.element ?? "", lemma: word?.lemma ?? "",
-            msd: word?.msd ?? "", language: word?.language ?? "", wordClass: word?.wordClass ?? "", zones: word?.zones ?? [],
-            id: word?.id ?? ""))
+            msd: word?.msd ?? "", language: word?.language ?? "", wordClass: word?.wordClass ?? "",
+            zones: word?.zones ?? [], id: word?.id ?? ""))
+        return found.count - 1
+      }
+      var openBody: Int? = nil
+      var openFurniture: Int? = nil
+      var seenBody = false
+      for (range, part, word) in items {
+        let isFurn = isFurniture(range)
+        if let part, part == "M" || part == "F" {
+          let openIdx = isFurn ? openFurniture : openBody
+          if let openIdx {
+            var prev = found[openIdx]
+            let stillOpen = part == "M"
+            prev.ranges.append(range)
+            prev.surface += text(range)
+            prev.runsOn = stillOpen
+            prev.zones += word?.zones.filter { !prev.zones.contains($0) } ?? []
+            found[openIdx] = prev
+            if !stillOpen {
+              if isFurn { openFurniture = nil } else { openBody = nil }
+            }
+            continue
+          }
+          if (!isFurn && !seenBody) || (isFurn && found.isEmpty) { continue }
+        }
+        if isFurn {
+          if let openIdx = openFurniture, word != nil {
+            found[openIdx].runsOn = false
+            openFurniture = nil
+          }
+          let idx = add(range, part, word)
+          if part == "I" || part == "M" { openFurniture = idx }
+        } else {
+          if let openIdx = openBody, word != nil {
+            let itemNote = enclosingNote(range)
+            let prevNote = enclosingNote(found[openIdx].range)
+            // An intervening <note> that does not enclose the open word must not
+            // sever an intra-page <w part="I">…<w part="F"> join.
+            if itemNote == nil || itemNote == prevNote {
+              found[openIdx].runsOn = false
+              openBody = nil
+            }
+          }
+          let idx = add(range, part, word)
+          seenBody = true
+          if part == "I" || part == "M" { openBody = idx }
+        }
       }
       return found
     }
 
     /// The text a page begins with that goes on with the previous page's
-    /// broken word, and whether the word ends on this page.
+    /// broken word (its leading non-furniture `<w part="M|F">`s), and whether
+    /// the word ends on this page.
     var leadingContinuation: (text: String, ends: Bool) {
       var continued = ""
       for word in words {
+        if isFurniture(word.range) { continue }
         guard word.part == "M" || word.part == "F" else { return (continued, true) }
         continued += text(word.range)
         if word.part == "F" { return (continued, true) }
