@@ -456,11 +456,13 @@
             start = index
             mode = .number
           }
-        } else if (scalar == "'" || scalar == "\u{2019}") && mode == .letter && index + 1 < scalars.count
-          && isLetter(scalars[index + 1])
+        } else if (scalar == "'" || scalar == "\u{2019}" || scalar == "\u{200C}" || scalar == "\u{200D}")
+          && mode == .letter && index + 1 < scalars.count
+          && (isLetter(scalars[index + 1]) || isMark(scalars[index + 1]))
         {
           continue
-        } else if (scalar == "." || scalar == ",") && mode == .number && index + 1 < scalars.count
+        } else if (scalar == "." || scalar == "," || scalar == "\u{066B}" || scalar == "\u{066C}")
+          && mode == .number && index + 1 < scalars.count
           && isNumber(scalars[index + 1])
         {
           continue
