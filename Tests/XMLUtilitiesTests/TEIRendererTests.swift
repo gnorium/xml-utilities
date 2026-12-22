@@ -2003,5 +2003,25 @@ final class TEIRendererTests: XCTestCase {
     // Reflow breaks at each new <l> (L2, L4) but flows L3 inside the same <l>.
     XCTAssertEqual(lines.map(\.breaksReflow), [false, true, false, true])
   }
+
+  func testSegWithGapDoesNotLeakMarginToFollowingLine() {
+    let document = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+      <text><body>
+      <pb n="1v-2r"/>
+      <ab rendition="#size-1 #leading-1">
+        <lb facs="#z-L7"/>alpha
+        <seg facs="#z-L8" rend="align(left)" style="margin-inline-start:16.42rem"><gap reason="illegible"/>ल</seg>
+        <lb facs="#z-L9"/>beta
+      </ab>
+      </body></text></TEI>
+      """#
+    let lines = TEIRenderer.pages(in: document)[0].lines
+    guard let beta = lines.first(where: { $0.text == "beta" }) else {
+      return XCTFail("Expected rendered line 'beta', got: \(lines.map(\.text))")
+    }
+    XCTAssertTrue(beta.opensBlock)
+    XCTAssertFalse(beta.rend.contains("16.42"), "Unexpected leaked margin in beta.rend: \(beta.rend)")
+  }
 }
 

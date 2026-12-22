@@ -2021,12 +2021,22 @@
             // it stands on, Hamlet Q1 p. 58's "(ſir."): a line of its own
             // that shares the row of the line before it (`sharesLine`), set
             // at its own place across by its own setting alone (its type
-            // is its block's, which it stands in).
+            // is its block's, which it stands in). If its contents broke
+            // out of the row (e.g. a `<gap/>` inside the `<seg>`), mark
+            // `blockPending` so the next `<lb/>` reopens the parent's block
+            // instead of inheriting the `<seg>`'s `margin-inline-start`.
             flush()
             lineBroken = false
+            let segEntry = lines.count
             descend(
               element, kind: kind, rend: ownRend, inlineRend: inlineRend, alternative: alternative,
-              zone: initialZone, gloss: glossing(element), opened: opened, onExit: flush)
+              zone: initialZone, gloss: glossing(element), opened: opened,
+              onExit: {
+                flush()
+                if lines.count > segEntry, lines[segEntry..<lines.count].contains(where: { !$0.sharesLine }) {
+                  blockPending = true
+                }
+              })
           case "pc" where !ownRend.isEmpty, "seg" where !ownRend.isEmpty:
             // A phrase's own setting is its words', as a <hi>'s is: a
             // contents leader's dots set at their printed pitch
