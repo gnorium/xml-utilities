@@ -1934,6 +1934,51 @@
           zone: zone, gloss: gloss, opened: opened, preserved: preserved, segment: segment, onExit: onExit))
       }
 
+      /// Whether any visible content (non-whitespace text, `<supplied>`, or
+      /// horizontal `<space>`) follows `childIndex` in the current line
+      /// before a line break or block boundary (never crossing out of a
+      /// `<seg facs>` or `<fw facs>` mate line).
+      func hasVisibleTextOnCurrentLine(in owner: TEIMarkup.Element, after childIndex: Int) -> Bool {
+        let breaks: Set<String> = [
+          "lb", "pb", "cb", "p", "ab", "div", "lg", "l", "head", "sp", "speaker", "stage",
+          "fw", "note", "figure", "table", "item", "entry", "milestone",
+        ]
+        func scan(_ element: TEIMarkup.Element, from start: Int) -> Bool? {
+          for idx in start..<element.children.count {
+            switch element.children[idx] {
+            case .text(let text):
+              if text.contains(where: { !$0.isWhitespace }) { return true }
+            case .element(let child):
+              if breaks.contains(child.name) { return false }
+              if child.name == "supplied" { return true }
+              if child.name == "space" {
+                switch TEIRenderer.spaceMeasure(of: child) {
+                case .lines, .length(_, vertical: true): return false
+                case .characters, .length(_, vertical: false): return true
+                }
+              }
+              if child.name == "seg" && !child.attribute("facs").isEmpty { continue }
+              if child.name == "gap" { continue }
+              if let inner = scan(child, from: 0) { return inner }
+            }
+          }
+          return nil
+        }
+        if let local = scan(owner, from: childIndex) { return local }
+        // Walk enclosing inline elements until a block or `<seg facs>`/`<fw facs>` boundary.
+        var cursor = stack.count - 1
+        while cursor > 0 {
+          let current = stack[cursor].owner
+          if breaks.contains(current.name) || (current.name == "seg" && !current.attribute("facs").isEmpty) {
+            return false
+          }
+          cursor -= 1
+          let parent = stack[cursor]
+          if let found = scan(parent.owner, from: parent.next) { return found }
+        }
+        return false
+      }
+
       descend(owner)
       while let frame = stack.last {
         let owner = frame.owner
@@ -2187,6 +2232,9 @@
             let label = expandedLeafLabel(element.attribute("n"))
             if !label.isEmpty { append(.init(kind: .mark, text: label, element: words?.index(of: element))) }
           case "gap":
+            if holdsText() || hasVisibleTextOnCurrentLine(in: owner, after: frame.next) {
+              continue
+            }
             flush()
             let reason = element.attribute("reason")
             // The setting it stands in (a running head that is all gap is set where the head is: Hamlet
@@ -2284,6 +2332,32 @@
           case "p", "lg", "l", "head", "div", "speaker", "stage", "fw", "item", "docTitle", "titlePart",
             "docImprint", "byline", "docAuthor", "docDate", "docEdition", "epigraph", "argument", "imprimatur", "entry":
             flush()
+            // A marginal `<fw facs>` set on a text line's row (`base_tei._rows`)
+            // stays on that row as a shared `.forme` mate without breaking the
+            // enclosing block (unlike a standalone `<fw>` or pure furniture row).
+            let sharesTextRow: Bool
+            if element.name == "fw", !element.attribute("facs").isEmpty, !lineBroken, let last = lines.last {
+              switch last.kind {
+              case .text, .heading, .speaker, .stage: sharesTextRow = true
+              default: sharesTextRow = false
+              }
+            } else {
+              sharesTextRow = false
+            }
+            if sharesTextRow {
+              let fwEntry = lines.count
+              descend(
+                element, kind: .forme(.from(element.attribute("type"))), rend: ownRend,
+                inlineRend: inlineRend, alternative: alternative, zone: initialZone,
+                gloss: glossing(element), opened: opened,
+                onExit: {
+                  flush()
+                  if lines.count > fwEntry, lines[fwEntry..<lines.count].contains(where: { !$0.sharesLine }) {
+                    blockPending = true
+                  }
+                })
+              continue
+            }
             let setting = blockRend()
             let entry = lines.count
             blockPending = true

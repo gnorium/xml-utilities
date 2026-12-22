@@ -2017,11 +2017,91 @@ final class TEIRendererTests: XCTestCase {
       </body></text></TEI>
       """#
     let lines = TEIRenderer.pages(in: document)[0].lines
+    guard let alpha = lines.first(where: { $0.text == "alpha" }),
+      let mate = lines.first(where: { $0.text == "ल" }),
+      let beta = lines.first(where: { $0.text == "beta" })
+    else {
+      return XCTFail("Expected alpha, ल, and beta, got: \(lines.map(\.text))")
+    }
+    XCTAssertTrue(mate.sharesLine)
+    XCTAssertTrue(mate.rend.contains("16.42"))
+    XCTAssertFalse(beta.opensBlock)
+    XCTAssertFalse(beta.rend.contains("16.42"), "Unexpected leaked margin in beta.rend: \(beta.rend)")
+    XCTAssertEqual(beta.rend, alpha.rend)
+  }
+
+  func testGapOnlySegStillPreventsMarginLeak() {
+    let document = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+      <text><body>
+      <pb n="1v-2r"/>
+      <ab rendition="#size-1 #leading-1">
+        <lb facs="#z-L7"/>alpha
+        <seg facs="#z-L8" rend="align(left)" style="margin-inline-start:16.42rem"><gap reason="cut"/></seg>
+        <lb facs="#z-L9"/>beta
+      </ab>
+      </body></text></TEI>
+      """#
+    let lines = TEIRenderer.pages(in: document)[0].lines
     guard let beta = lines.first(where: { $0.text == "beta" }) else {
       return XCTFail("Expected rendered line 'beta', got: \(lines.map(\.text))")
     }
     XCTAssertTrue(beta.opensBlock)
     XCTAssertFalse(beta.rend.contains("16.42"), "Unexpected leaked margin in beta.rend: \(beta.rend)")
+  }
+
+  func testInlineGapStaysOnLineWhileGapOnlyLineEmitsGap() {
+    let document = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+      <text><body>
+      <pb n="1"/>
+      <ab rendition="#size-1 #leading-1">
+        <lb facs="#z-L4"/><gap reason="worn"/>
+        <lb facs="#z-L5"/>foo <gap reason="wormhole"/> bar
+      </ab>
+      </body></text></TEI>
+      """#
+    let lines = TEIRenderer.pages(in: document)[0].lines
+    XCTAssertEqual(lines.count, 2, "Expected gap-only L4 + single L5, got: \(lines.map(\.text))")
+    if case .gap(let reason) = lines[0].kind {
+      XCTAssertEqual(reason, "worn")
+      XCTAssertNotNil(lines[0].gapZone)
+    } else {
+      XCTFail("Expected .gap for L4, got \(lines[0].kind)")
+    }
+    XCTAssertEqual(lines[1].text, "foo  bar")
+  }
+
+  func testMarginalFwSharesTextRowWithoutBreakingBlock() {
+    let document = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+      <text><body>
+      <pb n="1v-2r"/>
+      <ab rendition="#size-1 #leading-1">
+        <lb facs="#z-L4"/>body
+        <fw type="pageNum" facs="#z-L3" rend="align(left)" style="margin-inline-start:-2.64rem">९</fw>
+        <lb facs="#z-L5"/>next
+      </ab>
+      <fw type="sig" facs="#z-L6" rend="align(left)" style="margin-inline-start:0rem">A</fw>
+      <fw type="catch" facs="#z-L7" rend="align(left)" style="margin-inline-start:12rem">fin</fw>
+      </body></text></TEI>
+      """#
+    let lines = TEIRenderer.pages(in: document)[0].lines
+    guard lines.count == 5 else {
+      return XCTFail("Expected 5 lines, got: \(lines.map(\.text))")
+    }
+    XCTAssertEqual(lines[0].text, "body")
+    XCTAssertTrue(lines[0].opensBlock)
+    XCTAssertEqual(lines[1].text, "९")
+    XCTAssertEqual(lines[1].kind, .forme(.pageNumber))
+    XCTAssertTrue(lines[1].sharesLine)
+    XCTAssertFalse(lines[1].opensBlock)
+    XCTAssertEqual(lines[2].text, "next")
+    XCTAssertFalse(lines[2].opensBlock)
+    XCTAssertEqual(lines[3].kind, .forme(.signature))
+    XCTAssertFalse(lines[3].sharesLine)
+    XCTAssertEqual(lines[4].kind, .forme(.catchword))
+    XCTAssertTrue(lines[4].sharesLine)
   }
 }
 
