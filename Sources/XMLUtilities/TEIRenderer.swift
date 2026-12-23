@@ -1853,6 +1853,18 @@
       func beginsLine(_ element: TEIMarkup.Element) -> Bool {
         !holdsText() || opensWithBreak(element)
       }
+      /// Whether the enclosing block (entered at `opened`) has already emitted
+      /// an inked line, ignoring spaces, marks, and marginal notes.
+      func hasOpenedBlock(since opened: Int) -> Bool {
+        opened < lines.count
+          && lines[opened...].contains { line in
+            switch line.kind {
+            case .space, .mark: return false
+            case .note(let place) where place.hasPrefix("margin"): return false
+            default: return true
+            }
+          }
+      }
       /// The line's kind and setting, where it begins: a line is set as the
       /// setting it begins in, never one an element begun within it has
       /// (user, 2026-11-10: only a line break places a line). When an already-
@@ -1864,16 +1876,7 @@
         guard !lineBegun else { return }
         currentKind = kind
         let opened = stack.last?.opened ?? 0
-        let alreadyOpened =
-          blockPending && opened < lines.count
-          && lines[opened...].contains { line in
-            switch line.kind {
-            case .space, .mark: return false
-            case .note(let place) where place.hasPrefix("margin"): return false
-            default: return true
-            }
-          }
-        currentRend = alreadyOpened ? TEIRendition.laterLine(rend) : rend
+        currentRend = blockPending && hasOpenedBlock(since: opened) ? TEIRendition.laterLine(rend) : rend
         lineBegun = true
       }
 
@@ -1937,7 +1940,7 @@
       func descend(
         _ element: TEIMarkup.Element, kind: TEILine.Kind = .text,
         rend: String = "", inlineRend: String = "", alternative: String = "", zone: TEIZone? = nil,
-        gloss: Int? = nil, opened: Int = 0, through choice: TEIMarkup.Element? = nil, onExit: (() -> Void)? = nil
+        gloss: Int? = nil, opened: Int? = nil, through choice: TEIMarkup.Element? = nil, onExit: (() -> Void)? = nil
       ) {
         let inherited = stack.last?.preserved ?? inheritedPreservation
         let preserved = preserves(element, inheriting: choice.map { preserves($0, inheriting: inherited) } ?? inherited)
@@ -1945,7 +1948,8 @@
         let segment = !own.isEmpty && !TEIParallel.inline.contains(element.name) ? own : stack.last?.segment ?? ""
         stack.append(Reading(
           owner: element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
-          zone: zone, gloss: gloss, opened: opened, preserved: preserved, segment: segment, onExit: onExit))
+          zone: zone, gloss: gloss, opened: opened ?? stack.last?.opened ?? 0, preserved: preserved,
+          segment: segment, onExit: onExit))
       }
 
       /// Whether any visible content (non-whitespace text, `<supplied>`, or
@@ -2532,10 +2536,16 @@
             // Its ink and its type's size (a stamp's blue, a byline's
             // smaller type) are its words' own, as a <hi>'s would be.
             let type = TEIRenderer.typeSetting(of: ownRend)
+            let parentOpened = !setting.isEmpty && hasOpenedBlock(since: opened)
+            let nextRend =
+              setting.isEmpty
+              ? rend
+              : TEIRendition.cascade(parentOpened ? TEIRendition.laterLine(rend) : rend, setting, .inline)
             descend(
-              element, kind: kind, rend: setting.isEmpty ? rend : TEIRendition.cascade(rend, setting, .inline),
+              element, kind: kind, rend: nextRend,
               inlineRend: type.isEmpty ? inlineRend : joined(type),
-              alternative: alternative, zone: initialZone, gloss: glossing(element), opened: opened)
+              alternative: alternative, zone: initialZone, gloss: glossing(element),
+              opened: setting.isEmpty ? opened : lines.count)
           }
         }
       }
