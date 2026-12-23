@@ -2100,17 +2100,25 @@
             // Where the page's figures sit, not what it reads.
             continue
           case "choice":
-            // The surface reading (orig, sic, abbr) is the reading; the
-            // regularized, corrected or expanded form rides beside it.
+            // The surface reading (orig, sic, abbr, or first competing unclear)
+            // is the reading; the regularized, corrected, expanded, or competing
+            // alternative readings ride beside it.
             let children = element.elements
             let surface =
               ["orig", "sic", "abbr"].lazy.compactMap { name in children.first { $0.name == name } }.first
               ?? children.first
             let beside = children.first { ["reg", "corr", "expan"].contains($0.name) }
+            let unclearAlternatives: String? = {
+              guard beside == nil, let surface, surface.name == "unclear" else { return nil }
+              let others = children.dropFirst().filter { $0.name == "unclear" }.map(\.textContent)
+                .filter { !$0.isEmpty }
+              return others.isEmpty ? nil : others.joined(separator: " / ")
+            }()
             if let surface {
               descend(
                 surface, kind: kind, rend: rend, inlineRend: inlineRend,
-                alternative: beside.map { $0.textContent } ?? alternative, gloss: glossing(surface), through: element)
+                alternative: beside.map { $0.textContent } ?? unclearAlternatives ?? alternative,
+                gloss: glossing(surface), through: element)
             }
           case "supplied":
             // Not on the surface: set apart in square brackets, as an
