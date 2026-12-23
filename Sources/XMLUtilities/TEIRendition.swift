@@ -1007,15 +1007,16 @@ public enum TEIRendition {
     return setting.rend
   }
 
-  /// A block's rend as a measured wrapper it holds takes it where that
-  /// wrapper begins a later line of the block (`TEIRenderer.measuredWrappers`):
-  /// its first-line indent is its first line's alone, as on the page it was
-  /// measured on (gnorium-python `tei_encoding._FIRST_LINE_ONLY`; dev,
-  /// 2026-11-10: Hamlet Q1 p. 6's speech set `#indent-4`, its last verse
-  /// line, flush in print, took the speech's indent and was set 1.6 em in).
+  /// A block's rend as a measured wrapper or reopened continuation of the same
+  /// block takes it on a later line (`TEIRenderer.measuredWrappers`,
+  /// `TEIRenderer.begin`): its opening margin (`margin-top`,
+  /// `margin-block-start`) and first-line indent (`text-indent`, `indent(...)`)
+  /// are its first line's alone, never re-applied after a mid-block vertical
+  /// `<space/>` or wrapper boundary (gnorium-python
+  /// `tei_encoding._FIRST_LINE_ONLY`; dev, 2026-11-10 & 2026-12-23).
   public static func laterLine(_ rend: String) -> String {
     var setting = Setting(rend)
-    setting.remove(["text-indent"])
+    setting.remove(startMargins.union(["text-indent"]))
     setting.entries.removeAll { $0.key == "indent(" }
     return setting.rend
   }

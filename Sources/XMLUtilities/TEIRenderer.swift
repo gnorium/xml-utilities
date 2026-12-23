@@ -1855,11 +1855,25 @@
       }
       /// The line's kind and setting, where it begins: a line is set as the
       /// setting it begins in, never one an element begun within it has
-      /// (user, 2026-11-10: only a line break places a line).
+      /// (user, 2026-11-10: only a line break places a line). When an already-
+      /// opened block reopens `blockPending` after a mid-block `<space
+      /// dim="vertical"/>`, `<cb/>`, or `<figure>`, first-line-only properties
+      /// (`margin-block-start`, `margin-top`, `text-indent`) are stripped so
+      /// `#gap-k` / `#indent-k` are never applied a second time to later lines.
       func begin(_ kind: TEILine.Kind, _ rend: String) {
         guard !lineBegun else { return }
         currentKind = kind
-        currentRend = rend
+        let opened = stack.last?.opened ?? 0
+        let alreadyOpened =
+          blockPending && opened < lines.count
+          && lines[opened...].contains { line in
+            switch line.kind {
+            case .space, .mark: return false
+            case .note(let place) where place.hasPrefix("margin"): return false
+            default: return true
+            }
+          }
+        currentRend = alreadyOpened ? TEIRendition.laterLine(rend) : rend
         lineBegun = true
       }
 
