@@ -51,11 +51,13 @@
     }
 
     /// An `<s>`: its span, its `part` ("I", "M" or "F" for a sentence split
-    /// across pages; "" when whole) and its `xml:id` ("" where it has none).
+    /// across pages; "" when whole), its `xml:id` ("" where it has none), and
+    /// the logical text stream it belongs to.
     struct Sentence: Equatable {
       let range: Range<Int>
       let part: String
       var id = ""
+      let stream: StreamKey
     }
 
     /// A logical text stream within a page: main body text, page furniture
@@ -235,6 +237,18 @@
     /// Stack of open non-furniture `<note>` traversal ordinals.
     private var noteStack: [Int] = []
     private var nextNoteID = 0
+    /// Non-furniture `<note>` traversal ordinals that entered this page as
+    /// synthetic inherited ancestors (outer-to-inner), outside page furniture.
+    private(set) var syntheticNoteIDs: [Int] = []
+    /// Non-furniture `<note>` traversal ordinals left unclosed at the end of
+    /// this page (outer-to-inner), outside page furniture.
+    private(set) var unclosedNoteIDs: [Int] = []
+
+    private var currentStream: StreamKey {
+      if furnitureDepth > 0 { return .furniture }
+      if let noteID = noteStack.last { return .note(noteID) }
+      return .body
+    }
     /// The text, scalar by scalar.
     private(set) var scalars: [Unicode.Scalar] = []
     /// Whether what was last added ends a line; nil before anything is.
@@ -283,7 +297,10 @@
       read = false
     }
 
-    private mutating func visit(_ element: TEIMarkup.Element, firstOfSpeech: Bool = false, inMath: Bool = false) {
+    private mutating func visit(
+      _ element: TEIMarkup.Element, firstOfSpeech: Bool = false, inMath: Bool = false,
+      canStayOpen: Bool = true
+    ) {
       if element.isSynthetic {
         let langAttr = element.attributes["xml:lang"]
         if let langAttr { languages.append(langAttr) }
@@ -292,11 +309,16 @@
           || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type")))
         if isFurn { furnitureDepth += 1 }
         defer { if isFurn { furnitureDepth -= 1 } }
+        let staysOpen = canStayOpen && !element.closedInFragment
         var pushedNoteID: Int?
         if element.name == "note" && !isFurn {
           nextNoteID += 1
           pushedNoteID = nextNoteID
           noteStack.append(nextNoteID)
+          if furnitureDepth == 0 {
+            syntheticNoteIDs.append(nextNoteID)
+            if staysOpen { unclosedNoteIDs.append(nextNoteID) }
+          }
         }
         defer { if pushedNoteID != nil { noteStack.removeLast() } }
         let start = size
@@ -307,7 +329,7 @@
             element.projected[index] = .init(start: size, counted: true)
             append(text)
           case .element(let child):
-            visit(child, firstOfSpeech: false, inMath: false)
+            visit(child, firstOfSpeech: false, inMath: false, canStayOpen: staysOpen)
           }
         }
         if size > start {
@@ -338,11 +360,15 @@
         || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type")))
       if isFurn { furnitureDepth += 1 }
       defer { if isFurn { furnitureDepth -= 1 } }
+      let staysOpen = canStayOpen && !element.closedInFragment
       var pushedNoteID: Int?
       if element.name == "note" && !isFurn {
         nextNoteID += 1
         pushedNoteID = nextNoteID
         noteStack.append(nextNoteID)
+        if furnitureDepth == 0 && staysOpen && !element.children.isEmpty {
+          unclosedNoteIDs.append(nextNoteID)
+        }
       }
       defer { if pushedNoteID != nil { noteStack.removeLast() } }
       var start = size
@@ -371,7 +397,7 @@
           ["orig", "sic", "abbr"].lazy.compactMap { name in children.first { $0.name == name } }.first
           ?? children.first
         if let chosen {
-          visit(chosen)
+          visit(chosen, canStayOpen: staysOpen)
         } else {
           for (index, node) in element.children.enumerated() {
             if case .text(let text) = node {
@@ -396,13 +422,16 @@
             element.projected[index] = .init(start: size, counted: readsText)
             if readsText { append(text) }
           case .element(let child):
-            visit(child, firstOfSpeech: first && element.name == "sp", inMath: math)
+            visit(child, firstOfSpeech: first && element.name == "sp", inMath: math, canStayOpen: staysOpen)
             first = false
           }
         }
       }
       if element.name == "s", size > start {
-        sentences.append(.init(range: start..<size, part: element.attribute("part"), id: element.attribute("xml:id")))
+        sentences.append(
+          .init(
+            range: start..<size, part: element.attribute("part"), id: element.attribute("xml:id"),
+            stream: currentStream))
       }
       if size > start, isFurn {
         furniture.append(start..<size)
@@ -826,6 +855,11 @@
           openByStream[stream] = idx
         }
       }
+      // Cross-page `leadingContinuation` belongs to `.body` alone; never let a
+      // dangling non-body `part="I|M"` consume the next page's body fragment.
+      for (stream, openIdx) in openByStream where stream != .body {
+        found[openIdx].runsOn = false
+      }
       return Analysis(units: found, leadingContinuation: leading)
     }
 
@@ -952,6 +986,33 @@
     public let text: String
     /// The words it holds, in reading order.
     public let words: [TEIWord]
+  }
+
+  /// A logical sentence's identity within its document-wide text stream
+  /// (`TEIRenderer.sentenceStreamOrdinals(in:)`): sentences in the same
+  /// `stream` whose `ordinal` values satisfy `before.ordinal + 1 == after.ordinal`
+  /// are adjacent in that stream, skipping intervening sentences from other
+  /// streams (such as marginal `<note>` elements or page furniture).
+  public struct TEISentenceOrdinal: Sendable, Hashable {
+    /// Logical text stream identifier across a document's pages: `.body`
+    /// spans pages, while page furniture and independent `<note>` elements
+    /// stay isolated in their own streams.
+    public enum Stream: Sendable, Hashable {
+      case body
+      case furniture(page: Int)
+      case note(page: Int, id: Int)
+    }
+
+    public let stream: Stream
+    /// Zero-based sequential sentence index within `stream` across the
+    /// document's pages. Parts of one split sentence (`<s part="I|M|F">`)
+    /// share the same `ordinal`.
+    public let ordinal: Int
+
+    public init(stream: Stream, ordinal: Int) {
+      self.stream = stream
+      self.ordinal = ordinal
+    }
   }
 
   extension TEIRenderer {
@@ -1102,6 +1163,15 @@
       return result
     }
 
+    private static func orderedSentences(of projection: TEIProjection) -> [TEIProjection.Sentence] {
+      projection.sentences.sorted {
+        if $0.range.lowerBound != $1.range.lowerBound {
+          return $0.range.lowerBound < $1.range.lowerBound
+        }
+        return $0.range.upperBound > $1.range.upperBound
+      }
+    }
+
     /// The sentence each word of a page is read in (user, 2026-11-01): the
     /// smallest `<s>` of the page holding the word's start, by its place
     /// among the page's sentences in reading order, from 0, as a quote's
@@ -1110,25 +1180,29 @@
     /// A sentence split into parts on the page (`<s part="I|M|F">`: verse
     /// set over two blocks, a sentence leaving a `<hi>`; gnorium-python
     /// `calibration.sentences`) is one: a part "M" or "F" takes the number
-    /// of the open part before it, as `quote(in:)` joins them. A part the
-    /// page opens with continues the page before and is a sentence of its
-    /// own here.
+    /// of the open part before it within the same logical stream (`.body`,
+    /// `.furniture`, or enclosing `<note>`), so an intervening `<note>` gets
+    /// its own independent sentence number without severing an open body
+    /// sentence. A part the page opens with continues the page before and is
+    /// a sentence of its own here.
     public static func sentences(of page: TEIPage) -> [TEIWordPlace: Int] {
       let projection = page.projection
-      let ordered = projection.sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
-      // Each <s>'s sentence: its parts one.
+      let ordered = orderedSentences(of: projection)
+      // Each <s>'s sentence: its parts one within its logical stream.
       var numbers: [Int] = []
       numbers.reserveCapacity(ordered.count)
       var count = 0
-      var open: Int?
+      var openByStream: [TEIProjection.StreamKey: Int] = [:]
       for sentence in ordered {
-        if let open, sentence.part == "M" || sentence.part == "F" {
-          numbers.append(open)
+        let number: Int
+        if let open = openByStream[sentence.stream], sentence.part == "M" || sentence.part == "F" {
+          number = open
         } else {
-          numbers.append(count)
+          number = count
           count += 1
         }
-        open = sentence.part == "I" || sentence.part == "M" ? numbers.last : nil
+        numbers.append(number)
+        openByStream[sentence.stream] = sentence.part == "I" || sentence.part == "M" ? number : nil
       }
       let units = page.units
       let assigned = sentenceIndices(for: units, in: ordered)
@@ -1141,6 +1215,96 @@
       return found
     }
 
+    /// Document-wide stream-local sentence ordinals across `pages`: parallel
+    /// to `pages`, mapping each word place inside an `<s>` to its logical
+    /// stream and zero-based ordinal within that stream. Split sentences
+    /// (`<s part="I|M|F">`) share one ordinal within their stream across
+    /// intervening notes, furniture, and page breaks.
+    public static func sentenceStreamOrdinals(in pages: [TEIPage]) -> [[TEIWordPlace: TEISentenceOrdinal]] {
+      var nextOrdinalByStream: [TEISentenceOrdinal.Stream: Int] = [:]
+      var openOrdinalByStream: [TEISentenceOrdinal.Stream: Int] = [:]
+      var previousUnclosedNotes: [TEISentenceOrdinal.Stream] = []
+      var result: [[TEIWordPlace: TEISentenceOrdinal]] = []
+      result.reserveCapacity(pages.count)
+
+      for (pageIndex, page) in pages.enumerated() {
+        let projection = page.projection
+        let ordered = orderedSentences(of: projection)
+
+        var noteStreamByID: [Int: TEISentenceOrdinal.Stream] = [:]
+        for (depth, noteID) in projection.syntheticNoteIDs.enumerated() {
+          if depth < previousUnclosedNotes.count {
+            noteStreamByID[noteID] = previousUnclosedNotes[depth]
+          } else {
+            noteStreamByID[noteID] = .note(page: pageIndex, id: noteID)
+          }
+        }
+        func documentStream(for local: TEIProjection.StreamKey) -> TEISentenceOrdinal.Stream {
+          switch local {
+          case .body:
+            return .body
+          case .furniture:
+            return .furniture(page: pageIndex)
+          case .note(let id):
+            return noteStreamByID[id] ?? .note(page: pageIndex, id: id)
+          }
+        }
+        previousUnclosedNotes = projection.unclosedNoteIDs.map {
+          noteStreamByID[$0] ?? .note(page: pageIndex, id: $0)
+        }
+
+        var sentenceOrdinals: [TEISentenceOrdinal] = []
+        sentenceOrdinals.reserveCapacity(ordered.count)
+        for sentence in ordered {
+          let stream = documentStream(for: sentence.stream)
+          let ordinal: Int
+          if let open = openOrdinalByStream[stream], sentence.part == "M" || sentence.part == "F" {
+            ordinal = open
+          } else {
+            ordinal = nextOrdinalByStream[stream, default: 0]
+            nextOrdinalByStream[stream] = ordinal + 1
+          }
+          sentenceOrdinals.append(TEISentenceOrdinal(stream: stream, ordinal: ordinal))
+          openOrdinalByStream[stream] = sentence.part == "I" || sentence.part == "M" ? ordinal : nil
+        }
+
+        let units = page.units
+        let assigned = sentenceIndices(for: units, in: ordered)
+        var pageMap: [TEIWordPlace: TEISentenceOrdinal] = [:]
+        pageMap.reserveCapacity(units.count)
+        for (unitIndex, unit) in units.enumerated() {
+          guard let smallest = assigned[unitIndex] else { continue }
+          pageMap[.init(line: unit.line, word: unit.number)] = sentenceOrdinals[smallest]
+        }
+        result.append(pageMap)
+      }
+      return result
+    }
+
+    /// Whether `spans` form one consecutive run of distinct sentences within
+    /// the same logical text stream across `pages` (skipping intervening
+    /// sentences from other streams such as marginal `<note>` elements or page
+    /// furniture). Zero or one span is trivially a run.
+    public static func areConsecutiveSentences(
+      _ spans: [(startFrameID: String, start: TEIWordPlace, endFrameID: String?, end: TEIWordPlace)],
+      in pages: [TEIPage]
+    ) -> Bool {
+      guard spans.count > 1 else { return true }
+      let ids = pages.map { serviceID(ofFacsimile: $0.facsimileURL) }
+      let ordinals = sentenceStreamOrdinals(in: pages)
+      for (before, after) in zip(spans, spans.dropFirst()) {
+        guard let last = ids.firstIndex(of: before.endFrameID ?? before.startFrameID),
+          let next = ids.firstIndex(of: after.startFrameID), next >= last,
+          let closing = ordinals[last][before.end],
+          let opening = ordinals[next][after.start]
+        else { return false }
+        guard closing.stream == opening.stream, opening.ordinal == closing.ordinal + 1 else {
+          return false
+        }
+      }
+      return true
+    }
+
     /// Each `<s>` of each page of a document, page by page in reading order
     /// (user, 2026-11-03: a quote names its sentences by their `xml:id`):
     /// its id, its part ("I", "M" or "F"; "" when whole), its text with its
@@ -1151,7 +1315,7 @@
     public static func sentenceElements(in pages: [TEIPage]) -> [[TEISentence]] {
       return pages.indices.map { index in
         let projection = pages[index].projection
-        let ordered = projection.sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        let ordered = orderedSentences(of: projection)
         var held: [[TEIWord]] = Array(repeating: [], count: ordered.count)
         let units = pages[index].units
         let assigned = sentenceIndices(for: units, in: ordered)
@@ -1253,9 +1417,114 @@
       var sorted: [Int: [TEIProjection.Sentence]] = [:]
       func ordered(_ index: Int) -> [TEIProjection.Sentence] {
         if let cached = sorted[index] { return cached }
-        let sentences = pages[index].projection.sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        let sentences = orderedSentences(of: pages[index].projection)
         sorted[index] = sentences
         return sentences
+      }
+      func sentenceChain(startingAt own: Int, on startPage: Int) -> [(page: Int, sentence: TEIProjection.Sentence)] {
+        let startSentences = ordered(startPage)
+        let ownSentence = startSentences[own]
+        @inline(__always) func isContinued(_ part: String) -> Bool { part == "M" || part == "F" }
+        @inline(__always) func isContinuing(_ part: String) -> Bool { part == "I" || part == "M" }
+
+        // Walk backward within the same logical stream, skipping sentences from
+        // other streams (e.g. marginal notes or furniture).
+        var earlier: [(page: Int, sentence: TEIProjection.Sentence)] = []
+        var curPage = startPage
+        var curIndex = own
+        var curStream = ownSentence.stream
+        var curPart = ownSentence.part
+        while isContinued(curPart) {
+          var found: (page: Int, index: Int, stream: TEIProjection.StreamKey, sentence: TEIProjection.Sentence)?
+          let currentOrdered = ordered(curPage)
+          if curIndex > 0 {
+            for idx in stride(from: curIndex - 1, through: 0, by: -1) where currentOrdered[idx].stream == curStream {
+              found = (curPage, idx, curStream, currentOrdered[idx])
+              break
+            }
+          }
+          if found == nil {
+            var p = curPage
+            var streamOnP = curStream
+            pageBack: while p > 0 {
+              let prevStream: TEIProjection.StreamKey
+              switch streamOnP {
+              case .body:
+                prevStream = .body
+              case .furniture:
+                break pageBack
+              case .note(let noteID):
+                guard let depth = pages[p].projection.syntheticNoteIDs.firstIndex(of: noteID),
+                  depth < pages[p - 1].projection.unclosedNoteIDs.count
+                else { break pageBack }
+                prevStream = .note(pages[p - 1].projection.unclosedNoteIDs[depth])
+              }
+              p -= 1
+              streamOnP = prevStream
+              let prevOrdered = ordered(p)
+              if let idx = prevOrdered.indices.reversed().first(where: { prevOrdered[$0].stream == streamOnP }) {
+                found = (p, idx, streamOnP, prevOrdered[idx])
+                break pageBack
+              }
+            }
+          }
+          guard let prev = found, isContinuing(prev.sentence.part) else { break }
+          earlier.append((prev.page, prev.sentence))
+          curPage = prev.page
+          curIndex = prev.index
+          curStream = prev.stream
+          curPart = prev.sentence.part
+        }
+
+        // Walk forward within the same logical stream.
+        var later: [(page: Int, sentence: TEIProjection.Sentence)] = []
+        curPage = startPage
+        curIndex = own
+        curStream = ownSentence.stream
+        curPart = ownSentence.part
+        while isContinuing(curPart) {
+          var found: (page: Int, index: Int, stream: TEIProjection.StreamKey, sentence: TEIProjection.Sentence)?
+          let currentOrdered = ordered(curPage)
+          if curIndex + 1 < currentOrdered.count {
+            for idx in (curIndex + 1)..<currentOrdered.count where currentOrdered[idx].stream == curStream {
+              found = (curPage, idx, curStream, currentOrdered[idx])
+              break
+            }
+          }
+          if found == nil {
+            var p = curPage
+            var streamOnP = curStream
+            pageForward: while p + 1 < pages.count {
+              let nextStream: TEIProjection.StreamKey
+              switch streamOnP {
+              case .body:
+                nextStream = .body
+              case .furniture:
+                break pageForward
+              case .note(let noteID):
+                guard let depth = pages[p].projection.unclosedNoteIDs.firstIndex(of: noteID),
+                  depth < pages[p + 1].projection.syntheticNoteIDs.count
+                else { break pageForward }
+                nextStream = .note(pages[p + 1].projection.syntheticNoteIDs[depth])
+              }
+              p += 1
+              streamOnP = nextStream
+              let nextOrdered = ordered(p)
+              if let idx = nextOrdered.indices.first(where: { nextOrdered[$0].stream == streamOnP }) {
+                found = (p, idx, streamOnP, nextOrdered[idx])
+                break pageForward
+              }
+            }
+          }
+          guard let next = found, isContinued(next.sentence.part) else { break }
+          later.append((next.page, next.sentence))
+          curPage = next.page
+          curIndex = next.index
+          curStream = next.stream
+          curPart = next.sentence.part
+        }
+
+        return earlier.reversed() + [(startPage, ownSentence)] + later
       }
       let here = ordered(at)
       func marks(from start: TEIWordPosition, to end: TEIWordPosition) -> [String: [TEIHighlight]]? {
@@ -1331,40 +1600,34 @@
         let holdingAll = here.indices.filter { i in
           titleRanges.allSatisfy { here[i].range.lowerBound <= $0.lowerBound && $0.upperBound <= here[i].range.upperBound }
         }.min(by: { here[$0].range.count < here[$1].range.count })
-        let ownSentence: Int? = holdingAll ?? (first.unit == last.unit ? here.indices.filter { i in
-          here[i].range.lowerBound <= firstTitle.lowerBound && firstTitle.upperBound <= here[i].range.upperBound
-        }.min(by: { here[$0].range.count < here[$1].range.count }) : nil)
-        if let own = ownSentence {
+        var chain: [(page: Int, sentence: TEIProjection.Sentence)]?
+        if let own = holdingAll {
+          chain = sentenceChain(startingAt: own, on: at)
+        } else if first.unit == last.unit {
+          if let own = here.indices.filter({ i in
+            here[i].range.lowerBound <= firstTitle.lowerBound && firstTitle.upperBound <= here[i].range.upperBound
+          }).min(by: { here[$0].range.count < here[$1].range.count }) {
+            chain = sentenceChain(startingAt: own, on: at)
+          }
+        } else {
+          let firstAnchor = first.unit.ranges[0]
+          let lastAnchor = last.unit.ranges[last.unit.ranges.count - 1]
+          if let startOwn = here.indices.filter({ i in
+            here[i].range.lowerBound <= firstAnchor.lowerBound && firstAnchor.upperBound <= here[i].range.upperBound
+          }).min(by: { here[$0].range.count < here[$1].range.count }),
+            let endOwn = here.indices.filter({ i in
+              here[i].range.lowerBound <= lastAnchor.lowerBound && lastAnchor.upperBound <= here[i].range.upperBound
+            }).min(by: { here[$0].range.count < here[$1].range.count })
+          {
+            let candidate = sentenceChain(startingAt: startOwn, on: at)
+            if candidate.contains(where: { $0.page == at && $0.sentence == here[endOwn] }) {
+              chain = candidate
+            }
+          }
+        }
+        if let chain {
           usedExplicitSentence = true
-          var low = own
-          var high = own
-          let continued = ["M", "F"]
-          let continuing = ["I", "M"]
-          var sequence = here.map { (page: at, sentence: $0) }
-          var before = at
-          while continued.contains(sequence[low].sentence.part) {
-            if low == 0 {
-              while low == 0 && before > 0 {
-                before -= 1
-                let earlier = ordered(before).map { (page: before, sentence: $0) }
-                sequence.insert(contentsOf: earlier, at: 0)
-                low += earlier.count
-                high += earlier.count
-              }
-            }
-            guard low > 0, continuing.contains(sequence[low - 1].sentence.part) else { break }
-            low -= 1
-          }
-          var after = at
-          while continuing.contains(sequence[high].sentence.part) {
-            while high + 1 == sequence.count && after + 1 < pages.count {
-              after += 1
-              sequence += ordered(after).map { (page: after, sentence: $0) }
-            }
-            guard high + 1 < sequence.count, continued.contains(sequence[high + 1].sentence.part) else { break }
-            high += 1
-          }
-          for entry in sequence[low...high] {
+          for entry in chain {
             highlights[ids[entry.page], default: []].append(.init(entry.sentence.range, kind: .sentence))
           }
         } else {
@@ -1417,27 +1680,33 @@
 
     /// The words a quote reads, in reading order (user, 2026-10-09):
     /// each page's words (`words(of:)`) that its sentence highlight
-    /// (`quote`) covers, by the page they start on. Empty where the
-    /// anchor no longer reads. The gloss title follows the word marks,
-    /// even when the anchor predates explicit forms.
+    /// (`quote`) covers, by the page they start on. A word broken over a page
+    /// break resolves its complete joined surface across following pages
+    /// while preserving `place`, `id`, and `zones` from its opening unit.
+    /// Empty where the anchor no longer reads. The gloss title follows the
+    /// word marks, even when the anchor predates explicit forms.
     public static func quoteWords(
       in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition, endFrameID: String? = nil
     ) -> [(frameID: String, word: TEIWord, isTitle: Bool)] {
       guard let highlights = quote(in: pages, frameID: frameID, start: start, end: end, endFrameID: endFrameID)
       else { return [] }
       var found: [(frameID: String, word: TEIWord, isTitle: Bool)] = []
-      for page in pages {
+      for (pageIndex, page) in pages.enumerated() {
         let id = serviceID(ofFacsimile: page.facsimileURL)
         let sentences = (highlights[id] ?? []).filter { $0.kind == .sentence }.map(\.range)
         guard !sentences.isEmpty else { continue }
         let titles = (highlights[id] ?? []).filter { $0.kind == .title }.map(\.range)
         for unit in page.units
         where sentences.contains(where: { unit.overlaps($0) }) {
+          let resolved = resolveWord(unit) { offset in
+            let target = pageIndex + offset
+            return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
+          }
           found.append(
             (
               id,
               TEIWord(
-                place: .init(line: unit.line, word: unit.number), surface: unit.surface, element: unit.element,
+                place: .init(line: unit.line, word: unit.number), surface: resolved.surface, element: unit.element,
                 lemma: unit.lemma, morphology: unit.msd, language: unit.language, wordClass: unit.wordClass,
                 zones: unit.zones, id: unit.id),
               titles.contains { unit.overlaps($0) }
