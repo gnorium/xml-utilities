@@ -117,15 +117,20 @@
     /// or white, the theme's (black on white in light mode, the inverse in
     /// dark; user, 2026-10-30), and where the page names none.
     public let ink: String?
+    /// The document's baseline BCP 47 language tag (`TEIRenderer.language(in:)`),
+    /// empty where none is declared. Preserved on cached pages so inline language
+    /// isolation knows the document baseline even when rendered without the full XML.
+    public let documentLanguage: String
 
     public init(
       label: String, facsimileURL: String, lines: [TEILine], markup: String, zones: [String: TEIZone] = [:],
       zoneIDs: Set<String>? = nil, renditions: [String: String] = [:], textBlock: TEITextBlock? = nil,
-      workPage: (width: Double, height: Double)? = nil, ink: String? = nil
+      workPage: (width: Double, height: Double)? = nil, ink: String? = nil, documentLanguage: String = ""
     ) {
       self.init(
         label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
-        renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink
+        renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink,
+        documentLanguage: documentLanguage
       ) { lines }
     }
 
@@ -133,6 +138,7 @@
       label: String, facsimileURL: String, markup: String, zones: [String: TEIZone], zoneIDs: Set<String>? = nil,
       renditions: [String: String] = [:], textBlock: TEITextBlock? = nil,
       workPage: (width: Double, height: Double)? = nil, ink: String? = nil,
+      documentLanguage: String = "",
       structure: Structure = Structure(), ancestors: [TEIMarkup.Ancestor] = [],
       effectiveMarkup: String? = nil, documentContext: DocumentContext? = nil, pageIndex: Int? = nil,
       read: @escaping @Sendable () -> [TEILine]
@@ -152,6 +158,7 @@
       self.textBlock = textBlock
       self.workPage = workPage
       self.ink = ink
+      self.documentLanguage = documentLanguage
     }
 
     /// The ink a page break (`<pb …>`, its tag) names for its page: its
@@ -707,12 +714,17 @@
       /// and those its zone stands beside, as the print drops it; 1 for
       /// every other run, and for an initial no line stands beside.
       public internal(set) var drop = 1
+      /// The effective BCP 47 language tag in scope for this run, inherited
+      /// from the document/root and updated by ancestor `xml:lang` attributes
+      /// (with explicit `xml:lang=""` resetting to the document root language);
+      /// empty where no language is declared.
+      public var language: String = ""
 
       /// The same run with other text: all else kept.
       func with(text: String, preserved: Bool) -> Run {
         var run = Run(
           text: text, rend: rend, kind: kind, alternative: alternative, highlight: highlight, word: word, zone: zone,
-          element: element, preserved: preserved)
+          element: element, preserved: preserved, language: language)
         run.segment = segment
         run.drop = drop
         return run
@@ -721,7 +733,7 @@
       public init(
         text: String, rend: String = "", kind: Kind = .text, alternative: String = "",
         highlight: TEIHighlight.Kind? = nil, word: TEIWordPlace? = nil, zone: TEIZone? = nil, element: Int? = nil,
-        preserved: Bool = false
+        preserved: Bool = false, language: String = ""
       ) {
         self.preserved = preserved
         self.element = element
@@ -732,6 +744,7 @@
         self.highlight = highlight
         self.word = word
         self.zone = zone
+        self.language = language
       }
     }
 
@@ -1080,6 +1093,7 @@
       let zoneIDs = TEIFacsimile.zoneIDs(in: facsimile)
       let workPage = TEIFacsimile.workPage(of: textBlocks)
       let renditions = TEIRendition.declarations(of: xml)
+      let documentLanguage = Self.language(in: xml) ?? ""
       // Preserve the first block for an image or an unillustrated label.
       // Walking the full list for every page normalized the same URLs O(n²) times.
       var byService: [String: TEITextBlock] = [:]
@@ -1131,6 +1145,7 @@
           label: item.span.label, facsimileURL: item.span.facsimileURL, markup: item.markup, zones: zones,
           zoneIDs: zoneIDs, renditions: renditions, textBlock: byService[id] ?? byLabel[item.span.label],
           workPage: workPage, ink: TEIPage.ink(ofBreak: String(xml[item.span.tag])),
+          documentLanguage: documentLanguage,
           highlights: highlights[id] ?? [], marksWords: marksWords, structure: item.structure,
           ancestors: item.span.ancestors, effectiveMarkup: item.effectiveMarkup,
           documentContext: context, pageIndex: index)
@@ -1141,6 +1156,7 @@
       reading(
         label: page.label, facsimileURL: page.facsimileURL, markup: page.markup, zones: page.zones, zoneIDs: page.zoneIDs,
         renditions: page.renditions, textBlock: page.textBlock, workPage: page.workPage, ink: page.ink,
+        documentLanguage: page.documentLanguage,
         highlights: highlights, marksWords: marksWords, structure: page.structure, ancestors: page.ancestors,
         effectiveMarkup: page.effectiveMarkup, documentContext: page.documentContext, pageIndex: page.pageIndex)
     }
@@ -1148,19 +1164,21 @@
     private static func reading(
       label: String, facsimileURL: String, markup: String, zones: [String: TEIZone], zoneIDs: Set<String>,
       renditions: [String: String], textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?,
-      ink: String?, highlights: [TEIHighlight], marksWords: Bool, structure: TEIPage.Structure = .init(),
+      ink: String?, documentLanguage: String = "", highlights: [TEIHighlight], marksWords: Bool,
+      structure: TEIPage.Structure = .init(),
       ancestors: [TEIMarkup.Ancestor] = [], effectiveMarkup: String? = nil,
       documentContext: TEIPage.DocumentContext? = nil, pageIndex: Int? = nil
     ) -> TEIPage {
       let renderSource = effectiveMarkup ?? markup
       return TEIPage(
         label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
-        renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink, structure: structure,
+        renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink,
+        documentLanguage: documentLanguage, structure: structure,
         ancestors: ancestors, effectiveMarkup: renderSource, documentContext: documentContext, pageIndex: pageIndex
       ) {
         let read = lines(
           in: renderSource, ancestors: ancestors, highlights: highlights, marksWords: marksWords, zones: zones,
-          renditions: renditions, textBlock: textBlock)
+          renditions: renditions, textBlock: textBlock, documentLanguage: documentLanguage)
         let area = TEIPage.leafTypeArea(of: textBlock, lines: read)
           ?? TEIPage.typeArea(
             renditions: renditions, textBlock: textBlock, workPage: workPage, first: read.first, lines: read)
@@ -1624,17 +1642,17 @@
     /// `maxNestingDepth`. Source markup is unchanged.
     public static func lines(
       in markup: String, highlights: [TEIHighlight] = [], marksWords: Bool = false, zones: [String: TEIZone]? = nil,
-      renditions: [String: String] = [:], textBlock: TEITextBlock? = nil
+      renditions: [String: String] = [:], textBlock: TEITextBlock? = nil, documentLanguage: String? = nil
     ) -> [TEILine] {
       lines(
         in: markup, ancestors: [], highlights: highlights, marksWords: marksWords, zones: zones,
-        renditions: renditions, textBlock: textBlock)
+        renditions: renditions, textBlock: textBlock, documentLanguage: documentLanguage)
     }
 
     static func lines(
       in markup: String, ancestors: [TEIMarkup.Ancestor], highlights: [TEIHighlight] = [],
       marksWords: Bool = false, zones: [String: TEIZone]? = nil,
-      renditions: [String: String] = [:], textBlock: TEITextBlock? = nil
+      renditions: [String: String] = [:], textBlock: TEITextBlock? = nil, documentLanguage: String? = nil
     ) -> [TEILine] {
       let facsimile = zones == nil ? TEIFacsimile.blocks(in: markup) : ""
       let zones = zones ?? TEIFacsimile.zones(in: facsimile)
@@ -1644,14 +1662,20 @@
       // spaces or lines, including expansions in nested tables and figures.
       guard spacesAreBounded(in: root) else { return [] }
       let settings = renditions.merging(TEIRendition.declarations(in: root)) { _, local in local }
+      let rootLanguage = (documentLanguage ?? Self.language(in: markup) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
       guard !highlights.isEmpty || marksWords else {
-        return dropped(rendering(from: root, zones: zones, renditions: settings, textBlock: textBlock))
+        return dropped(
+          rendering(
+            from: root, zones: zones, inheritedLanguage: rootLanguage, rootLanguage: rootLanguage,
+            renditions: settings, textBlock: textBlock))
       }
       let projection = TEIProjection(root)
       return dropped(
         rendering(
           from: root, highlights: highlights, words: marksWords ? Words(projection.units, root: root) : nil,
-          zones: zones, renditions: settings, textBlock: textBlock))
+          zones: zones, inheritedLanguage: rootLanguage, rootLanguage: rootLanguage,
+          renditions: settings, textBlock: textBlock))
     }
 
     /// Maximum element nesting depth accepted by the preflight validator.
@@ -1951,7 +1975,9 @@
 
     private static func rendering(
       from owner: TEIMarkup.Element, highlights: [TEIHighlight] = [], words: Words? = nil,
-      zones: [String: TEIZone] = [:], inheritedPreservation: Bool = false, renditions: [String: String] = [:],
+      zones: [String: TEIZone] = [:], inheritedPreservation: Bool = false,
+      inheritedLanguage: String = "", rootLanguage: String = "",
+      renditions: [String: String] = [:],
       textBlock: TEITextBlock? = nil, nestingDepth: Int = 0
     ) -> [TEILine] {
       guard !owner.exceededNestingLimit, nestingDepth <= maxNestingDepth else { return [] }
@@ -1984,6 +2010,11 @@
         case "default": return false
         default: return inherited
         }
+      }
+      func effectiveLanguage(of element: TEIMarkup.Element, inheriting inherited: String) -> String {
+        guard let raw = element.attributes["xml:lang"] else { return inherited }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? rootLanguage : trimmed
       }
       var lines: [TEILine] = []
       var runs: [TEILine.Run] = []
@@ -2202,6 +2233,7 @@
         let gloss: Int?
         let opened: Int
         let preserved: Bool
+        let language: String
         let segment: String
         let onExit: (() -> Void)?
         var next = 0
@@ -2215,12 +2247,16 @@
       ) {
         let inherited = stack.last?.preserved ?? inheritedPreservation
         let preserved = preserves(element, inheriting: choice.map { preserves($0, inheriting: inherited) } ?? inherited)
+        let parentLanguage = stack.last?.language ?? inheritedLanguage
+        let language = effectiveLanguage(
+          of: element,
+          inheriting: choice.map { effectiveLanguage(of: $0, inheriting: parentLanguage) } ?? parentLanguage)
         let own = element.isTEI ? element.attribute("corresp") : ""
         let segment = !own.isEmpty && !TEIParallel.inline.contains(element.name) ? own : stack.last?.segment ?? ""
         stack.append(Reading(
           owner: element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
           zone: zone, gloss: gloss, opened: opened ?? stack.last?.opened ?? 0, preserved: preserved,
-          segment: segment, onExit: onExit))
+          language: language, segment: segment, onExit: onExit))
       }
 
       /// Whether any visible content (non-whitespace text, `<supplied>`, or
@@ -2324,7 +2360,7 @@
               var run = TEILine.Run(
                 text: piece.text, rend: inlineRend, alternative: alternative, highlight: piece.highlight,
                 word: piece.word, zone: initialZone, element: runElement(of: piece.word, text: piece.text),
-                preserved: preserved)
+                preserved: preserved, language: frame.language)
               run.segment = frame.segment
               runs.append(run)
             }
@@ -2360,10 +2396,13 @@
           }
           switch element.name {
           case "formula" where element.elements.contains(where: { $0.isMathML && $0.name == "math" }):
-            let formula = math(element, highlights: highlights, words: words)
+            let formulaLanguage = effectiveLanguage(of: element, inheriting: frame.language)
+            let formula = math(
+              element, highlights: highlights, words: words, language: formulaLanguage, rootLanguage: rootLanguage)
             if !formula.text.isEmpty || !formula.math.content.isEmpty {
               begin(kind, rend)
-              var run = TEILine.Run(text: formula.text, rend: inlineRend, kind: .math(formula.math))
+              var run = TEILine.Run(
+                text: formula.text, rend: inlineRend, kind: .math(formula.math), language: formulaLanguage)
               run.segment = frame.segment
               runs.append(run)
             }
@@ -2446,13 +2485,14 @@
               words: words
             ).first
             let supplied = words?.index(of: element) ?? gloss
+            let suppliedLanguage = effectiveLanguage(of: element, inheriting: frame.language)
             runs.append(
               .init(
                 text: "[", rend: joined("supplied"), highlight: bracket?.highlight, word: bracket?.word,
-                element: bracket?.word == nil ? supplied : nil))
+                element: bracket?.word == nil ? supplied : nil, language: suppliedLanguage))
             let closing = TEILine.Run(
               text: "]", rend: joined("supplied"), highlight: bracket?.highlight, word: bracket?.word,
-              element: bracket?.word == nil ? supplied : nil)
+              element: bracket?.word == nil ? supplied : nil, language: suppliedLanguage)
             descend(element, kind: kind, rend: rend, inlineRend: joined("supplied"), gloss: supplied) {
               runs.append(closing)
             }
@@ -2504,11 +2544,12 @@
               begin(kind, rend)
               // Inside a quote it is the quote's (user, 2026-10-31): the
               // quote is its words and the space between them, one mark.
+              let spaceLanguage = effectiveLanguage(of: element, inheriting: frame.language)
               runs.append(
                 .init(
                   text: " ", rend: joined("space"), kind: .space(quantity: quantity, unit: unit.isEmpty ? "chars" : unit),
                   highlight: element.projectedStart.flatMap { highlight(at: $0, in: highlights) },
-                  element: gloss, preserved: true))
+                  element: gloss, preserved: true, language: spaceLanguage))
             }
           case "cb":
             flush()
@@ -2741,20 +2782,24 @@
           case "table":
             flush()
             let tablePreserves = preserves(element, inheriting: frame.preserved)
+            let tableLanguage = effectiveLanguage(of: element, inheriting: frame.language)
             let children = element.elements.filter(\.isTEI)
             let caption = children.filter { $0.name == "head" }.flatMap {
               rendering(
                 from: $0, highlights: highlights, words: words, zones: zones,
-                inheritedPreservation: tablePreserves, renditions: renditions,
+                inheritedPreservation: tablePreserves, inheritedLanguage: tableLanguage,
+                rootLanguage: rootLanguage, renditions: renditions,
                 nestingDepth: nestingDepth + 1)
             }
             let rows = children.filter { $0.name == "row" }.map { row in
-              TEITable.Row(
+              let rowLanguage = effectiveLanguage(of: row, inheriting: tableLanguage)
+              return TEITable.Row(
                 cells: row.elements.filter { $0.isTEI && $0.name == "cell" }.map { cell in
                   TEITable.Cell(
                     lines: rendering(
                       from: cell, highlights: highlights, words: words, zones: zones,
-                      inheritedPreservation: preserves(row, inheriting: tablePreserves), renditions: renditions,
+                      inheritedPreservation: preserves(row, inheriting: tablePreserves),
+                      inheritedLanguage: rowLanguage, rootLanguage: rootLanguage, renditions: renditions,
                       nestingDepth: nestingDepth + 1),
                     isLabel: row.attribute("role") == "label"
                       || cell.attribute("role") == "label",
@@ -2769,12 +2814,14 @@
             append(.init(kind: .table(table), text: text, rend: blockRend()))
           case "figure":
             flush()
+            let figureLanguage = effectiveLanguage(of: element, inheriting: frame.language)
             let descriptions = element.elements.filter {
               $0.isTEI && ($0.name == "figDesc" || $0.name == "desc")
             }
             let description = descriptions.flatMap {
               rendering(
                 from: $0, inheritedPreservation: preserves(element, inheriting: frame.preserved),
+                inheritedLanguage: figureLanguage, rootLanguage: rootLanguage,
                 renditions: renditions, nestingDepth: nestingDepth + 1)
             }.map(\.text)
               .joined(separator: " ")
@@ -3188,9 +3235,12 @@
     /// A `<formula>`'s MathML as a view draws it, and the symbols it prints
     /// run together (the run's text).
     private static func math(
-      _ formula: TEIMarkup.Element, highlights: [TEIHighlight], words: Words?
+      _ formula: TEIMarkup.Element, highlights: [TEIHighlight], words: Words?,
+      language: String = "", rootLanguage: String = ""
     ) -> (math: TEIMath, text: String) {
-      math(of: formula.elements.first { $0.isMathML && $0.name == "math" }, highlights: highlights, words: words)
+      math(
+        of: formula.elements.first { $0.isMathML && $0.name == "math" }, highlights: highlights, words: words,
+        language: language, rootLanguage: rootLanguage)
     }
 
     /// A formula's MathML as `TEIMath.markup` writes it, read back to be
@@ -3204,12 +3254,19 @@
     }
 
     private static func math(
-      of math: TEIMarkup.Element?, highlights: [TEIHighlight], words: Words?
+      of math: TEIMarkup.Element?, highlights: [TEIHighlight], words: Words?,
+      language: String = "", rootLanguage: String = ""
     ) -> (math: TEIMath, text: String) {
       var text = ""
       var source = ""
-      func node(_ element: TEIMarkup.Element, depth: Int) -> TEIMath.Node? {
+      func effectiveLanguage(of element: TEIMarkup.Element, inheriting inherited: String) -> String {
+        guard let raw = element.attributes["xml:lang"] else { return inherited }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? rootLanguage : trimmed
+      }
+      func node(_ element: TEIMarkup.Element, depth: Int, language currentLanguage: String) -> TEIMath.Node? {
         guard !element.exceededNestingLimit, depth <= maxNestingDepth, element.isMathML else { return nil }
+        let nextLanguage = effectiveLanguage(of: element, inheriting: currentLanguage)
         let attributes = element.attributes.filter { TEIMath.attributes.contains($0.key) }
           .sorted { $0.key < $1.key }.map { (name: $0.key, value: $0.value) }
         switch element.name {
@@ -3221,25 +3278,29 @@
             .elements.first { $0.isTEI && $0.name == "gap" }
           return .gap(reason: gap?.attribute("reason") ?? "")
         case "semantics":
-          for annotation in element.elements.dropFirst() { _ = node(annotation, depth: depth + 1) }
-          return element.elements.first.flatMap { node($0, depth: depth + 1) }
+          for annotation in element.elements.dropFirst() {
+            _ = node(annotation, depth: depth + 1, language: nextLanguage)
+          }
+          return element.elements.first.flatMap { node($0, depth: depth + 1, language: nextLanguage) }
         case let name where TEIMath.tokens.contains(name):
           var runs: [TEILine.Run] = []
           for (index, child) in element.children.enumerated() {
             guard case .text(let value) = child, !value.isEmpty else { continue }
             text += value
             for piece in pieces(of: value, at: element.projected[index], in: highlights, words: words) {
-              runs.append(.init(text: piece.text, highlight: piece.highlight, word: piece.word))
+              runs.append(
+                .init(text: piece.text, highlight: piece.highlight, word: piece.word, language: nextLanguage))
             }
           }
           return .token(name: name, attributes: attributes, runs: runs)
         case let name:
           return .element(
             name: TEIMath.elements.contains(name) ? name : "mrow", attributes: attributes,
-            children: element.elements.compactMap { node($0, depth: depth + 1) })
+            children: element.elements.compactMap { node($0, depth: depth + 1, language: nextLanguage) })
         }
       }
-      let content = math?.elements.compactMap { node($0, depth: 1) } ?? []
+      let mathLanguage = math.map { effectiveLanguage(of: $0, inheriting: language) } ?? language
+      let content = math?.elements.compactMap { node($0, depth: 1, language: mathLanguage) } ?? []
       return (
         TEIMath(display: math?.attribute("display") == "block", content: content, source: source), text
       )
