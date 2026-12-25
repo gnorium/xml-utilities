@@ -3239,15 +3239,49 @@
     /// tag as TEI writes it ("heb", "san-Latn"); nil where it says none.
     public static func language(in xml: String) -> String? {
       PageIndex.read(\.language, in: xml) {
-        if let text = XMLFormatter.opening("text", in: xml) {
-          let lang = XMLFormatter.attribute("xml:lang", in: text)
-          if !lang.isEmpty { return lang }
+        var ns = TEIMarkup.NamespaceStack()
+        var langUsageFrameIndices: [Int] = []
+        var headerLanguage: String?
+        var seenText = false
+
+        for range in TEIMarkup.tagRanges(in: xml) {
+          let token = xml[range]
+          guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+          if info.isClosing {
+            ns.pop(rawName: info.rawName, localName: info.name)
+            while let last = langUsageFrameIndices.last, last >= ns.frames.count {
+              langUsageFrameIndices.removeLast()
+            }
+            continue
+          }
+
+          let needsAttrs =
+            TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+            || (headerLanguage == nil && !langUsageFrameIndices.isEmpty && info.name == "language")
+          let parsedAttrs = needsAttrs ? TEIMarkup.attributes(in: token) : nil
+          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+
+          if !seenText && info.name == "text" && isTEI {
+            seenText = true
+            let lang = (parsedAttrs?["xml:lang"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lang.isEmpty { return lang }
+            if let headerLanguage { return headerLanguage }
+          } else if headerLanguage == nil && !langUsageFrameIndices.isEmpty && info.name == "language" && isTEI {
+            let ident = (parsedAttrs?["ident"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ident.isEmpty { headerLanguage = ident }
+          }
+
+          if !info.isSelfClosing && !TEIMarkup.emptyElements.contains(info.name) {
+            if info.name == "langUsage" && isTEI {
+              langUsageFrameIndices.append(ns.frames.count)
+            }
+            ns.push(
+              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+              parsedAttributes: parsedAttrs)
+          }
         }
-        guard let usage = xml.range(of: #"<langUsage\b[\s\S]*?</langUsage>"#, options: .regularExpression),
-          let language = xml[usage].range(of: #"<language\b[^>]*>"#, options: .regularExpression)
-        else { return nil }
-        let ident = XMLFormatter.attribute("ident", in: String(xml[language]))
-        return ident.isEmpty ? nil : ident
+        return headerLanguage
       }
     }
 
