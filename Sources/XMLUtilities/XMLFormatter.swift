@@ -67,8 +67,8 @@
     /// `keepingMixedContent`, as written.
     private static func laidOut(_ markup: String, keepingMixedContent: Bool) -> String {
       let root = PrettyNode.tree(of: markup)
-      // Text at the top level: there is no element-only context to lay out.
-      guard !root.holdsText else { return markup }
+      // Text at the top level or nesting beyond the depth limit: leave as given.
+      guard !root.exceededNestingLimit, !root.holdsText else { return markup }
       var items: [PrettyItem] = []
       var pending = ""
       root.lay(at: -1, in: "root", keepingMixedContent: keepingMixedContent, into: &items, pending: &pending)
@@ -193,18 +193,52 @@
       return String(decoding: out, as: UTF8.self)
     }
 
-    /// Text made safe to stand in an attribute value: the five XML entities,
-    /// the ampersand first.
+    /// Text made safe to stand in an attribute value: the five XML entities
+    /// plus `\t` (`&#9;`), `\n` (`&#10;`), and `\r` (`&#13;`) so XML attribute
+    /// whitespace normalization preserves them verbatim.
     public static func escapingAttribute(_ text: String) -> String {
-      guard text.utf8.contains(where: { $0 == 0x26 || $0 == 0x3C || $0 == 0x3E || $0 == 0x22 || $0 == 0x27 }) else {
+      guard text.utf8.contains(where: {
+        $0 == 0x26 || $0 == 0x3C || $0 == 0x3E || $0 == 0x22 || $0 == 0x27
+          || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D
+      }) else {
         return text
       }
-      return text
-        .replacingOccurrences(of: "&", with: "&amp;")
-        .replacingOccurrences(of: "<", with: "&lt;")
-        .replacingOccurrences(of: ">", with: "&gt;")
-        .replacingOccurrences(of: "\"", with: "&quot;")
-        .replacingOccurrences(of: "'", with: "&apos;")
+      var out: [UInt8] = []
+      out.reserveCapacity(text.utf8.count + 16)
+      for byte in text.utf8 {
+        switch byte {
+        case 0x26: out.append(contentsOf: "&amp;".utf8)
+        case 0x3C: out.append(contentsOf: "&lt;".utf8)
+        case 0x3E: out.append(contentsOf: "&gt;".utf8)
+        case 0x22: out.append(contentsOf: "&quot;".utf8)
+        case 0x27: out.append(contentsOf: "&apos;".utf8)
+        case 0x09: out.append(contentsOf: "&#9;".utf8)
+        case 0x0A: out.append(contentsOf: "&#10;".utf8)
+        case 0x0D: out.append(contentsOf: "&#13;".utf8)
+        default: out.append(byte)
+        }
+      }
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Text made safe to stand in XML element character data: escapes `&`, `<`,
+    /// `>`, and `\r` (`&#13;`) while preserving `\t` and `\n`.
+    public static func escapingText(_ text: String) -> String {
+      guard text.utf8.contains(where: { $0 == 0x26 || $0 == 0x3C || $0 == 0x3E || $0 == 0x0D }) else {
+        return text
+      }
+      var out: [UInt8] = []
+      out.reserveCapacity(text.utf8.count + 16)
+      for byte in text.utf8 {
+        switch byte {
+        case 0x26: out.append(contentsOf: "&amp;".utf8)
+        case 0x3C: out.append(contentsOf: "&lt;".utf8)
+        case 0x3E: out.append(contentsOf: "&gt;".utf8)
+        case 0x0D: out.append(contentsOf: "&#13;".utf8)
+        default: out.append(byte)
+        }
+      }
+      return String(decoding: out, as: UTF8.self)
     }
 
     /// Clip immutable markup without losing its structural ancestors. The
@@ -257,10 +291,11 @@
         }
         let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
         let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-        if info.name == name && ns.isTEI(prefix: info.prefix, ownBindings: ownBindings) {
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        if info.name == name && isTEI {
           return (String(token), info.rawName)
         }
-        if !info.isSelfClosing && !TEIMarkup.emptyElements.contains(info.name) {
+        if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
           ns.push(
             rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
             parsedAttributes: parsedAttrs)
@@ -456,6 +491,11 @@
     var close: String?
     var children: [PrettyNode] = []
     let selfClosing: Bool
+    /// Maximum element subtree height beneath this node (0 for a leaf).
+    var height = 0
+    /// True when parsing stopped because element nesting (including repeated
+    /// unmatched closing tags) exceeded `TEIMarkup.maxNestingDepth`.
+    var exceededNestingLimit = false
 
     init(kind: Kind, name: String = "", raw: String, selfClosing: Bool = false) {
       self.kind = kind
@@ -477,13 +517,19 @@
 
     /// Whether it prints any text, white space included, anywhere in it.
     var printsText: Bool {
-      children.contains { child in
+      var pending: [(node: PrettyNode, depth: Int)] = children.reversed().map { ($0, 1) }
+      while let (child, depth) = pending.popLast() {
         switch child.kind {
         case .text, .cdata: return true
-        case .other: return false
-        case .element: return child.printsText
+        case .other: continue
+        case .element:
+          guard depth <= TEIMarkup.maxNestingDepth else { continue }
+          for grand in child.children.reversed() {
+            pending.append((grand, depth + 1))
+          }
         }
       }
+      return false
     }
 
     /// A stretch of mixed content as `printedLines` lays it out.
@@ -644,9 +690,35 @@
       return out
     }
 
-    /// Exactly as written.
+    /// Exactly as written (iterative to prevent stack exhaustion on deep subtrees).
     var verbatim: String {
-      kind == .element ? raw + children.map(\.verbatim).joined() + (close ?? "") : raw
+      enum Work {
+        case node(PrettyNode, Int)
+        case text(String)
+      }
+      var out = ""
+      var stack: [Work] = [.node(self, 0)]
+      while let item = stack.popLast() {
+        switch item {
+        case .text(let s):
+          out += s
+        case .node(let node, let depth):
+          guard node.kind == .element else {
+            out += node.raw
+            continue
+          }
+          out += node.raw
+          if let close = node.close {
+            stack.append(.text(close))
+          }
+          if depth <= TEIMarkup.maxNestingDepth {
+            for child in node.children.reversed() {
+              stack.append(.node(child, depth + 1))
+            }
+          }
+        }
+      }
+      return out
     }
 
     /// Whether a reading starts a line at it, standing in `parent`.
@@ -829,20 +901,43 @@
         if closing {
           if let index = stack.lastIndex(where: { $0.name == name }), index > 0 {
             stack[index].close = tag
+            for k in stride(from: stack.count - 1, through: index, by: -1) {
+              let childHeight = stack[k].height + 1
+              if childHeight > stack[k - 1].height {
+                stack[k - 1].height = childHeight
+              }
+            }
             stack.removeSubrange(index...)
           } else {
+            let newParentHeight = parent.height + 1
+            if (stack.count - 1) + newParentHeight > TEIMarkup.maxNestingDepth {
+              root.exceededNestingLimit = true
+              root.children = []
+              return root
+            }
             let cut = PrettyNode(kind: .element, name: name, raw: "")
             cut.children = parent.children
             cut.close = tag
+            cut.height = parent.height
             parent.children = [cut]
+            parent.height = newParentHeight
           }
           continue
+        }
+        if stack.count > TEIMarkup.maxNestingDepth {
+          root.exceededNestingLimit = true
+          root.children = []
+          return root
         }
         let local = name.split(separator: ":").last.map(String.init) ?? name
         let selfClosing = tag.hasSuffix("/>") || PrettyNode.empty.contains(local)
         let element = PrettyNode(kind: .element, name: name, raw: tag, selfClosing: selfClosing)
         parent.children.append(element)
-        if !selfClosing { stack.append(element) }
+        if selfClosing {
+          if parent.height < 1 { parent.height = 1 }
+        } else {
+          stack.append(element)
+        }
       }
       return root
     }

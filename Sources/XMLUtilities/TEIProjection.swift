@@ -191,8 +191,10 @@
     /// be read: its `annotation-xml` holds TEI's `<gap>` (gnorium-python
     /// `is_math_gap`, recognition `formulas.py`).
     static func isMathGap(_ element: TEIMarkup.Element) -> Bool {
-      element.name == "semantics"
-        && element.elements.contains { $0.name == "annotation-xml" && $0.elements.contains { $0.name == "gap" } }
+      element.isMathML && element.name == "semantics"
+        && element.elements.contains {
+          $0.isMathML && $0.name == "annotation-xml" && $0.elements.contains { $0.isTEI && $0.name == "gap" }
+        }
     }
 
     /// Whether a MathML token's text prints anything: not only white space
@@ -256,6 +258,8 @@
     /// Whether the formula being read has printed a symbol yet: the next one
     /// is set after a space.
     private var symbolPrinted = false
+    /// Set when traversal encounters nesting past `TEIMarkup.maxNestingDepth`.
+    private var exceededNestingLimit = false
 
     /// A page's markup, as XML reads it: its line ends are line feeds.
     static func normalized(_ markup: String) -> String {
@@ -265,7 +269,26 @@
     /// Projects the markup under `root`, noting each text node's place on
     /// its element (`TEIMarkup.Element.projected`).
     init(_ root: TEIMarkup.Element) {
-      visit(root)
+      guard !root.exceededNestingLimit else {
+        exceededNestingLimit = true
+        return
+      }
+      visit(root, depth: 0)
+      if exceededNestingLimit {
+        size = 0
+        sentences = []
+        words = []
+        morphemes = [:]
+        formulas = []
+        symbols = []
+        marks = []
+        furniture = []
+        noteSpans = []
+        breaks = []
+        scalars = []
+        syntheticNoteIDs = []
+        unclosedNoteIDs = []
+      }
     }
 
     /// A page's projection, from its markup and optional inherited ancestors.
@@ -299,19 +322,24 @@
 
     private mutating func visit(
       _ element: TEIMarkup.Element, firstOfSpeech: Bool = false, inMath: Bool = false,
-      canStayOpen: Bool = true
+      canStayOpen: Bool = true, depth: Int = 0
     ) {
+      guard !exceededNestingLimit else { return }
+      guard !element.exceededNestingLimit, depth <= TEIMarkup.maxNestingDepth else {
+        exceededNestingLimit = true
+        return
+      }
       if element.isSynthetic {
         let langAttr = element.attributes["xml:lang"]
         if let langAttr { languages.append(langAttr) }
         defer { if langAttr != nil { languages.removeLast() } }
-        let isFurn = Self.furnitureElements.contains(element.name)
-          || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type")))
+        let isFurn = element.isTEI && (Self.furnitureElements.contains(element.name)
+          || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type"))))
         if isFurn { furnitureDepth += 1 }
         defer { if isFurn { furnitureDepth -= 1 } }
         let staysOpen = canStayOpen && !element.closedInFragment
         var pushedNoteID: Int?
-        if element.name == "note" && !isFurn {
+        if element.isTEI && element.name == "note" && !isFurn {
           nextNoteID += 1
           pushedNoteID = nextNoteID
           noteStack.append(nextNoteID)
@@ -329,7 +357,7 @@
             element.projected[index] = .init(start: size, counted: true)
             append(text)
           case .element(let child):
-            visit(child, firstOfSpeech: false, inMath: false, canStayOpen: staysOpen)
+            visit(child, firstOfSpeech: false, inMath: false, canStayOpen: staysOpen, depth: depth + 1)
           }
         }
         if size > start {
@@ -338,31 +366,55 @@
             noteSpans.append(NoteSpan(id: noteID, range: start..<size, depth: noteStack.count))
           }
         }
-        if element.closedInFragment && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name)) {
+        if element.closedInFragment && element.isTEI
+          && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name))
+        {
           endLine()
         }
         return
       }
-      if Self.excluded.contains(element.name) || (inMath && Self.mathSources.contains(element.name))
-        || (element.name == "formula" && !element.elements.contains { $0.name == "math" })
-      {
-        leaveOut(element)
+      let isMathRoot = element.isMathML && element.name == "math"
+      if !inMath && !element.isTEI && !isMathRoot {
+        let langAttr = element.attributes["xml:lang"]
+        if let langAttr { languages.append(langAttr) }
+        defer { if langAttr != nil { languages.removeLast() } }
+        let staysOpen = canStayOpen && !element.closedInFragment
+        element.projectedStart = size
+        for (index, node) in element.children.enumerated() {
+          switch node {
+          case .text(let text):
+            element.projected[index] = .init(start: size, counted: true)
+            append(text)
+          case .element(let child):
+            visit(child, firstOfSpeech: false, inMath: false, canStayOpen: staysOpen, depth: depth + 1)
+          }
+        }
         return
       }
-      if Self.setApart.contains(element.name) { endLine() }
-      if Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name) || firstOfSpeech {
+      if (element.isTEI && Self.excluded.contains(element.name))
+        || (inMath && element.isMathML && Self.mathSources.contains(element.name))
+        || (element.isTEI && element.name == "formula"
+          && !element.elements.contains { $0.isMathML && $0.name == "math" })
+      {
+        leaveOut(element, depth: depth)
+        return
+      }
+      if element.isTEI && Self.setApart.contains(element.name) { endLine() }
+      if (element.isTEI && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name)))
+        || firstOfSpeech
+      {
         startLine()
       }
       let langAttr = element.attributes["xml:lang"]
       if let langAttr { languages.append(langAttr) }
       defer { if langAttr != nil { languages.removeLast() } }
-      let isFurn = Self.furnitureElements.contains(element.name)
-        || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type")))
+      let isFurn = element.isTEI && (Self.furnitureElements.contains(element.name)
+        || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type"))))
       if isFurn { furnitureDepth += 1 }
       defer { if isFurn { furnitureDepth -= 1 } }
       let staysOpen = canStayOpen && !element.closedInFragment
       var pushedNoteID: Int?
-      if element.name == "note" && !isFurn {
+      if element.isTEI && element.name == "note" && !isFurn {
         nextNoteID += 1
         pushedNoteID = nextNoteID
         noteStack.append(nextNoteID)
@@ -373,12 +425,12 @@
       defer { if pushedNoteID != nil { noteStack.removeLast() } }
       var start = size
       element.projectedStart = start
-      if element.name == "formula" { symbolPrinted = false }
+      if element.isTEI && element.name == "formula" { symbolPrinted = false }
       switch element.name {
-      case "gap":
+      case "gap" where element.isTEI:
         append("\u{FFFC}")
         element.projectedSynthetic = start..<size
-      case "space" where element.attribute("dim") != "vertical" && element.attribute("unit") != "lines":
+      case "space" where element.isTEI && element.attribute("dim") != "vertical" && element.attribute("unit") != "lines":
         append(" ")
         element.projectedSynthetic = start..<size
       case "semantics" where inMath && Self.isMathGap(element):
@@ -387,17 +439,17 @@
         element.projectedStart = start
         append("\u{FFFC}")
         element.projectedSynthetic = start..<size
-        leaveOut(element, at: start)
-      case "lb", "pb":
+        leaveOut(element, at: start, depth: depth)
+      case "lb" where element.isTEI, "pb" where element.isTEI:
         if element.name == "lb" { startLine() }
         if element.attribute("break") != "no" { append("\n") }
-      case "choice":
-        let children = element.elements
+      case "choice" where element.isTEI:
+        let children = element.elements.filter(\.isTEI)
         let chosen =
           ["orig", "sic", "abbr"].lazy.compactMap { name in children.first { $0.name == name } }.first
           ?? children.first
         if let chosen {
-          visit(chosen, canStayOpen: staysOpen)
+          visit(chosen, canStayOpen: staysOpen, depth: depth + 1)
         } else {
           for (index, node) in element.children.enumerated() {
             if case .text(let text) = node {
@@ -408,8 +460,8 @@
         }
       default:
         // Inside a formula's MathML, only its tokens' text is read.
-        let math = inMath || element.name == "math"
-        let readsText = !math || Self.mathTokens.contains(element.name)
+        let math = inMath || isMathRoot
+        let readsText = !math || (element.isMathML && Self.mathTokens.contains(element.name))
         if math, readsText, Self.prints(element.textContent) {
           separate()
           start = size
@@ -422,12 +474,14 @@
             element.projected[index] = .init(start: size, counted: readsText)
             if readsText { append(text) }
           case .element(let child):
-            visit(child, firstOfSpeech: first && element.name == "sp", inMath: math, canStayOpen: staysOpen)
+            visit(
+              child, firstOfSpeech: first && element.isTEI && element.name == "sp", inMath: math,
+              canStayOpen: staysOpen, depth: depth + 1)
             first = false
           }
         }
       }
-      if element.name == "s", size > start {
+      if element.isTEI && element.name == "s", size > start {
         sentences.append(
           .init(
             range: start..<size, part: element.attribute("part"), id: element.attribute("xml:id"),
@@ -439,14 +493,14 @@
       if let noteID = pushedNoteID, size > start {
         noteSpans.append(NoteSpan(id: noteID, range: start..<size, depth: noteStack.count))
       }
-      if element.name == "formula", size > start {
+      if element.isTEI && element.name == "formula", size > start {
         formulas.append(start..<size)
       }
-      if inMath, Self.mathTokens.contains(element.name), size > start {
+      if inMath, element.isMathML, Self.mathTokens.contains(element.name), size > start {
         symbols += mathWords(
           element.name, in: start..<size, isFurniture: furnitureDepth > 0, noteID: noteStack.last)
       }
-      if element.name == "w" || element.name == "m", size > start {
+      if element.isTEI && (element.name == "w" || element.name == "m"), size > start {
         let word = Word(
           range: start..<size, part: element.attribute("part"), element: element.name,
           lemma: element.attribute("lemma"), msd: element.attribute("msd"), language: languages.last ?? "",
@@ -470,7 +524,7 @@
         }
         words.append(word)
       }
-      if element.name == "pc", !inMath, size > start,
+      if element.isTEI && element.name == "pc", !inMath, size > start,
         !scalars[start..<size].contains(where: { $0.properties.isWhitespace })
       {
         marks.append(
@@ -483,11 +537,13 @@
       }
       // A line-starting element (and a speech's first child) ends its line,
       // so its last word never runs into the next line's first.
-      if Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name) || firstOfSpeech {
+      if (element.isTEI && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name)))
+        || firstOfSpeech
+      {
         endLine()
       }
       // What follows a figure starts a new line.
-      if Self.setApart.contains(element.name) { startLine() }
+      if element.isTEI && Self.setApart.contains(element.name) { startLine() }
     }
 
     /// The words a MathML token element prints, over its text (gnorium-python
@@ -881,14 +937,23 @@
     }
 
     /// An element the projection leaves out: each of its texts stands at the
-    /// point it would be.
-    private func leaveOut(_ element: TEIMarkup.Element, at point: Int? = nil) {
+    /// point it would be. Iterative and bounded by `TEIMarkup.maxNestingDepth`.
+    private mutating func leaveOut(_ element: TEIMarkup.Element, at point: Int? = nil, depth: Int = 0) {
       let point = point ?? size
-      element.projectedStart = point
-      for (index, node) in element.children.enumerated() {
-        switch node {
-        case .text: element.projected[index] = .init(start: point, counted: false)
-        case .element(let child): leaveOut(child, at: point)
+      var stack: [(element: TEIMarkup.Element, depth: Int)] = [(element, depth)]
+      while let (current, currentDepth) = stack.popLast() {
+        guard !current.exceededNestingLimit, currentDepth <= TEIMarkup.maxNestingDepth else {
+          exceededNestingLimit = true
+          return
+        }
+        current.projectedStart = point
+        for (index, node) in current.children.enumerated() {
+          switch node {
+          case .text:
+            current.projected[index] = .init(start: point, counted: false)
+          case .element(let child):
+            stack.append((child, currentDepth + 1))
+          }
         }
       }
     }

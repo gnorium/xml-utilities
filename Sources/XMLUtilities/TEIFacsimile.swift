@@ -291,14 +291,33 @@
       let top: Double
       let bottom: Double
 
-      private static let pattern = try! NSRegularExpression(pattern: #"<zone\b[^>]*\btype=(["'])leaf\1[^>]*/>"#)
-
       init?(in layout: String) {
-        guard !layout.isEmpty,
-          let match = Self.pattern.firstMatch(in: layout, range: NSRange(layout.startIndex..., in: layout)),
-          let range = Range(match.range, in: layout)
-        else { return nil }
-        let points = XMLFormatter.attribute("points", in: String(layout[range])).split(whereSeparator: \.isWhitespace)
+        guard !layout.isEmpty else { return nil }
+        var ns = TEIMarkup.NamespaceStack()
+        var foundPoints: String?
+        for range in TEIMarkup.tagRanges(in: layout) {
+          let token = layout[range]
+          guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+          if info.isClosing {
+            ns.pop(rawName: info.rawName, localName: info.name)
+            continue
+          }
+          let parsedAttrs = (info.name == "zone" || TEIMarkup.NamespaceStack.hasXMLAttribute(in: token))
+            ? TEIMarkup.attributes(in: token) : nil
+          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          if isTEI && info.name == "zone", parsedAttrs?["type"] == "leaf" {
+            foundPoints = parsedAttrs?["points"]
+            break
+          }
+          if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+            ns.push(
+              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+              parsedAttributes: parsedAttrs)
+          }
+        }
+        guard let rawPoints = foundPoints else { return nil }
+        let points = rawPoints.split(whereSeparator: \.isWhitespace)
           .map { $0.split(separator: ",").compactMap(TEIFacsimile.finiteDouble) }.filter { $0.count == 2 }
         guard let first = points.first else { return nil }
         var loX = first[0], hiX = first[0], loY = first[1], hiY = first[1]
@@ -424,18 +443,9 @@
       return value
     }
 
-    private static let blockPattern = try! NSRegularExpression(
-      pattern: #"<facsimile\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?<!/)>[\s\S]*?</facsimile>"#)
-    private static let surfacePattern = try! NSRegularExpression(
-      pattern: #"<surface\b(?:(?:"[^"]*"|'[^']*'|[^'">])*?)(?<!/)>[\s\S]*?</surface>"#)
-    private static let zoneIDPattern = try! NSRegularExpression(
-      pattern: #"<zone\b[^>]*?\sxml:id\s*=\s*(["'])([^"']+)\1"#)
-
     /// The facsimile blocks of a document, as written ("" where it has none).
     public static func blocks(in xml: String) -> String {
-      // Starting at the tag avoids rescanning every suffix of a long run of
-      // whitespace before the next tag. Exterior indentation is never copied.
-      matches(of: blockPattern, in: xml).map { xml[$0] }.joined()
+      TEIMarkup.elementSpans(named: "facsimile", in: xml, teiOnly: true).map { xml[$0.full] }.joined()
     }
 
     /// Every box zone the markup's surfaces hold, in surface order. A zone of
@@ -453,10 +463,12 @@
     static func measurements(in markup: String, for part: Measurement) -> (boxes: [TEIZone], blocks: [TEITextBlock]) {
       var boxes: [TEIZone] = []
       var blocks: [TEITextBlock] = []
-      for range in matches(of: surfacePattern, in: markup) {
-        let written = String(markup[range])
-        let root = TEIMarkup.document(written)
-        guard let surface = root.elements.first(where: { $0.name == "surface" }),
+      for span in TEIMarkup.elementSpans(named: "surface", in: markup, teiOnly: true) {
+        guard span.closeTag != nil else { continue }
+        let written = String(markup[span.full])
+        let root = TEIMarkup.document(written, initialBindings: span.outerBindings)
+        guard !root.exceededNestingLimit,
+          let surface = root.elements.first(where: { $0.isTEI && $0.name == "surface" }),
           let left = finiteDouble(surface.attribute("ulx")), let top = finiteDouble(surface.attribute("uly")),
           let right = finiteDouble(surface.attribute("lrx")), let bottom = finiteDouble(surface.attribute("lry")),
           let surfaceWidth = validSurfaceSpan(left, right),
@@ -464,7 +476,7 @@
         else { continue }
         let surfaceRendition = surface.attribute("rendition")
         if part != .textBlocks {
-          for zone in surface.elements where zone.name == "zone" {
+          for zone in surface.elements where zone.isTEI && zone.name == "zone" {
             let id = zone.attribute("xml:id")
             guard !id.isEmpty, let ulx = finiteDouble(zone.attribute("ulx")), let uly = finiteDouble(zone.attribute("uly")),
               let lrx = finiteDouble(zone.attribute("lrx")), let lry = finiteDouble(zone.attribute("lry")),
@@ -480,7 +492,7 @@
           }
         }
         guard part != .boxes else { continue }
-        let graphic = surface.elements.first { $0.name == "graphic" }
+        let graphic = surface.elements.first { $0.isTEI && $0.name == "graphic" }
         func pixels(_ name: String) -> Double {
           let text = graphic?.attribute(name) ?? ""
           guard let value = finiteDouble(text.hasSuffix("px") ? String(text.dropLast(2)) : text),
@@ -488,7 +500,7 @@
           else { return 0 }
           return value
         }
-        for zone in surface.elements where zone.name == "zone" && zone.attribute("type") == textBlockType {
+        for zone in surface.elements where zone.isTEI && zone.name == "zone" && zone.attribute("type") == textBlockType {
           let parsed = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
             $0.split(separator: ",").map(finiteDouble)
           }
@@ -506,7 +518,8 @@
               id: zone.attribute("xml:id"), points: coords, surfaceULX: left, surfaceULY: top,
               surfaceLRX: right, surfaceLRY: bottom, frameWidth: pixels("width"), frameHeight: pixels("height"),
               frameURL: graphic?.attribute("url") ?? "", label: surface.attribute("n"), body: bodyValue,
-              derived: zone.attribute("subtype") == derivedSubtype, layout: layoutZones(in: written),
+              derived: zone.attribute("subtype") == derivedSubtype,
+              layout: layoutZones(in: written, initialBindings: span.outerBindings),
               surfaceRendition: surfaceRendition))
         }
       }
@@ -532,17 +545,23 @@
     public static let derivedSubtype = "derived"
     /// The zone types of the scan's measured layout (`TEITextBlock.layout`).
     public static let layoutTypes: Set<String> = ["block", "line", "word"]
-    /// A layout zone as written: self-closing, or a line's holding its
-    /// baseline's `<path type="baseline">` (TEI's own element for it, as
-    /// ALTO and PAGE keep a line's baseline; gnorium-python
-    /// `facsimile.layout_zones_xml`, user, 2026-10-17).
-    private static let layoutZonePattern = try! NSRegularExpression(
-      pattern: #"<zone\b[^>]*\btype=(["'])(?:block|line|word|leaf)\1[^>]*?(?:/>|>\s*<path\b[^>]*/>\s*</zone>)"#)
+    private static let layoutZoneTypes: Set<String> = ["block", "line", "word", "leaf"]
 
     /// The layout zones a surface holds (`TEITextBlock.layout`), as
     /// written, in order; "" for none.
     public static func layoutZones(in surface: String) -> String {
-      matches(of: layoutZonePattern, in: surface).map { String(surface[$0]) }.joined()
+      layoutZones(in: surface, initialBindings: [:])
+    }
+
+    static func layoutZones(in surface: String, initialBindings: [String: String]) -> String {
+      TEIMarkup.elementSpans(named: "zone", in: surface, teiOnly: true, initialBindings: initialBindings)
+        .compactMap { span -> Substring? in
+          guard let type = TEIMarkup.attributes(in: surface[span.openTag])["type"],
+            layoutZoneTypes.contains(type)
+          else { return nil }
+          return surface[span.full]
+        }
+        .joined()
     }
 
     /// One zone of a scan's measured layout (`TEITextBlock.layout`): its
@@ -566,12 +585,13 @@
     public static func layout(of block: TEITextBlock) -> [LayoutZone] {
       guard !block.layout.isEmpty else { return [] }
       let root = TEIMarkup.document("<surface>" + block.layout + "</surface>")
-      guard let surface = root.elements.first(where: { $0.name == "surface" }),
+      guard !root.exceededNestingLimit,
+        let surface = root.elements.first(where: { $0.isTEI && $0.name == "surface" }),
         let width = validSurfaceSpan(block.surfaceULX, block.surfaceLRX),
         let height = validSurfaceSpan(block.surfaceULY, block.surfaceLRY)
       else { return [] }
       return surface.elements.compactMap { zone -> LayoutZone? in
-        guard zone.name == "zone", layoutTypes.contains(zone.attribute("type")) else { return nil }
+        guard zone.isTEI, zone.name == "zone", layoutTypes.contains(zone.attribute("type")) else { return nil }
         let points = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
           $0.split(separator: ",").map(finiteDouble)
         }
@@ -587,7 +607,7 @@
           return out
         }
         guard let pointFractions = fractions(points.compactMap { $0 }) else { return nil }
-        let path = zone.elements.first { $0.name == "path" && $0.attribute("type") == "baseline" }
+        let path = zone.elements.first { $0.isTEI && $0.name == "path" && $0.attribute("type") == "baseline" }
         let ends = (path?.attribute("points") ?? "").split(whereSeparator: \.isWhitespace).flatMap {
           $0.split(separator: ",").map(finiteDouble)
         }
@@ -629,22 +649,30 @@
         let (right, bottom) = ((box.x + box.width) / 100, (box.y + box.height) / 100)
         return [left, top, right, top, right, bottom, left, bottom]
       }
-      func visit(_ element: TEIMarkup.Element, note: Int?) {
-        var note = note
-        if element.name == "note", TEIRenderer.marginalArea(of: element.attribute("place")) != nil {
+      let root = TEIMarkup.document(page.markup, ancestors: page.ancestors)
+      guard !root.exceededNestingLimit else { return [] }
+      var stack: [(element: TEIMarkup.Element, note: Int?, depth: Int)] = [(root, nil, 0)]
+      while let (element, inheritedNote, depth) = stack.popLast() {
+        guard !element.exceededNestingLimit, depth <= TEIMarkup.maxNestingDepth else { continue }
+        var note = inheritedNote
+        if element.isTEI && element.name == "note", TEIRenderer.marginalArea(of: element.attribute("place")) != nil {
           notes.append([])
           note = notes.count - 1
         }
-        if element.name == "lb" || ((element.name == "fw" || element.name == "seg") && !element.attribute("facs").isEmpty) {
+        if element.isTEI
+          && (element.name == "lb"
+            || ((element.name == "fw" || element.name == "seg") && !element.attribute("facs").isEmpty))
+        {
           for pointer in element.attribute("facs").split(whereSeparator: \.isWhitespace) where pointer.hasPrefix("#") {
             guard let zone = page.zones[String(pointer.dropFirst())] else { continue }
             let line = LayoutZone(type: "line", subtype: "", id: "", fractions: corners(zone))
             if let note { notes[note].append(line) } else { main.append(line) }
           }
         }
-        for child in element.elements { visit(child, note: note) }
+        for child in element.elements.reversed() {
+          stack.append((child, note, depth + 1))
+        }
       }
-      visit(TEIMarkup.document(page.markup), note: nil)
       guard !main.isEmpty || notes.contains(where: { !$0.isEmpty }) else { return [] }
       var out = [LayoutZone(type: "block", subtype: "main", id: "", fractions: block.fractions)] + main
       for lines in notes where !lines.isEmpty {
@@ -760,26 +788,43 @@
         return document
       }
       var declared = document
-      if let old = declared.range(of: #"(?<!\s)\s*<rendition\b[^>]*xml:id="text-block"[^>]*>[^<]*</rendition>"#, options: .regularExpression) {
-        declared.removeSubrange(old)
+      if let old = TEIMarkup.elementSpans(named: "rendition", in: declared, teiOnly: true).first(where: {
+        TEIMarkup.attributes(in: declared[$0.openTag])["xml:id"] == TEIRendition.typeAreaID
+      }) {
+        declared.removeSubrange(expandingLeadingWhitespace(old.full, in: declared))
       }
-      if let emptied = declared.range(of: #"(?<!\s)\s*<tagsDecl>\s*</tagsDecl>"#, options: .regularExpression) {
-        declared.removeSubrange(emptied)
+      if let emptied = TEIMarkup.elementSpans(named: "tagsDecl", in: declared, teiOnly: true).first(where: {
+        $0.content.map { declared[$0].allSatisfy(\.isWhitespace) } ?? true
+      }) {
+        declared.removeSubrange(expandingLeadingWhitespace(emptied.full, in: declared))
       }
       guard let typeArea = workTypeArea(in: declared) else { return declared }
       let rendition = TEIRendition.typeAreaRendition(typeArea)
-      if let close = declared.range(of: "</tagsDecl>") {
-        let lineStart = declared[..<close.lowerBound].lastIndex(of: "\n")
-        if let lineStart, declared[declared.index(after: lineStart)..<close.lowerBound].allSatisfy({ $0 == " " }) {
-          let indent = String(declared[declared.index(after: lineStart)..<close.lowerBound])
-          declared.insert(contentsOf: "  " + rendition + "\n" + indent, at: close.lowerBound)
+      if let tagsSpan = TEIMarkup.elementSpans(named: "tagsDecl", in: declared, teiOnly: true).first {
+        if let close = tagsSpan.closeTag {
+          let lineStart = declared[..<close.lowerBound].lastIndex(of: "\n")
+          if let lineStart, declared[declared.index(after: lineStart)..<close.lowerBound].allSatisfy({ $0 == " " }) {
+            let indent = String(declared[declared.index(after: lineStart)..<close.lowerBound])
+            declared.insert(contentsOf: "  " + rendition + "\n" + indent, at: close.lowerBound)
+          } else {
+            declared.insert(contentsOf: rendition, at: close.lowerBound)
+          }
         } else {
-          declared.insert(contentsOf: rendition, at: close.lowerBound)
+          let expanded = expandSelfClosingTag(declared[tagsSpan.openTag], inserting: rendition)
+          declared.replaceSubrange(tagsSpan.full, with: expanded)
         }
-      } else if let close = declared.range(of: "</encodingDesc>") {
-        declared.insert(contentsOf: "<tagsDecl>" + rendition + "</tagsDecl>", at: close.lowerBound)
-      } else if let at = declared.range(of: "</fileDesc>")?.upperBound {
-        declared.insert(contentsOf: "<encodingDesc><tagsDecl>" + rendition + "</tagsDecl></encodingDesc>", at: at)
+      } else if let encSpan = TEIMarkup.elementSpans(named: "encodingDesc", in: declared, teiOnly: true).first {
+        let tags = "<tagsDecl>" + rendition + "</tagsDecl>"
+        if let close = encSpan.closeTag {
+          declared.insert(contentsOf: tags, at: close.lowerBound)
+        } else {
+          let expanded = expandSelfClosingTag(declared[encSpan.openTag], inserting: tags)
+          declared.replaceSubrange(encSpan.full, with: expanded)
+        }
+      } else if let fileSpan = TEIMarkup.elementSpans(named: "fileDesc", in: declared, teiOnly: true).first {
+        declared.insert(
+          contentsOf: "<encodingDesc><tagsDecl>" + rendition + "</tagsDecl></encodingDesc>",
+          at: fileSpan.full.upperBound)
       }
       return declared
     }
@@ -801,7 +846,8 @@
         }
         let tag = String(slice)
         for range in TEIMarkup.attributeValueRanges(named: "facs", in: tag) {
-          for pointer in tag[range].split(whereSeparator: \.isWhitespace)
+          let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+          for pointer in decoded.split(whereSeparator: \.isWhitespace)
           where pointer.count > 1 && pointer.first == "#" {
             refs.append(String(pointer.dropFirst()))
           }
@@ -815,7 +861,29 @@
     /// (`type="word"`). What a `@facs` may name; `TEIPage.zones` holds the
     /// boxes alone, the zones that are regions of the image.
     public static func zoneIDs(in facsimile: String) -> Set<String> {
-      Set(matches(of: zoneIDPattern, in: facsimile, group: 2).map { String(facsimile[$0]) })
+      var ids: Set<String> = []
+      var ns = TEIMarkup.NamespaceStack()
+      for range in TEIMarkup.tagRanges(in: facsimile) {
+        let token = facsimile[range]
+        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if info.isClosing {
+          ns.pop(rawName: info.rawName, localName: info.name)
+          continue
+        }
+        let parsedAttrs = (info.name == "zone" || TEIMarkup.NamespaceStack.hasXMLAttribute(in: token))
+          ? TEIMarkup.attributes(in: token) : nil
+        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        if isTEI && info.name == "zone", let id = parsedAttrs?["xml:id"], !id.isEmpty {
+          ids.insert(id)
+        }
+        if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+          ns.push(
+            rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+            parsedAttributes: parsedAttrs)
+        }
+      }
+      return ids
     }
 
     /// A page's markup with the zones it names ahead of it, in a facsimile
@@ -920,8 +988,8 @@
       let services = Set(chosen.map { TEIRenderer.serviceID(ofFacsimile: pages[$0].old.facsimileURL) }.filter { !$0.isEmpty })
       let labels = Set(chosen.map { pages[$0].old.label }.filter { !$0.isEmpty })
       var laid = document
-      for range in matches(of: surfacePattern, in: laid).reversed() {
-        let (graphic, label) = surfaceIdentity(of: laid[range])
+      for span in TEIMarkup.elementSpans(named: "surface", in: laid, teiOnly: true).reversed() {
+        let (graphic, label) = surfaceIdentity(of: laid[span.full], initialBindings: span.outerBindings)
         let graphicService = TEIRenderer.serviceID(ofFacsimile: graphic)
         let matchesSurface: Bool
         if !graphicService.isEmpty {
@@ -930,7 +998,7 @@
           matchesSurface = !label.isEmpty && labels.contains(label)
         }
         if matchesSurface {
-          laid.removeSubrange(range)
+          laid.removeSubrange(span.full)
         }
       }
       // Every zone id the document's facsimile holds (its boxes, its text
@@ -995,16 +1063,17 @@
       laid = replaced
       // An empty facsimile goes; the new surfaces join the one there is, or
       // start one after the header.
-      if let open = laid.range(of: "<facsimile"), let close = laid.range(of: "</facsimile>", range: open.upperBound..<laid.endIndex) {
-        laid.insert(contentsOf: surfaces, at: close.lowerBound)
-        if surfaces.isEmpty,
-          let emptied = laid.range(of: #"(?<!\s)\s*<facsimile\b[^>]*>\s*</facsimile>"#, options: .regularExpression)
-        {
-          laid.removeSubrange(emptied)
+      if let firstFac = TEIMarkup.elementSpans(named: "facsimile", in: laid, teiOnly: true).first {
+        if surfaces.isEmpty {
+          removeEmptyFacsimiles(in: &laid)
+        } else if let close = firstFac.closeTag {
+          laid.insert(contentsOf: surfaces, at: close.lowerBound)
+        } else {
+          let expanded = expandSelfClosingTag(laid[firstFac.openTag], inserting: surfaces)
+          laid.replaceSubrange(firstFac.full, with: expanded)
         }
       } else if !surfaces.isEmpty {
-        let at = laid.range(of: "</teiHeader>")?.upperBound ?? laid.range(of: "<text")?.lowerBound
-        if let at { laid.insert(contentsOf: "\n  <facsimile>" + surfaces + "</facsimile>", at: at) }
+        _ = insertNewFacsimile(surfaces, into: &laid)
       }
       if standing != declared { laid = TEIRendition.declaring(standing, in: laid) }
       // The work's type area as the pages laid in now give it.
@@ -1016,8 +1085,9 @@
       var ids: [String] = []
       for tagRange in TEIMarkup.tagRanges(in: layout) {
         let tag = String(layout[tagRange])
-        for range in TEIMarkup.attributeValueRanges(named: "xml:id", in: tag) where !range.isEmpty {
-          ids.append(String(tag[range]))
+        for range in TEIMarkup.attributeValueRanges(named: "xml:id", in: tag) {
+          let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+          if !decoded.isEmpty { ids.append(decoded) }
         }
       }
       return ids
@@ -1043,8 +1113,11 @@
         let ranges = TEIMarkup.attributeValueRanges(named: "xml:id", in: tag)
         guard !ranges.isEmpty else { continue }
         var changed = false
-        for range in ranges.reversed() where !range.isEmpty {
-          tag.replaceSubrange(range, with: placed(String(tag[range]), prefix: prefix, place: place))
+        for range in ranges.reversed() {
+          let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+          guard !decoded.isEmpty else { continue }
+          let rewritten = placed(decoded, prefix: prefix, place: place)
+          tag.replaceSubrange(range, with: XMLFormatter.escapingAttribute(rewritten))
           changed = true
         }
         if changed { renamed.replaceSubrange(tagRange, with: tag) }
@@ -1065,46 +1138,61 @@
         var tag = String(slice)
         let ranges = TEIMarkup.attributeValueRanges(named: "facs", in: tag)
         guard !ranges.isEmpty else { continue }
+        var tagChanged = false
         for range in ranges.reversed() {
-          let pointers = tag[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
-            guard pointer.hasPrefix("#"), named.contains(String(pointer.dropFirst())) else { return String(pointer) }
-            return "#" + placed(String(pointer.dropFirst()), prefix: prefix, place: place)
+          let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+          var attrChanged = false
+          let pointers = decoded.split(whereSeparator: \.isWhitespace).map { pointer -> String in
+            guard pointer.hasPrefix("#") else { return String(pointer) }
+            let id = String(pointer.dropFirst())
+            guard named.contains(id) else { return String(pointer) }
+            attrChanged = true
+            return "#" + placed(id, prefix: prefix, place: place)
           }
-          tag.replaceSubrange(range, with: pointers.joined(separator: " "))
+          if attrChanged {
+            tag.replaceSubrange(range, with: XMLFormatter.escapingAttribute(pointers.joined(separator: " ")))
+            tagChanged = true
+          }
         }
-        renamed.replaceSubrange(tagRange, with: tag)
+        if tagChanged { renamed.replaceSubrange(tagRange, with: tag) }
       }
       return renamed
     }
 
-    /// Reads a `<surface>`'s own `<graphic url="..."/>` and opening `n="..."` label
-    /// quote-aware so unrelated child `url` attributes or `>` inside quotes never interfere.
-    private static func surfaceIdentity<S: StringProtocol>(of written: S) -> (graphic: String, label: String) {
-      let surfaceTag: String
-      if let close = TEIMarkup.tagCloseIndex(in: written, from: written.startIndex) {
-        surfaceTag = String(written[written.startIndex...close])
-      } else {
-        surfaceTag = String(written.prefix { $0 != ">" })
-      }
-      let label = XMLFormatter.attribute("n", in: surfaceTag)
+    /// Reads a `<surface>`'s own TEI `<graphic url="..."/>` and opening `n="..."`
+    /// label structurally via `TEIMarkup.tagRanges` + `NamespaceStack`, skipping
+    /// comments, CDATA, PIs, and non-TEI elements.
+    private static func surfaceIdentity(
+      of written: Substring, initialBindings: [String: String] = [:]
+    ) -> (graphic: String, label: String) {
+      var ns = TEIMarkup.NamespaceStack(initialBindings: initialBindings)
+      var label = ""
       var graphic = ""
-      var searchStart = written.startIndex
-      while let g = written.range(of: "<graphic", range: searchStart..<written.endIndex) {
-        let after = g.upperBound
-        if after < written.endIndex {
-          let ch = written[after]
-          if ch.isWhitespace || ch == "/" || ch == ">" {
-            let gTag: String
-            if let gClose = TEIMarkup.tagCloseIndex(in: written, from: g.lowerBound) {
-              gTag = String(written[g.lowerBound...gClose])
-            } else {
-              gTag = String(written[g.lowerBound...].prefix { $0 != ">" })
-            }
-            graphic = XMLFormatter.attribute("url", in: gTag)
-            break
-          }
+      var foundSurface = false
+      for range in TEIMarkup.tagRanges(in: written) {
+        let token = written[range]
+        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if info.isClosing {
+          ns.pop(rawName: info.rawName, localName: info.name)
+          continue
         }
-        searchStart = after
+        let parsedAttrs = (info.name == "surface" || info.name == "graphic"
+          || TEIMarkup.NamespaceStack.hasXMLAttribute(in: token))
+          ? TEIMarkup.attributes(in: token) : nil
+        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        if !foundSurface && isTEI && info.name == "surface" {
+          foundSurface = true
+          label = parsedAttrs?["n"] ?? ""
+        } else if foundSurface && graphic.isEmpty && isTEI && info.name == "graphic" {
+          graphic = parsedAttrs?["url"] ?? ""
+          break
+        }
+        if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+          ns.push(
+            rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+            parsedAttributes: parsedAttrs)
+        }
       }
       return (graphic, label)
     }
@@ -1114,12 +1202,12 @@
     /// labeled `label` (as `laying` finds a page's surface); nil for none.
     static func surfaceRange(of facsimileURL: String, label: String, in document: String) -> Range<String.Index>? {
       let service = TEIRenderer.serviceID(ofFacsimile: facsimileURL)
-      for range in matches(of: surfacePattern, in: document) {
-        let (graphic, surfaceLabel) = surfaceIdentity(of: document[range])
+      for span in TEIMarkup.elementSpans(named: "surface", in: document, teiOnly: true) {
+        let (graphic, surfaceLabel) = surfaceIdentity(of: document[span.full], initialBindings: span.outerBindings)
         if graphic.isEmpty ? (!label.isEmpty && surfaceLabel == label)
           : TEIRenderer.serviceID(ofFacsimile: graphic) == service
         {
-          return range
+          return span.full
         }
       }
       return nil
@@ -1133,9 +1221,9 @@
       private var byLabel: [String: Substring] = [:]
 
       init(in document: String) {
-        for range in matches(of: surfacePattern, in: document) {
-          let slice = document[range]
-          let (graphic, label) = surfaceIdentity(of: slice)
+        for span in TEIMarkup.elementSpans(named: "surface", in: document, teiOnly: true) {
+          let slice = document[span.full]
+          let (graphic, label) = surfaceIdentity(of: slice, initialBindings: span.outerBindings)
           if graphic.isEmpty {
             if !label.isEmpty, byLabel[label] == nil { byLabel[label] = slice }
           } else {
@@ -1178,7 +1266,9 @@
     /// as a document holds it: what a page's XML and its diff show alike
     /// (user, 2026-10-16). As it is with no surface.
     public static func headed(_ headed: String, surface: String) -> String {
-      guard !surface.isEmpty, let text = headed.range(of: "<text><body>") else { return headed }
+      guard !surface.isEmpty,
+        let text = TEIMarkup.elementSpans(named: "text", in: headed, teiOnly: true).first?.openTag
+      else { return headed }
       var out = headed
       out.insert(contentsOf: XMLFormatter.prettified("<facsimile>" + surface + "</facsimile>") + "\n", at: text.lowerBound)
       return out
@@ -1197,23 +1287,60 @@
       if from.isEmpty {
         guard range == nil else { return nil }
         guard !to.isEmpty else { return written }
-        if let open = written.range(of: "<facsimile"),
-          let close = written.range(of: "</facsimile>", range: open.upperBound..<written.endIndex)
-        {
-          written.insert(contentsOf: to, at: close.lowerBound)
-        } else if let at = written.range(of: "</teiHeader>")?.upperBound ?? written.range(of: "<text")?.lowerBound {
-          written.insert(contentsOf: "\n  <facsimile>" + to + "</facsimile>", at: at)
-        } else {
+        if let firstFac = TEIMarkup.elementSpans(named: "facsimile", in: written, teiOnly: true).first {
+          if let close = firstFac.closeTag {
+            written.insert(contentsOf: to, at: close.lowerBound)
+          } else {
+            let expanded = expandSelfClosingTag(written[firstFac.openTag], inserting: to)
+            written.replaceSubrange(firstFac.full, with: expanded)
+          }
+        } else if !insertNewFacsimile(to, into: &written) {
           return nil
         }
         return written
       }
       guard let range, written[range] == from else { return nil }
       written.replaceSubrange(range, with: to)
-      if let emptied = written.range(of: #"(?<!\s)\s*<facsimile\b[^>]*>\s*</facsimile>"#, options: .regularExpression) {
-        written.removeSubrange(emptied)
-      }
+      removeEmptyFacsimiles(in: &written)
       return written
+    }
+
+    private static func expandingLeadingWhitespace(_ range: Range<String.Index>, in source: String)
+      -> Range<String.Index>
+    {
+      var start = range.lowerBound
+      while start > source.startIndex {
+        let prev = source.index(before: start)
+        if source[prev].isWhitespace { start = prev } else { break }
+      }
+      return start..<range.upperBound
+    }
+
+    private static func expandSelfClosingTag(_ tag: Substring, inserting content: String) -> String {
+      guard let info = TEIMarkup.tagInfo(of: tag), tag.hasSuffix("/>") else {
+        return String(tag) + content
+      }
+      var open = tag.dropLast(2)
+      while let last = open.last, last.isWhitespace { open = open.dropLast() }
+      return String(open) + ">" + content + "</\(info.rawName)>"
+    }
+
+    private static func removeEmptyFacsimiles(in xml: inout String) {
+      for span in TEIMarkup.elementSpans(named: "facsimile", in: xml, teiOnly: true).reversed() {
+        let isEmpty = span.content.map { xml[$0].allSatisfy(\.isWhitespace) } ?? true
+        if isEmpty {
+          xml.removeSubrange(expandingLeadingWhitespace(span.full, in: xml))
+        }
+      }
+    }
+
+    private static func insertNewFacsimile(_ surfaces: String, into xml: inout String) -> Bool {
+      let at =
+        TEIMarkup.elementSpans(named: "teiHeader", in: xml, teiOnly: true).first?.full.upperBound
+        ?? TEIMarkup.elementSpans(named: "text", in: xml, teiOnly: true).first?.openTag.lowerBound
+      guard let at else { return false }
+      xml.insert(contentsOf: "\n  <facsimile>" + surfaces + "</facsimile>", at: at)
+      return true
     }
 
     /// One page's surface: its label, its extent, its image (sized where it
@@ -1259,13 +1386,6 @@
           + (textBlock.style.isEmpty ? "" : " style=\"\(textBlock.style)\"") + "/>" + textBlock.layout
       }
       return out + "</surface>"
-    }
-
-    private static func matches(of pattern: NSRegularExpression, in text: String, group: Int = 0) -> [Range<String.Index>]
-    {
-      pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
-        Range($0.range(at: group), in: text)
-      }
     }
   }
 #endif

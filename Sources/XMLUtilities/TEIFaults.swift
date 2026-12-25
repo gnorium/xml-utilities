@@ -263,14 +263,28 @@
       return nil
     }
 
+    /// Stack-based nesting summary for an XML fragment (such as a page slice):
+    /// leading closing tags from elements opened before the slice, trailing
+    /// unclosed opening tags, and any crossed or stray internal closing tags.
+    struct TagBalance: Equatable, Sendable {
+      let unmatchedCloses: [String]
+      let unclosedOpens: [String]
+      let crossedTags: [String]
+    }
+
     /// Whether an edit left a page's markup broken: a tag cut off before its
-    /// `>`, or an element opened or closed that the page did not already
-    /// leave open or closed. A page is a slice of a document, and a slice can
-    /// carry half of a `<div>` legitimately; only what the edit changed about
-    /// that counts.
+    /// `>`, a boundary opening/closing mismatch, or newly introduced crossed
+    /// nesting (`<a><b></a></b>`). A page is a slice of a document, and a slice
+    /// can carry half of a `<div>` legitimately; only what the edit changed
+    /// about that counts.
     public static func breaksMarkup(_ edited: String, from original: String) -> Bool {
       if hasCutTag(edited) && !hasCutTag(original) { return true }
-      return balance(of: edited) != balance(of: original)
+      let edit = tagBalance(of: edited)
+      let orig = tagBalance(of: original)
+      if edit.unmatchedCloses != orig.unmatchedCloses || edit.unclosedOpens != orig.unclosedOpens {
+        return true
+      }
+      return !edit.crossedTags.isEmpty && edit.crossedTags != orig.crossedTags
     }
 
     /// A `<` that another `<` or the end of the page comes before its `>`,
@@ -398,30 +412,39 @@
       return inTag
     }
 
-    /// Each element's openings less its closings.
-    static func balance(of markup: String, tags: [Range<String.Index>]? = nil) -> [String: Int] {
+    /// Stack-based tag balance: tracks ordered leading unmatched closes,
+    /// trailing unclosed opens, and crossed or stray internal closing tags
+    /// while skipping self-closing and void TEI elements (including `<gap></gap>`).
+    static func tagBalance(of markup: String, tags: [Range<String.Index>]? = nil) -> TagBalance {
       let voids: Set<String> = ["pb", "lb", "gap", "cb", "space", "milestone", "graphic"]
-      var counts: [String: Int] = [:]
+      var openStack: [String] = []
+      var unmatchedCloses: [String] = []
+      var crossedTags: [String] = []
       for range in tags ?? TEIMarkup.tagRanges(in: markup) {
-        let raw = markup[range]
-        guard raw.hasPrefix("<"), raw.hasSuffix(">") else { continue }
-        let tag = raw.dropFirst().dropLast()
-        guard !tag.hasPrefix("!"), !tag.hasPrefix("?"), !tag.hasSuffix("/") else { continue }
-        if tag.hasPrefix("/") {
-          let name = String(tag.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-          if !name.isEmpty, !voids.contains(name) { counts[name, default: 0] -= 1 }
+        guard let info = TEIMarkup.tagInfo(of: markup[range]), !info.isSelfClosing else { continue }
+        if voids.contains(info.name) { continue }
+        let name = info.rawName
+        if !info.isClosing {
+          openStack.append(name)
           continue
         }
-        let name = String(tag.prefix { !$0.isWhitespace && $0 != "/" })
-        guard !name.isEmpty, !voids.contains(name) else { continue }
-        counts[name, default: 0] += 1
+        if openStack.isEmpty {
+          unmatchedCloses.append(name)
+        } else if openStack.last == name {
+          openStack.removeLast()
+        } else if let matchIndex = openStack.lastIndex(of: name) {
+          crossedTags.append(contentsOf: openStack[(matchIndex + 1)...])
+          openStack.removeSubrange(matchIndex...)
+        } else {
+          crossedTags.append(name)
+        }
       }
-      return counts.filter { $0.value != 0 }
+      return TagBalance(unmatchedCloses: unmatchedCloses, unclosedOpens: openStack, crossedTags: crossedTags)
     }
 
     static func unbalancedElement(in markup: String, tags: [Range<String.Index>]? = nil) -> String? {
-      let counts = balance(of: markup, tags: tags)
-      return counts.keys.sorted().first
+      let state = tagBalance(of: markup, tags: tags)
+      return state.crossedTags.first ?? (state.unmatchedCloses + state.unclosedOpens).sorted().first
     }
   }
 #endif

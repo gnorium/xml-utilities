@@ -803,9 +803,7 @@
           let inner = children.map(\.markup).joined()
           return inner.isEmpty ? "<\(opening(name, attributes))/>" : "<\(opening(name, attributes))>\(inner)</\(name)>"
         case .token(let name, let attributes, let runs):
-          let text = runs.map(\.text).joined()
-            .replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
+          let text = XMLFormatter.escapingText(runs.map(\.text).joined())
           return "<\(opening(name, attributes))>\(text)</\(name)>"
         case .gap(let reason):
           return #"<semantics><mrow/><annotation-xml encoding="application/tei+xml">"#
@@ -951,12 +949,12 @@
     /// read-only, independent of the XML pane (user, 2026-10-21).
     public static func declaredHeader(of document: String) -> String? {
       PageIndex.read(\.header, in: document) {
-        guard
-          let range = document.range(
-            of: #"<teiHeader\b[^>]*?(?:/>|>[\s\S]*?</teiHeader>)"#, options: .regularExpression)
-        else { return nil }
-        let header = String(document[range])
-        return TEIRendition.declarations(of: header).isEmpty ? nil : XMLFormatter.prettified(header)
+        guard let span = TEIMarkup.elementSpans(named: "teiHeader", in: document, teiOnly: true).first else {
+          return nil
+        }
+        let header = String(document[span.full])
+        let root = TEIMarkup.document(header, initialBindings: span.outerBindings)
+        return TEIRendition.declarations(in: root).isEmpty ? nil : XMLFormatter.prettified(header)
       }
     }
 
@@ -1237,7 +1235,7 @@
             foundText = true
             textDepth = 1
           }
-          if !info.isSelfClosing && !TEIMarkup.emptyElements.contains(info.name) {
+          if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
             ns.push(
               rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
               parsedAttributes: parsedAttrs)
@@ -1261,7 +1259,7 @@
           }
           continue
         }
-        if !info.isSelfClosing && !TEIMarkup.emptyElements.contains(info.name) {
+        if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
           ns.push(
             rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
             parsedAttributes: parsedAttrs)
@@ -1539,6 +1537,7 @@
     /// or column break alone, nor the containers a page laid in blank is
     /// wrapped in (user, 2026-10-09). A page with none is unexplicated.
     public static func hasMarkup(_ markup: String) -> Bool {
+      var ns = TEIMarkup.NamespaceStack()
       for range in TEIMarkup.tokenRanges(in: markup, includeText: true) {
         let token = markup[range]
         if token.hasPrefix("<!--") || token.hasPrefix("<?") { continue }
@@ -1548,8 +1547,25 @@
           continue
         }
         if token.hasPrefix("<"), token.hasSuffix(">") {
-          guard let info = TEIMarkup.tagInfo(of: token), !info.isClosing else { continue }
-          if emptyContentElements.contains(info.name) { return true }
+          guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+          if info.isClosing {
+            ns.pop(rawName: info.rawName, localName: info.name)
+            continue
+          }
+          let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
+          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          let uri = ns.resolve(prefix: info.prefix, ownBindings: ownBindings)
+          if emptyContentElements.contains(info.name)
+            && (isTEI || (info.name == "mspace" && uri == TEIMarkup.mathMLNamespace))
+          {
+            return true
+          }
+          if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+            ns.push(
+              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+              parsedAttributes: parsedAttrs)
+          }
           continue
         }
         if token.contains(where: { !$0.isWhitespace }) { return true }
@@ -1579,7 +1595,8 @@
         }
         let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
         let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-        if info.name == "pb" && ns.isTEI(prefix: info.prefix, ownBindings: ownBindings) {
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        if info.name == "pb" && isTEI {
           let attrs = parsedAttrs ?? TEIMarkup.attributes(in: token)
           let facs = attrs["facs"] ?? ""
           if !facs.isEmpty {
@@ -1587,7 +1604,7 @@
           }
           continue
         }
-        if !info.isSelfClosing && !TEIMarkup.emptyElements.contains(info.name) {
+        if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
           ns.push(
             rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
             parsedAttributes: parsedAttrs)
@@ -1640,19 +1657,20 @@
     /// Maximum element nesting depth accepted by the preflight validator.
     /// Keeps traversal iterative and guards downstream passes from stack
     /// exhaustion on adversarial nesting.
-    static let maxNestingDepth = 512
+    static let maxNestingDepth = TEIMarkup.maxNestingDepth
 
     /// Expansion limits apply to the complete reading, not separately to
     /// table cells. Oversized or invalid quantities (or excessive nesting
     /// depth) reject the reading; the source markup remains available
     /// unchanged on its page. Uses an explicit heap stack rather than recursion.
     private static func spacesAreBounded(in root: TEIMarkup.Element) -> Bool {
+      guard !root.exceededNestingLimit else { return false }
       var charactersLeft = 65_536.0
       var linesLeft = 1_024.0
       var stack: [(element: TEIMarkup.Element, depth: Int)] = [(root, 0)]
       while let (element, depth) = stack.popLast() {
-        if depth > maxNestingDepth { return false }
-        if element.name == "space" {
+        if element.exceededNestingLimit || depth > maxNestingDepth { return false }
+        if element.isTEI && element.name == "space" {
           let source = element.attribute("quantity")
           // A decimal, whichever way it runs: positive, but for a vertical
           // length, which may be negative (lines set closer than their
@@ -1682,7 +1700,7 @@
             if vertical { linesLeft -= 1 }
           }
         }
-        let nextDepth = element.isSynthetic ? depth : depth + 1
+        let nextDepth = depth + 1
         for case .element(let child) in element.children.reversed() {
           stack.append((child, nextDepth))
         }
@@ -1717,7 +1735,7 @@
     /// 2026-10-30): the binder made it, as the printer made the text; an
     /// owner's mark sits on the page and never is (`isOwnersMark`).
     static func isCopyEvidence(_ element: TEIMarkup.Element) -> Bool {
-      guard element.name == "note" else { return false }
+      guard element.isTEI, element.name == "note" else { return false }
       let type = element.attribute("type")
       return type == "provenance" || (type == "binding" && element.attribute("subtype") == "copy")
     }
@@ -1726,7 +1744,7 @@
     /// (`<note type="provenance">`): a stamp, a bookplate, a call number,
     /// shown on the scan with its gloss and never set in the reading pane.
     static func isOwnersMark(_ element: TEIMarkup.Element) -> Bool {
-      element.name == "note" && element.attribute("type") == "provenance"
+      element.isTEI && element.name == "note" && element.attribute("type") == "provenance"
     }
 
     /// Each copy-evidence element (`isCopyEvidence`) on `page` with its
@@ -1739,6 +1757,7 @@
 
     private static func readElementZones(of page: TEIPage) -> [(element: Int, zone: TEIZone)] {
       let root = page.parsedRoot()
+      guard !root.exceededNestingLimit else { return [] }
       let all = elements(of: root)
       guard all.contains(where: { isCopyEvidence($0.element) }) else { return [] }
       func pointers(in facs: String) -> [String] {
@@ -1747,16 +1766,17 @@
         }
       }
       var precedingLB: [ObjectIdentifier: TEIMarkup.Element] = [:]
-      func recordPreceding(_ parent: TEIMarkup.Element) {
+      var pending: [(element: TEIMarkup.Element, depth: Int)] = [(root, 0)]
+      while let (parent, depth) = pending.popLast() {
+        guard !parent.exceededNestingLimit, depth <= maxNestingDepth else { continue }
         let children = parent.elements
         for index in children.indices {
-          if index > 0, children[index - 1].name == "lb" {
+          if index > 0, children[index - 1].isTEI, children[index - 1].name == "lb" {
             precedingLB[ObjectIdentifier(children[index])] = children[index - 1]
           }
-          recordPreceding(children[index])
+          pending.append((children[index], depth + 1))
         }
       }
-      recordPreceding(root)
       var layoutByID: [String: TEIZone] = [:]
       for zone in TEIFacsimile.layout(of: page) where !zone.id.isEmpty && zone.fractions.count >= 2 {
         let xs = stride(from: 0, to: zone.fractions.count, by: 2).map { zone.fractions[$0] * 1000 }
@@ -1932,8 +1952,9 @@
     private static func rendering(
       from owner: TEIMarkup.Element, highlights: [TEIHighlight] = [], words: Words? = nil,
       zones: [String: TEIZone] = [:], inheritedPreservation: Bool = false, renditions: [String: String] = [:],
-      textBlock: TEITextBlock? = nil
+      textBlock: TEITextBlock? = nil, nestingDepth: Int = 0
     ) -> [TEILine] {
+      guard !owner.exceededNestingLimit, nestingDepth <= maxNestingDepth else { return [] }
       /// The zone an element names by `facs="#…"`.
       func zone(of element: TEIMarkup.Element) -> TEIZone? {
         let facs = element.attribute("facs")
@@ -1947,10 +1968,11 @@
       // they stand (`measuredWrappers`).
       func hasMeasuredLines() -> Bool {
         guard !zones.isEmpty else { return false }
-        var pending = [owner]
-        while let element = pending.popLast() {
-          if element.name == "lb", zone(of: element) != nil { return true }
-          for case .element(let child) in element.children { pending.append(child) }
+        var pending: [(element: TEIMarkup.Element, depth: Int)] = [(owner, 0)]
+        while let (element, depth) = pending.popLast() {
+          guard !element.exceededNestingLimit, depth <= maxNestingDepth else { continue }
+          if element.isTEI && element.name == "lb", zone(of: element) != nil { return true }
+          for case .element(let child) in element.children { pending.append((child, depth + 1)) }
         }
         return false
       }
@@ -2069,27 +2091,33 @@
       /// or a vertical space, which stands between lines.
       func opensWithBreak(_ element: TEIMarkup.Element) -> Bool {
         var first = element
-        outer: while true {
+        var steps = 0
+        outer: while steps <= maxNestingDepth {
+          steps += 1
           for node in first.children {
             switch node {
             case .text(let text):
               if text.contains(where: { !$0.isWhitespace }) { return false }
             case .element(let child):
-              switch child.name {
-              case "lb": return true
-              case "space":
-                switch TEIRenderer.spaceMeasure(of: child) {
-                case .lines, .length(_, vertical: true): return true
-                case .characters, .length(_, vertical: false): return false
+              if child.isTEI {
+                switch child.name {
+                case "lb": return true
+                case "space":
+                  switch TEIRenderer.spaceMeasure(of: child) {
+                  case .lines, .length(_, vertical: true): return true
+                  case .characters, .length(_, vertical: false): return false
+                  }
+                default:
+                  break
                 }
-              default:
-                first = child
-                continue outer
               }
+              first = child
+              continue outer
             }
           }
           return false
         }
+        return false
       }
       /// Whether an element's words begin a line: nothing set on the line
       /// before them, or a line break first in it.
@@ -2187,7 +2215,7 @@
       ) {
         let inherited = stack.last?.preserved ?? inheritedPreservation
         let preserved = preserves(element, inheriting: choice.map { preserves($0, inheriting: inherited) } ?? inherited)
-        let own = element.attribute("corresp")
+        let own = element.isTEI ? element.attribute("corresp") : ""
         let segment = !own.isEmpty && !TEIParallel.inline.contains(element.name) ? own : stack.last?.segment ?? ""
         stack.append(Reading(
           owner: element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
@@ -2205,22 +2233,36 @@
           "fw", "note", "figure", "table", "item", "entry", "milestone",
         ]
         func scan(_ element: TEIMarkup.Element, from start: Int) -> Bool? {
-          for idx in start..<element.children.count {
-            switch element.children[idx] {
+          var work: [(element: TEIMarkup.Element, next: Int, depth: Int)] = [(element, start, 0)]
+          while !work.isEmpty {
+            let topIndex = work.count - 1
+            let current = work[topIndex].element
+            let idx = work[topIndex].next
+            let depth = work[topIndex].depth
+            guard idx < current.children.count else {
+              work.removeLast()
+              continue
+            }
+            work[topIndex].next = idx + 1
+            switch current.children[idx] {
             case .text(let text):
               if text.contains(where: { !$0.isWhitespace }) { return true }
             case .element(let child):
-              if breaks.contains(child.name) { return false }
-              if child.name == "supplied" { return true }
-              if child.name == "space" {
-                switch TEIRenderer.spaceMeasure(of: child) {
-                case .lines, .length(_, vertical: true): return false
-                case .characters, .length(_, vertical: false): return true
+              if child.isTEI {
+                if breaks.contains(child.name) { return false }
+                if child.name == "supplied" { return true }
+                if child.name == "space" {
+                  switch TEIRenderer.spaceMeasure(of: child) {
+                  case .lines, .length(_, vertical: true): return false
+                  case .characters, .length(_, vertical: false): return true
+                  }
                 }
+                if child.name == "seg" && !child.attribute("facs").isEmpty { continue }
+                if child.name == "gap" { continue }
               }
-              if child.name == "seg" && !child.attribute("facs").isEmpty { continue }
-              if child.name == "gap" { continue }
-              if let inner = scan(child, from: 0) { return inner }
+              if depth < maxNestingDepth {
+                work.append((child, 0, depth + 1))
+              }
             }
           }
           return nil
@@ -2230,7 +2272,7 @@
         var cursor = stack.count - 1
         while cursor > 0 {
           let current = stack[cursor].owner
-          if breaks.contains(current.name) || (current.name == "seg" && !current.attribute("facs").isEmpty) {
+          if current.isTEI && (breaks.contains(current.name) || (current.name == "seg" && !current.attribute("facs").isEmpty)) {
             return false
           }
           cursor -= 1
@@ -2258,7 +2300,7 @@
         /// What a run of no word inside `element` is opened by: the element,
         /// unless it is a block, whose runs keep the one around it.
         func glossing(_ element: TEIMarkup.Element) -> Int? {
-          TEIRenderer.blocks.contains(element.name) ? gloss : words?.index(of: element) ?? gloss
+          (element.isTEI && TEIRenderer.blocks.contains(element.name)) ? gloss : words?.index(of: element) ?? gloss
         }
         /// A run's element: none for a word's runs, and none for pure whitespace
         /// between words (otherwise a space inside `<note>`/`<hi>` becomes an
@@ -2293,14 +2335,22 @@
               "p", "ab", "l", "lg", "head", "div", "item", "note", "fw", "speaker", "stage", "cell",
               "titlePart", "byline", "docImprint", "epigraph", "argument", "imprimatur", "entry",
             ]
-            let closesBlock = element.closedInFragment && syntheticLineBlocks.contains(element.name)
+            let closesBlock = element.closedInFragment && element.isTEI && syntheticLineBlocks.contains(element.name)
             descend(
               element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
               zone: initialZone, gloss: gloss, opened: opened,
               onExit: closesBlock ? { flush() } : nil)
             continue
           }
-          if owner.name == "figure", element.name == "figDesc" || element.name == "desc" { continue }
+          if !element.isTEI {
+            // Foreign-namespace elements pass through transparently without
+            // triggering TEI breaks, exclusions, or styling.
+            descend(
+              element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
+              zone: initialZone, gloss: glossing(element), opened: opened)
+            continue
+          }
+          if owner.isTEI && owner.name == "figure", element.name == "figDesc" || element.name == "desc" { continue }
           let ownRend = setting(of: element)
           // Its setting as a block in the one around it (CSS's cascade,
           // `TEIRendition.cascade`), read once the text before it is set:
@@ -2309,7 +2359,7 @@
             TEIRendition.cascade(rend, ownRend, .block(first: lines.count == opened && runs.isEmpty))
           }
           switch element.name {
-          case "formula" where element.elements.contains(where: { $0.name == "math" }):
+          case "formula" where element.elements.contains(where: { $0.isMathML && $0.name == "math" }):
             let formula = math(element, highlights: highlights, words: words)
             if !formula.text.isEmpty || !formula.math.content.isEmpty {
               begin(kind, rend)
@@ -2370,7 +2420,7 @@
             // The surface reading (orig, sic, abbr, or first competing unclear)
             // is the reading; the regularized, corrected, expanded, or competing
             // alternative readings ride beside it.
-            let children = element.elements
+            let children = element.elements.filter(\.isTEI)
             let surface =
               ["orig", "sic", "abbr"].lazy.compactMap { name in children.first { $0.name == name } }.first
               ?? children.first
@@ -2531,7 +2581,7 @@
             flush()
             append(.init(kind: .rule, text: "", rend: blockRend()))
           case let name where ["docAuthor", "docDate", "docEdition"].contains(name)
-            && !TEIRenderer.titlePageStructure.contains(owner.name):
+            && !(owner.isTEI && TEIRenderer.titlePageStructure.contains(owner.name)):
             // Within a byline, an imprint or a title, a phrase of it.
             descend(
               element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
@@ -2691,19 +2741,21 @@
           case "table":
             flush()
             let tablePreserves = preserves(element, inheriting: frame.preserved)
-            let children = element.elements
+            let children = element.elements.filter(\.isTEI)
             let caption = children.filter { $0.name == "head" }.flatMap {
               rendering(
                 from: $0, highlights: highlights, words: words, zones: zones,
-                inheritedPreservation: tablePreserves, renditions: renditions)
+                inheritedPreservation: tablePreserves, renditions: renditions,
+                nestingDepth: nestingDepth + 1)
             }
             let rows = children.filter { $0.name == "row" }.map { row in
               TEITable.Row(
-                cells: row.elements.filter { $0.name == "cell" }.map { cell in
+                cells: row.elements.filter { $0.isTEI && $0.name == "cell" }.map { cell in
                   TEITable.Cell(
                     lines: rendering(
                       from: cell, highlights: highlights, words: words, zones: zones,
-                      inheritedPreservation: preserves(row, inheriting: tablePreserves), renditions: renditions),
+                      inheritedPreservation: preserves(row, inheriting: tablePreserves), renditions: renditions,
+                      nestingDepth: nestingDepth + 1),
                     isLabel: row.attribute("role") == "label"
                       || cell.attribute("role") == "label",
                     rows: max(1, Int(cell.attribute("rows")) ?? 1),
@@ -2718,14 +2770,16 @@
           case "figure":
             flush()
             let descriptions = element.elements.filter {
-              $0.name == "figDesc" || $0.name == "desc"
+              $0.isTEI && ($0.name == "figDesc" || $0.name == "desc")
             }
             let description = descriptions.flatMap {
-              rendering(from: $0, inheritedPreservation: preserves(element, inheriting: frame.preserved), renditions: renditions)
+              rendering(
+                from: $0, inheritedPreservation: preserves(element, inheriting: frame.preserved),
+                renditions: renditions, nestingDepth: nestingDepth + 1)
             }.map(\.text)
               .joined(separator: " ")
             let drawing = element.elements.first {
-              $0.name == "graphic" && $0.attribute("mimeType") == TEIRenderer.drawingMIMEType
+              $0.isTEI && $0.name == "graphic" && $0.attribute("mimeType") == TEIRenderer.drawingMIMEType
             }
             // Its own setting (gnorium-python `base_tei._figure`: its size and its place across, in
             // the body's em, as the scan has them), which a page set in its type area draws it at.
@@ -2824,6 +2878,46 @@
       return false
     }
 
+    /// Returns `true` when the first strong directional letter or explicit
+    /// directional mark (RLM / ALM / LRM) across `lines` is RTL, skipping
+    /// digits (including Arabic-Indic digits), punctuation, combining marks,
+    /// symbols, whitespace, and BOM (`U+FEFF`).
+    static func isFirstStrongRTL<C: Collection>(_ lines: C) -> Bool where C.Element == TEILine {
+      for line in lines {
+        for scalar in line.text.unicodeScalars {
+          let dir = strongDirection(of: scalar)
+          if dir < 0 { return true }
+          if dir > 0 { return false }
+        }
+      }
+      return false
+    }
+
+    /// Strong directional class of a Unicode scalar: `-1` for strong RTL
+    /// letters and explicit RLM (`U+200F`) / ALM (`U+061C`) marks, `+1` for
+    /// strong LTR letters and explicit LRM (`U+200E`), and `0` for digits,
+    /// punctuation, combining marks, symbols, whitespace, and control/format
+    /// scalars (including BOM `U+FEFF`).
+    static func strongDirection(of scalar: Unicode.Scalar) -> Int {
+      let v = scalar.value
+      if v == 0x200F || v == 0x061C { return -1 }  // RLM, ALM
+      if v == 0x200E { return 1 }  // LRM
+      switch scalar.properties.generalCategory {
+      case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter:
+        if (0x0590...0x08FF).contains(v)
+          || (0xFB1D...0xFDFF).contains(v)
+          || (0xFE70...0xFEFC).contains(v)
+          || (0x10800...0x10FFF).contains(v)
+          || (0x1E800...0x1EFFF).contains(v)
+        {
+          return -1
+        }
+        return 1
+      default:
+        return 0
+      }
+    }
+
     /// Marks deliberate printed line breaks inside a measured anonymous block
     /// (`<ab>`) so Reflow keeps verse, dramatic turns, and short lines on their
     /// own lines while genuine margin-wrapped prose continuations still flow
@@ -2851,18 +2945,7 @@
       }()
 
       // Detect strong RTL script in this block so trailing room is measured on the left.
-      let isRTL: Bool = {
-        for line in lines[entry..<lines.count] {
-          for scalar in line.text.unicodeScalars {
-            let v = scalar.value
-            if (0x0590...0x08FF).contains(v) || (0xFB1D...0xFDFF).contains(v) || (0xFE70...0xFEFF).contains(v) {
-              return true
-            }
-            if scalar.properties.isAlphabetic { return false }
-          }
-        }
-        return false
-      }()
+      let isRTL = Self.isFirstStrongRTL(lines[entry..<lines.count])
 
       // Per-column extents (0..1 surface fractions) from this block's non-shared lines,
       // used for multi-column blocks, narrowed boxes, or pages without a measured text block.
@@ -3107,13 +3190,16 @@
     private static func math(
       _ formula: TEIMarkup.Element, highlights: [TEIHighlight], words: Words?
     ) -> (math: TEIMath, text: String) {
-      math(of: formula.elements.first { $0.name == "math" }, highlights: highlights, words: words)
+      math(of: formula.elements.first { $0.isMathML && $0.name == "math" }, highlights: highlights, words: words)
     }
 
     /// A formula's MathML as `TEIMath.markup` writes it, read back to be
     /// drawn (a diff's formula); nil where it holds no `<math>`.
     public static func math(markup: String) -> TEIMath? {
-      guard let element = TEIMarkup.document(markup).elements.first(where: { $0.name == "math" }) else { return nil }
+      let root = TEIMarkup.document(markup)
+      guard !root.exceededNestingLimit,
+        let element = root.elements.first(where: { $0.isMathML && $0.name == "math" })
+      else { return nil }
       return math(of: element, highlights: [], words: nil).math
     }
 
@@ -3122,7 +3208,8 @@
     ) -> (math: TEIMath, text: String) {
       var text = ""
       var source = ""
-      func node(_ element: TEIMarkup.Element) -> TEIMath.Node? {
+      func node(_ element: TEIMarkup.Element, depth: Int) -> TEIMath.Node? {
+        guard !element.exceededNestingLimit, depth <= maxNestingDepth, element.isMathML else { return nil }
         let attributes = element.attributes.filter { TEIMath.attributes.contains($0.key) }
           .sorted { $0.key < $1.key }.map { (name: $0.key, value: $0.value) }
         switch element.name {
@@ -3130,11 +3217,12 @@
           if element.attribute("encoding") == "application/x-tex" { source = element.textContent }
           return nil
         case "semantics" where TEIProjection.isMathGap(element):
-          let gap = element.elements.first { $0.name == "annotation-xml" }?.elements.first { $0.name == "gap" }
+          let gap = element.elements.first { $0.isMathML && $0.name == "annotation-xml" }?
+            .elements.first { $0.isTEI && $0.name == "gap" }
           return .gap(reason: gap?.attribute("reason") ?? "")
         case "semantics":
-          for annotation in element.elements.dropFirst() { _ = node(annotation) }
-          return element.elements.first.flatMap(node)
+          for annotation in element.elements.dropFirst() { _ = node(annotation, depth: depth + 1) }
+          return element.elements.first.flatMap { node($0, depth: depth + 1) }
         case let name where TEIMath.tokens.contains(name):
           var runs: [TEILine.Run] = []
           for (index, child) in element.children.enumerated() {
@@ -3148,10 +3236,10 @@
         case let name:
           return .element(
             name: TEIMath.elements.contains(name) ? name : "mrow", attributes: attributes,
-            children: element.elements.compactMap(node))
+            children: element.elements.compactMap { node($0, depth: depth + 1) })
         }
       }
-      let content = math?.elements.compactMap(node) ?? []
+      let content = math?.elements.compactMap { node($0, depth: 1) } ?? []
       return (
         TEIMath(display: math?.attribute("display") == "block", content: content, source: source), text
       )
@@ -3204,12 +3292,13 @@
     public static let drawingMIMEType = "image/svg+xml"
 
     public static func regionURL(ofFacsimile url: String, zone: TEIZone, fitting: Int = 600) -> String? {
+      guard fitting > 0 else { return nil }
       let service = serviceID(ofFacsimile: url)
-      guard isSafeURL(service, allowFragment: false) else { return nil }
+      guard isSafeURL(service, allowFragment: false), let crop = region(zone) else { return nil }
       // Best fit inside a square, not a fixed width. A spine ornament is a
       // narrow slice of a very tall scan, and asking for 600 wide returned it
       // 1500 high—a thumbnail taller than the column it sits in.
-      return "\(service)/\(region(zone))/!\(fitting),\(fitting)/0/default.jpg"
+      return "\(service)/\(crop)/!\(fitting),\(fitting)/0/default.jpg"
     }
 
     /// A region at the size the scan actually is, for reading rather than
@@ -3217,20 +3306,52 @@
     /// it, not a thumbnail of the page it sits on.
     public static func fullResolutionRegionURL(ofFacsimile url: String, zone: TEIZone) -> String? {
       let service = serviceID(ofFacsimile: url)
-      guard isSafeURL(service, allowFragment: false) else { return nil }
-      return "\(service)/\(region(zone))/full/0/default.jpg"
+      guard isSafeURL(service, allowFragment: false), let crop = region(zone) else { return nil }
+      return "\(service)/\(crop)/full/0/default.jpg"
     }
 
-    /// A zone as a IIIF `pct:` region, each value to a thousandth.
-    private static func region(_ zone: TEIZone) -> String {
-      func pct(_ value: Double) -> String {
-        guard value.isFinite else { return "0" }
-        let scaled = (value * 1000).rounded() / 1000
-        if let exact = Int(exactly: scaled) { return String(exact) }
-        return String(scaled)
+    /// A zone as a IIIF `pct:` region, formatted with non-scientific decimal
+    /// precision (3–9 decimal places) so valid tiny positive extents never
+    /// round to zero; nil when the zone is invalid.
+    static func region(_ zone: TEIZone) -> String? {
+      guard let box = TEIZone.validPercent(
+        ulx: zone.ulx, uly: zone.uly, lrx: zone.lrx, lry: zone.lry,
+        surfaceULX: zone.surfaceULX, surfaceULY: zone.surfaceULY,
+        surfaceLRX: zone.surfaceLRX, surfaceLRY: zone.surfaceLRY)
+      else { return nil }
+      let posix = Locale(identifier: "en_US_POSIX")
+      func format(_ value: Double, places: Int) -> String {
+        var out = String(format: "%.\(places)f", locale: posix, value)
+        if out.contains(".") {
+          while out.hasSuffix("0") { out.removeLast() }
+          if out.hasSuffix(".") { out.removeLast() }
+        }
+        if out == "-0" { out = "0" }
+        return out
       }
-      let box = zone.percent
-      return "pct:\(pct(box.x)),\(pct(box.y)),\(pct(box.width)),\(pct(box.height))"
+      func neededPlaces(for value: Double) -> Int {
+        guard value > 0, value < 0.001 else { return 3 }
+        let magnitude = Int(ceil(-log10(value)))
+        return min(9, max(3, magnitude + 2))
+      }
+      func formatAxis(_ origin: Double, _ extent: Double) -> (origin: String, extent: String)? {
+        let startPlaces = max(neededPlaces(for: origin), neededPlaces(for: extent))
+        for places in startPlaces...9 {
+          let sOrigin = format(origin, places: places)
+          let sExtent = format(extent, places: places)
+          guard let pOrigin = Double(sOrigin), let pExtent = Double(sExtent),
+            pOrigin.isFinite, pExtent.isFinite,
+            pOrigin >= 0, pExtent > 0, pExtent <= 100,
+            pOrigin + pExtent <= 100 + 1e-6
+          else { continue }
+          return (sOrigin, sExtent)
+        }
+        return nil
+      }
+      guard let horizontal = formatAxis(box.x, box.width),
+        let vertical = formatAxis(box.y, box.height)
+      else { return nil }
+      return "pct:\(horizontal.origin),\(vertical.origin),\(horizontal.extent),\(vertical.extent)"
     }
 
     /// The language a document says its text is in: its `<text>`'s
@@ -3285,13 +3406,125 @@
       }
     }
 
-    /// The image service a facsimile URL is a request against: everything
-    /// before the IIIF Image API parameters. `…/iiif/2/<id>/full/1300,/0/default.jpg`
-    /// and `…/iiif/2/<id>/full/max/0/default.jpg` are two requests for one
-    /// image, and it is the image that identifies an image.
+    /// The image service a facsimile URL is a request against: strips recognized
+    /// trailing 4-segment IIIF Image API request parameters
+    /// (`/{region}/{size}/{rotation}/{quality}.{format}`) from the end of the URL
+    /// while leaving bare service IDs (including those containing `/full/`) intact.
     public static func serviceID(ofFacsimile url: String) -> String {
-      guard let cut = url.range(of: "/full/") else { return url }
-      return String(url[url.startIndex..<cut.lowerBound])
+      let pathEnd = url.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? url.endIndex
+      let path = url[..<pathEnd]
+      guard let s4 = path.lastIndex(of: "/") else { return url }
+      let filename = path[path.index(after: s4)...]
+      guard isValidIIIFQualityFormat(filename),
+        let s3 = path[..<s4].lastIndex(of: "/")
+      else { return url }
+      let rotation = path[path.index(after: s3)..<s4]
+      guard isValidIIIFRotation(rotation),
+        let s2 = path[..<s3].lastIndex(of: "/")
+      else { return url }
+      let size = path[path.index(after: s2)..<s3]
+      guard isValidIIIFSize(size),
+        let s1 = path[..<s2].lastIndex(of: "/")
+      else { return url }
+      let region = path[path.index(after: s1)..<s2]
+      guard isValidIIIFRegion(region), s1 > url.startIndex else { return url }
+      if let scheme = url.range(of: "://") {
+        guard s1 > scheme.upperBound else { return url }
+      }
+      return String(url[..<s1])
+    }
+
+    private static func parsePlainNonNegativeInt(_ raw: Substring) -> Int? {
+      guard !raw.isEmpty, raw.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
+      return Int(raw)
+    }
+
+    private static func parsePlainNonNegativeDecimal(_ raw: Substring) -> Double? {
+      guard !raw.isEmpty else { return nil }
+      var dotSeen = false
+      var digitSeen = false
+      for byte in raw.utf8 {
+        if byte >= 0x30 && byte <= 0x39 {
+          digitSeen = true
+        } else if byte == 0x2E && !dotSeen {
+          dotSeen = true
+        } else {
+          return nil
+        }
+      }
+      guard digitSeen, let value = Double(raw), value.isFinite, value >= 0 else { return nil }
+      return value
+    }
+
+    private static func isValidIIIFQualityFormat(_ segment: Substring) -> Bool {
+      guard let dot = segment.firstIndex(of: ".") else { return false }
+      let quality = segment[..<dot]
+      let format = segment[segment.index(after: dot)...]
+      switch quality {
+      case "default", "color", "gray", "bitonal", "native": break
+      default: return false
+      }
+      switch format {
+      case "jpg", "tif", "png", "gif", "jp2", "pdf", "webp": return true
+      default: return false
+      }
+    }
+
+    private static func isValidIIIFRotation(_ segment: Substring) -> Bool {
+      let body = segment.hasPrefix("!") ? segment.dropFirst() : segment
+      guard let angle = parsePlainNonNegativeDecimal(body) else { return false }
+      return angle <= 360
+    }
+
+    private static func isValidIIIFSize(_ segment: Substring) -> Bool {
+      if segment == "full" || segment == "max" || segment == "^max" { return true }
+      let body = segment.hasPrefix("^") ? segment.dropFirst() : segment
+      if body.hasPrefix("pct:") {
+        guard let pct = parsePlainNonNegativeDecimal(body.dropFirst(4)) else { return false }
+        return pct > 0
+      }
+      if body.hasPrefix("!") {
+        let dims = body.dropFirst().split(separator: ",", omittingEmptySubsequences: false)
+        guard dims.count == 2,
+          let w = parsePlainNonNegativeInt(dims[0]), w > 0,
+          let h = parsePlainNonNegativeInt(dims[1]), h > 0
+        else { return false }
+        return true
+      }
+      let dims = body.split(separator: ",", omittingEmptySubsequences: false)
+      guard dims.count == 2 else { return false }
+      let wPart = dims[0]
+      let hPart = dims[1]
+      if wPart.isEmpty && hPart.isEmpty { return false }
+      if !wPart.isEmpty {
+        guard let w = parsePlainNonNegativeInt(wPart), w > 0 else { return false }
+      }
+      if !hPart.isEmpty {
+        guard let h = parsePlainNonNegativeInt(hPart), h > 0 else { return false }
+      }
+      return true
+    }
+
+    private static func isValidIIIFRegion(_ segment: Substring) -> Bool {
+      if segment == "full" || segment == "square" { return true }
+      if segment.hasPrefix("pct:") {
+        let coords = segment.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false)
+        guard coords.count == 4,
+          let x = parsePlainNonNegativeDecimal(coords[0]), x >= 0,
+          let y = parsePlainNonNegativeDecimal(coords[1]), y >= 0,
+          let w = parsePlainNonNegativeDecimal(coords[2]), w > 0,
+          let h = parsePlainNonNegativeDecimal(coords[3]), h > 0
+        else { return false }
+        return true
+      }
+      let coords = segment.split(separator: ",", omittingEmptySubsequences: false)
+      guard coords.count == 4,
+        let x = parsePlainNonNegativeInt(coords[0]), x >= 0,
+        let y = parsePlainNonNegativeInt(coords[1]), y >= 0,
+        let w = parsePlainNonNegativeInt(coords[2]), w > 0,
+        let h = parsePlainNonNegativeInt(coords[3]), h > 0
+      else { return false }
+      return true
     }
 
     /// `A1v` is how a cataloger writes it and not how a reader reads it.

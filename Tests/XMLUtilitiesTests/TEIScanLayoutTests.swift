@@ -162,9 +162,10 @@ final class TEIScanLayoutTests: XCTestCase {
     XCTAssertEqual(pct.y, 0)
     XCTAssertEqual(pct.width, 0)
     XCTAssertEqual(pct.height, 0)
-    XCTAssertEqual(
-      TEIRenderer.regionURL(ofFacsimile: "\(Self.service)/full/max/0/default.jpg", zone: extremeZone),
-      "\(Self.service)/pct:0,0,0,0/!600,600/0/default.jpg")
+    XCTAssertNil(
+      TEIRenderer.regionURL(ofFacsimile: "\(Self.service)/full/max/0/default.jpg", zone: extremeZone))
+    XCTAssertNil(
+      TEIRenderer.fullResolutionRegionURL(ofFacsimile: "\(Self.service)/full/max/0/default.jpg", zone: extremeZone))
 
     let tinySpanZone = TEIZone(
       id: "tiny", ulx: 0, uly: 0, lrx: 1000, lry: 1000,

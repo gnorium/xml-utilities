@@ -382,7 +382,7 @@ public enum TEIRendition {
     let entries = definitions.keys.sorted().map { id in
       let selector = id == typeAreaID ? " selector=\"text\"" : ""
       let declared = id == typeAreaID ? typeArea(in: definitions).map(typeAreaDeclarations) ?? "" : css(from: definitions[id] ?? "")
-      return "<rendition xml:id=\"\(XMLFormatter.escapingAttribute(id))\" scheme=\"css\"\(selector)>\(XMLFormatter.escapingAttribute(declared))</rendition>"
+      return "<rendition xml:id=\"\(XMLFormatter.escapingAttribute(id))\" scheme=\"css\"\(selector)>\(XMLFormatter.escapingText(declared))</rendition>"
     }.joined()
     return XMLFormatter.prettified("<teiHeader><encodingDesc><tagsDecl>" + entries + "</tagsDecl></encodingDesc></teiHeader>")
   }
@@ -427,13 +427,14 @@ public enum TEIRendition {
   /// `<tagsDecl>` holds them; "" where it declares none (gnorium-python
   /// `type_scale.renditions_of`).
   public static func renditions(of tei: String) -> String {
-    guard let declared = TEIMarkup.elementFullRanges(named: "tagsDecl", in: tei).first else { return "" }
-    return renditionElements(in: String(tei[declared])).joined()
+    guard let declared = TEIMarkup.elementSpans(named: "tagsDecl", in: tei, teiOnly: true).first else { return "" }
+    return renditionElements(in: String(tei[declared.full]), initialBindings: declared.outerBindings).joined()
   }
 
   /// Each `<rendition>` element in `markup`, as written.
-  static func renditionElements(in markup: String) -> [String] {
-    TEIMarkup.elementFullRanges(named: "rendition", in: markup).map { String(markup[$0]) }
+  static func renditionElements(in markup: String, initialBindings: [String: String] = [:]) -> [String] {
+    TEIMarkup.elementSpans(named: "rendition", in: markup, teiOnly: true, initialBindings: initialBindings)
+      .map { String(markup[$0.full]) }
   }
 
   /// The witness's renditions over several declarations (each
@@ -520,43 +521,64 @@ public enum TEIRendition {
       }
       return start..<range.upperBound
     }
-    func isEmptyElement(_ range: Range<String.Index>, name: String, in source: String) -> Bool {
-      let slice = source[range]
-      if slice.hasSuffix("/>") { return true }
-      guard let openEnd = TEIMarkup.tagCloseIndex(in: source, from: range.lowerBound) else { return false }
-      let closeTag = "</\(name)>"
-      guard slice.hasSuffix(closeTag) else { return false }
-      let innerStart = source.index(after: openEnd)
-      let innerEnd = source.index(range.upperBound, offsetBy: -closeTag.count)
-      return innerStart <= innerEnd && source[innerStart..<innerEnd].allSatisfy(\.isWhitespace)
+    func isEmptyElement(_ span: TEIMarkup.ElementSpan, in source: String) -> Bool {
+      guard let content = span.content else { return true }
+      return source[content].allSatisfy(\.isWhitespace)
     }
     func firstOpeningTag(named target: String, in source: String) -> Range<String.Index>? {
+      var ns = TEIMarkup.NamespaceStack()
       for range in TEIMarkup.tagRanges(in: source) {
-        guard let info = TEIMarkup.tagInfo(of: source[range]),
-          !info.isClosing, !info.isSelfClosing, info.name == target
-        else { continue }
-        return range
+        let token = source[range]
+        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if info.isClosing {
+          ns.pop(rawName: info.rawName, localName: info.name)
+          continue
+        }
+        let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
+        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        if isTEI && !info.isSelfClosing && info.name == target {
+          return range
+        }
+        if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+          ns.push(
+            rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+            parsedAttributes: parsedAttrs)
+        }
       }
       return nil
     }
     func firstClosingTag(named target: String, in source: String) -> Range<String.Index>? {
+      var ns = TEIMarkup.NamespaceStack()
       for range in TEIMarkup.tagRanges(in: source) {
-        guard let info = TEIMarkup.tagInfo(of: source[range]),
-          info.isClosing, info.name == target
-        else { continue }
-        return range
+        let token = source[range]
+        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if info.isClosing {
+          let isMatch = info.name == target && ns.isTEI(prefix: info.prefix)
+          ns.pop(rawName: info.rawName, localName: info.name)
+          if isMatch { return range }
+          continue
+        }
+        let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
+        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+          ns.push(
+            rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+            parsedAttributes: parsedAttrs)
+        }
       }
       return nil
     }
 
     var text = document
-    for range in TEIMarkup.elementFullRanges(named: "tagsDecl", in: text).reversed() {
-      text.removeSubrange(expandingLeadingWhitespace(range, in: text))
+    for span in TEIMarkup.elementSpans(named: "tagsDecl", in: text, teiOnly: true).reversed() {
+      text.removeSubrange(expandingLeadingWhitespace(span.full, in: text))
     }
-    if let empty = TEIMarkup.elementFullRanges(named: "encodingDesc", in: text).first(where: {
-      isEmptyElement($0, name: "encodingDesc", in: text)
+    if let empty = TEIMarkup.elementSpans(named: "encodingDesc", in: text, teiOnly: true).first(where: {
+      isEmptyElement($0, in: text)
     }) {
-      text.removeSubrange(expandingLeadingWhitespace(empty, in: text))
+      text.removeSubrange(expandingLeadingWhitespace(empty.full, in: text))
     }
     guard !renditions.isEmpty else { return text }
     func lineIndent(at index: String.Index) -> String? {
@@ -567,13 +589,13 @@ public enum TEIRendition {
     func formatted(_ markup: String, indent: String) -> String {
       XMLFormatter.prettified(markup).replacingOccurrences(of: "\n", with: "\n" + indent)
     }
-    let headerRange = TEIMarkup.elementFullRanges(named: "teiHeader", in: text).first
-    let headerIndent = headerRange.flatMap { lineIndent(at: $0.lowerBound) } ?? ""
+    let headerSpan = TEIMarkup.elementSpans(named: "teiHeader", in: text, teiOnly: true).first
+    let headerIndent = headerSpan.flatMap { lineIndent(at: $0.full.lowerBound) } ?? ""
     let tags = "<tagsDecl>" + renditions + "</tagsDecl>"
-    if let emptyHeader = headerRange, isEmptyElement(emptyHeader, name: "teiHeader", in: text) {
-      let indent = lineIndent(at: emptyHeader.lowerBound) ?? ""
+    if let emptyHeader = headerSpan, isEmptyElement(emptyHeader, in: text) {
+      let indent = lineIndent(at: emptyHeader.full.lowerBound) ?? ""
       text.replaceSubrange(
-        emptyHeader, with: formatted("<teiHeader><encodingDesc>" + tags + "</encodingDesc></teiHeader>", indent: indent))
+        emptyHeader.full, with: formatted("<teiHeader><encodingDesc>" + tags + "</encodingDesc></teiHeader>", indent: indent))
     } else if let encoding = firstOpeningTag(named: "encodingDesc", in: text) {
       let indent = (lineIndent(at: encoding.lowerBound) ?? headerIndent + "  ") + "  "
       text.insert(contentsOf: "\n" + indent + formatted(tags, indent: indent), at: encoding.upperBound)
@@ -646,19 +668,17 @@ public enum TEIRendition {
   /// Hamlet's 81, dev 2026-10-26); parsed where it does. Nil where it is no
   /// rendition.
   static func read(_ written: String) -> (id: String, text: String)? {
-    guard let open = written.range(of: "<rendition"),
-      let close = TEIMarkup.tagCloseIndex(in: written, from: open.lowerBound)
-    else {
+    guard let span = TEIMarkup.elementSpans(named: "rendition", in: written, teiOnly: true).first else {
       return nil
     }
-    let tag = String(written[open.lowerBound...close])
-    let id = TEIMarkup.attributes(in: tag)["xml:id"] ?? ""
-    if written[..<close].hasSuffix("/") { return (id, "") }
-    let body = written[written.index(after: close)...]
-    let end = body.range(of: "</rendition>", options: .backwards)?.lowerBound ?? body.endIndex
-    let content = body[..<end]
+    let id = TEIMarkup.attributes(in: written[span.openTag])["xml:id"] ?? ""
+    guard let contentRange = span.content else { return (id, "") }
+    let content = written[contentRange]
     guard content.contains("<") else { return (id, XMLFormatter.decodingEntities(String(content))) }
-    guard let element = TEIMarkup.document(written).elements.first(where: { $0.name == "rendition" }) else { return nil }
+    let root = TEIMarkup.document(written, initialBindings: span.outerBindings)
+    guard !root.exceededNestingLimit,
+      let element = root.elements.first(where: { $0.isTEI && $0.name == "rendition" })
+    else { return nil }
     return (element.attribute("xml:id"), element.textContent)
   }
 
@@ -753,17 +773,17 @@ public enum TEIRendition {
   /// matching either quote style, optional whitespace around `=`, and
   /// entity-encoded values while XML-escaping `newID`.
   private static func replacingOpeningXMLID(in written: String, from oldID: String, to newID: String) -> String {
-    guard let start = written.firstIndex(of: "<"),
-      let close = TEIMarkup.tagCloseIndex(in: written, from: start)
-    else { return written }
-    var tag = String(written[start...close])
+    guard let openTag = TEIMarkup.elementSpans(named: "rendition", in: written, teiOnly: true).first?.openTag else {
+      return written
+    }
+    var tag = String(written[openTag])
     let ranges = TEIMarkup.attributeValueRanges(named: "xml:id", in: tag)
     let escapedNew = XMLFormatter.escapingAttribute(newID)
     for valueRange in ranges {
       let rawValue = String(tag[valueRange])
       if XMLFormatter.decodingEntities(rawValue) == oldID {
         tag.replaceSubrange(valueRange, with: escapedNew)
-        return String(written[..<start]) + tag + String(written[written.index(after: close)...])
+        return String(written[..<openTag.lowerBound]) + tag + String(written[openTag.upperBound...])
       }
     }
     return written
@@ -782,14 +802,21 @@ public enum TEIRendition {
       var tag = String(slice)
       let ranges = TEIMarkup.attributeValueRanges(named: "rendition", in: tag)
       guard !ranges.isEmpty else { continue }
+      var tagChanged = false
       for range in ranges.reversed() {
-        let pointers = tag[range].split(whereSeparator: \.isWhitespace).map { pointer -> String in
+        let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+        var attrChanged = false
+        let pointers = decoded.split(whereSeparator: \.isWhitespace).map { pointer -> String in
           guard pointer.hasPrefix("#"), let to = renamed[String(pointer.dropFirst())] else { return String(pointer) }
+          attrChanged = true
           return "#" + to
         }
-        tag.replaceSubrange(range, with: pointers.joined(separator: " "))
+        if attrChanged {
+          tag.replaceSubrange(range, with: XMLFormatter.escapingAttribute(pointers.joined(separator: " ")))
+          tagChanged = true
+        }
       }
-      text.replaceSubrange(tagRange, with: tag)
+      if tagChanged { text.replaceSubrange(tagRange, with: tag) }
     }
     return text
   }
@@ -843,7 +870,8 @@ public enum TEIRendition {
         }
         let tag = String(slice)
         for range in TEIMarkup.attributeValueRanges(named: "rendition", in: tag) {
-          let ids = tag[range].split(whereSeparator: \.isWhitespace).compactMap {
+          let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+          let ids = decoded.split(whereSeparator: \.isWhitespace).compactMap {
             $0.hasPrefix("#") ? String($0.dropFirst()) : nil
           }
           guard let sizeID = ids.first(where: { $0.hasPrefix("size-") }),
@@ -878,15 +906,17 @@ public enum TEIRendition {
   }
 
   static func declarations(in root: TEIMarkup.Element) -> [String: String] {
+    guard !root.exceededNestingLimit else { return [:] }
     var result: [String: String] = [:]
-    var stack: [TEIMarkup.Element] = [root]
-    while let node = stack.popLast() {
-      if node.name == "rendition", ["", "css"].contains(node.attribute("scheme")), !node.attribute("xml:id").isEmpty {
+    var stack: [(node: TEIMarkup.Element, depth: Int)] = [(root, 0)]
+    while let (node, depth) = stack.popLast() {
+      guard !node.exceededNestingLimit, depth <= TEIMarkup.maxNestingDepth else { continue }
+      if node.isTEI, node.name == "rendition", ["", "css"].contains(node.attribute("scheme")), !node.attribute("xml:id").isEmpty {
         let id = node.attribute("xml:id")
         result[id] = id == typeAreaID ? typeAreaTokens(node.textContent) : tokens(node.textContent)
       }
       for case .element(let child) in node.children.reversed() {
-        stack.append(child)
+        stack.append((child, depth + 1))
       }
     }
     return result

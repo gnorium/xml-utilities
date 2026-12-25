@@ -11,19 +11,44 @@
     }
 
     static let teiNamespace = "http://www.tei-c.org/ns/1.0"
+    static let mathMLNamespace = "http://www.w3.org/1998/Math/MathML"
+    static let maxNestingDepth = 512
     static let emptyElements: Set<String> = ["pb", "cb", "lb", "gap", "milestone", "graphic"]
 
+    /// Structural span of a single top-level matched XML element, including
+    /// its opening tag, inner content (nil if self-closing), closing tag (nil
+    /// if self-closing), and the in-scope namespace bindings surrounding it.
+    struct ElementSpan: Sendable, Equatable {
+      let full: Range<String.Index>
+      let openTag: Range<String.Index>
+      let content: Range<String.Index>?
+      let closeTag: Range<String.Index>?
+      let outerBindings: [String: String]
+    }
+
     /// An open ancestor element inherited from outside a page slice, carrying
-    /// XML context (`xml:lang`, `xml:space`, and `<note type>` for furniture
-    /// classification) without altering the slice's editable markup offsets.
+    /// XML context (`xml:lang`, `xml:space`, namespace bindings, and
+    /// `<note type>` for furniture classification) without altering the slice's
+    /// editable markup offsets.
     struct Ancestor: Sendable, Equatable {
       let name: String
+      let rawName: String
+      let namespaceURI: String?
+      let isTEI: Bool
+      let bindings: [String: String]
       let language: String?
       let space: String?
       let type: String?
 
-      init(name: String, language: String? = nil, space: String? = nil, type: String? = nil) {
+      init(
+        name: String, rawName: String? = nil, namespaceURI: String? = nil, isTEI: Bool = true,
+        bindings: [String: String] = [:], language: String? = nil, space: String? = nil, type: String? = nil
+      ) {
         self.name = name
+        self.rawName = rawName ?? name
+        self.namespaceURI = namespaceURI
+        self.isTEI = isTEI
+        self.bindings = bindings
         self.language = language
         self.space = space
         self.type = type
@@ -38,30 +63,44 @@
         let localName: String
         let prefix: String?
         let bindings: [String: String]
+        let namespaceURI: String?
+        let isTEI: Bool
         let language: String?
         let space: String?
         let type: String?
       }
 
+      private let initialBindings: [String: String]
       private(set) var frames: [Frame] = []
 
-      func resolve(prefix: String?) -> String? {
+      init(initialBindings: [String: String] = [:]) {
+        self.initialBindings = initialBindings
+      }
+
+      func resolve(prefix: String?, ownBindings: [String: String] = [:]) -> String? {
         let key = prefix ?? ""
+        if let own = ownBindings[key] { return own }
         for frame in frames.reversed() {
           if let uri = frame.bindings[key] { return uri }
         }
-        return nil
+        return initialBindings[key]
       }
 
       func isTEI(prefix: String?, ownBindings: [String: String] = [:]) -> Bool {
-        let key = prefix ?? ""
-        if let own = ownBindings[key] {
-          return own == TEIMarkup.teiNamespace
-        }
-        if let bound = resolve(prefix: prefix) {
+        if let bound = resolve(prefix: prefix, ownBindings: ownBindings) {
           return bound == TEIMarkup.teiNamespace
         }
         return prefix == nil || prefix == "tei"
+      }
+
+      var activeBindings: [String: String] {
+        var result = initialBindings
+        for frame in frames where !frame.bindings.isEmpty {
+          for (key, value) in frame.bindings {
+            result[key] = value
+          }
+        }
+        return result
       }
 
       static func namespaceBindings(in attrs: [String: String]) -> [String: String] {
@@ -98,6 +137,16 @@
         return false
       }
 
+      mutating func pushFrame(_ frame: Frame) {
+        frames.append(frame)
+      }
+
+      mutating func truncate(to count: Int) {
+        if count < frames.count {
+          frames.removeSubrange(count...)
+        }
+      }
+
       mutating func push(
         rawName: String, localName: String, prefix: String?, token: Substring,
         parsedAttributes: [String: String]? = nil
@@ -111,23 +160,28 @@
           attrs = nil
         }
         let bindings = attrs.map(Self.namespaceBindings) ?? [:]
+        let uri = resolve(prefix: prefix, ownBindings: bindings)
+        let tei = isTEI(prefix: prefix, ownBindings: bindings)
         frames.append(
           Frame(
             rawName: rawName, localName: localName, prefix: prefix, bindings: bindings,
+            namespaceURI: uri, isTEI: tei,
             language: attrs?["xml:lang"], space: attrs?["xml:space"],
-            type: localName == "note" ? attrs?["type"] : nil))
+            type: (tei && localName == "note") ? attrs?["type"] : nil))
       }
 
       mutating func pop(rawName: String, localName: String) {
         if let idx = frames.lastIndex(where: { $0.rawName == rawName }) {
           frames.removeSubrange(idx...)
-        } else if let idx = frames.lastIndex(where: { $0.localName == localName }) {
-          frames.removeSubrange(idx...)
         }
       }
 
       var ancestors: [Ancestor] {
-        frames.map { Ancestor(name: $0.localName, language: $0.language, space: $0.space, type: $0.type) }
+        frames.map {
+          Ancestor(
+            name: $0.localName, rawName: $0.rawName, namespaceURI: $0.namespaceURI, isTEI: $0.isTEI,
+            bindings: $0.bindings, language: $0.language, space: $0.space, type: $0.type)
+        }
       }
 
       var isPreservingSpace: Bool {
@@ -143,11 +197,16 @@
 
     final class Element {
       let name: String
+      let rawName: String
+      let namespaceURI: String?
+      let isTEI: Bool
       let attributes: [String: String]
       /// True for synthetic ancestor wrappers seeded from outside a page slice.
       let isSynthetic: Bool
       /// True when a closing tag inside the fragment explicitly closed this element.
       var closedInFragment = false
+      /// True when parsing aborted because element nesting exceeded `maxNestingDepth`.
+      var exceededNestingLimit = false
       var children: [Node] = []
       /// Where each text child starts in the page's projection
       /// (`TEIProjection`), by its index among the children, and whether the
@@ -158,8 +217,18 @@
       /// Counted characters synthesized by the projection, such as a gap.
       var projectedSynthetic: Range<Int>?
 
-      init(name: String, attributes: [String: String] = [:], isSynthetic: Bool = false) {
+      var isMathML: Bool {
+        namespaceURI == TEIMarkup.mathMLNamespace || isTEI
+      }
+
+      init(
+        name: String, rawName: String? = nil, namespaceURI: String? = nil, isTEI: Bool = true,
+        attributes: [String: String] = [:], isSynthetic: Bool = false
+      ) {
         self.name = name
+        self.rawName = rawName ?? name
+        self.namespaceURI = namespaceURI
+        self.isTEI = isTEI
         self.attributes = attributes
         self.isSynthetic = isSynthetic
       }
@@ -167,12 +236,25 @@
       func attribute(_ name: String) -> String { attributes[name] ?? "" }
 
       var textContent: String {
-        children.map { node in
+        guard !exceededNestingLimit else { return "" }
+        var out = ""
+        var stack: [(node: Node, depth: Int)] = []
+        stack.reserveCapacity(children.count)
+        for child in children.reversed() {
+          stack.append((child, 1))
+        }
+        while let (node, depth) = stack.popLast() {
           switch node {
-          case .text(let text): return text
-          case .element(let child): return child.textContent
+          case .text(let text):
+            out += text
+          case .element(let child):
+            guard !child.exceededNestingLimit, depth <= TEIMarkup.maxNestingDepth else { continue }
+            for grand in child.children.reversed() {
+              stack.append((grand, depth + 1))
+            }
           }
-        }.joined()
+        }
+        return out
       }
 
       var elements: [Element] {
@@ -489,7 +571,8 @@
           }
           let parsedAttrs = NamespaceStack.hasXMLAttribute(in: token) ? attributes(in: token) : nil
           let ownBindings = parsedAttrs.map(NamespaceStack.namespaceBindings) ?? [:]
-          let nameMatches = matches(info.name) && (!teiOnly || ns.isTEI(prefix: info.prefix, ownBindings: ownBindings))
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          let nameMatches = matches(info.name) && (!teiOnly || isTEI)
           if nameMatches {
             if info.isSelfClosing {
               return (range.upperBound..<range.upperBound, true, ns)
@@ -502,7 +585,7 @@
             depth = 1
             continue
           }
-          if !info.isSelfClosing && !emptyElements.contains(info.name) {
+          if !info.isSelfClosing && !(isTEI && emptyElements.contains(info.name)) {
             ns.push(
               rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
               parsedAttributes: parsedAttrs)
@@ -520,12 +603,11 @@
           } else {
             let parsedAttrs = NamespaceStack.hasXMLAttribute(in: token) ? attributes(in: token) : nil
             let ownBindings = parsedAttrs.map(NamespaceStack.namespaceBindings) ?? [:]
-            if !info.isSelfClosing && matches(info.name)
-              && (!teiOnly || ns.isTEI(prefix: info.prefix, ownBindings: ownBindings))
-            {
+            let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+            if !info.isSelfClosing && matches(info.name) && (!teiOnly || isTEI) {
               depth += 1
             }
-            if !info.isSelfClosing && !emptyElements.contains(info.name) {
+            if !info.isSelfClosing && !(isTEI && emptyElements.contains(info.name)) {
               ns.push(
                 rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
                 parsedAttributes: parsedAttrs)
@@ -539,34 +621,41 @@
       return nil
     }
 
-    /// Returns the full outer ranges (`<name ...>...</name>` or `<name .../>`) of
-    /// every top-level matching element in `markup`, ignoring comments/CDATA/PIs.
-    static func elementFullRanges(
-      named targetName: String, in markup: String, caseInsensitive: Bool = false, teiOnly: Bool = false
-    ) -> [Range<String.Index>] {
+    /// Returns the structural spans (`openTag`, `content`, `closeTag`, `full`,
+    /// and outer namespace bindings) of every top-level matching element in
+    /// `markup`, ignoring comments, CDATA, PIs, and declarations.
+    static func elementSpans(
+      named targetName: String, in markup: String, caseInsensitive: Bool = false, teiOnly: Bool = true,
+      initialBindings: [String: String] = [:]
+    ) -> [ElementSpan] {
       let targetLower = caseInsensitive ? targetName.lowercased() : targetName
       func matches(_ name: String) -> Bool {
         caseInsensitive ? name.lowercased() == targetLower : name == targetName
       }
-      var ns = NamespaceStack()
-      var result: [Range<String.Index>] = []
-      var openStart: String.Index?
+      var ns = NamespaceStack(initialBindings: initialBindings)
+      var result: [ElementSpan] = []
+      var openTag: Range<String.Index>?
+      var openOuterBindings: [String: String] = [:]
       var depth = 0
       for range in tagRanges(in: markup) {
         let token = markup[range]
         guard let info = tagInfo(of: token) else { continue }
-        if openStart == nil {
+        if openTag == nil {
           if info.isClosing {
             ns.pop(rawName: info.rawName, localName: info.name)
             continue
           }
-          let parsedAttrs = (teiOnly && NamespaceStack.hasXMLAttribute(in: token)) ? attributes(in: token) : nil
+          let parsedAttrs = NamespaceStack.hasXMLAttribute(in: token) ? attributes(in: token) : nil
           let ownBindings = parsedAttrs.map(NamespaceStack.namespaceBindings) ?? [:]
-          if matches(info.name) && (!teiOnly || ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)) {
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          if matches(info.name) && (!teiOnly || isTEI) {
+            let outer = ns.activeBindings
             if info.isSelfClosing {
-              result.append(range)
+              result.append(
+                ElementSpan(full: range, openTag: range, content: nil, closeTag: nil, outerBindings: outer))
             } else {
-              openStart = range.lowerBound
+              openTag = range
+              openOuterBindings = outer
               depth = 1
               ns.push(
                 rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
@@ -574,7 +663,7 @@
             }
             continue
           }
-          if !info.isSelfClosing && !emptyElements.contains(info.name) {
+          if !info.isSelfClosing && !(isTEI && emptyElements.contains(info.name)) {
             ns.push(
               rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
               parsedAttributes: parsedAttrs)
@@ -584,20 +673,26 @@
           ns.pop(rawName: info.rawName, localName: info.name)
           if isMatchingClose {
             depth -= 1
-            if depth == 0, let start = openStart {
-              result.append(start..<range.upperBound)
-              openStart = nil
+            if depth == 0, let opened = openTag {
+              result.append(
+                ElementSpan(
+                  full: opened.lowerBound..<range.upperBound,
+                  openTag: opened,
+                  content: opened.upperBound..<range.lowerBound,
+                  closeTag: range,
+                  outerBindings: openOuterBindings))
+              openTag = nil
+              openOuterBindings = [:]
             }
           }
         } else {
-          let parsedAttrs = (teiOnly && NamespaceStack.hasXMLAttribute(in: token)) ? attributes(in: token) : nil
+          let parsedAttrs = NamespaceStack.hasXMLAttribute(in: token) ? attributes(in: token) : nil
           let ownBindings = parsedAttrs.map(NamespaceStack.namespaceBindings) ?? [:]
-          if !info.isSelfClosing && matches(info.name)
-            && (!teiOnly || ns.isTEI(prefix: info.prefix, ownBindings: ownBindings))
-          {
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          if !info.isSelfClosing && matches(info.name) && (!teiOnly || isTEI) {
             depth += 1
           }
-          if !info.isSelfClosing && !emptyElements.contains(info.name) {
+          if !info.isSelfClosing && !(isTEI && emptyElements.contains(info.name)) {
             ns.push(
               rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
               parsedAttributes: parsedAttrs)
@@ -605,6 +700,14 @@
         }
       }
       return result
+    }
+
+    /// Returns the full outer ranges (`<name ...>...</name>` or `<name .../>`) of
+    /// every top-level matching element in `markup`, ignoring comments/CDATA/PIs.
+    static func elementFullRanges(
+      named targetName: String, in markup: String, caseInsensitive: Bool = false, teiOnly: Bool = false
+    ) -> [Range<String.Index>] {
+      elementSpans(named: targetName, in: markup, caseInsensitive: caseInsensitive, teiOnly: teiOnly).map(\.full)
     }
 
     /// Ranges of every comment, CDATA section, and XML tag in `markup`,
@@ -780,17 +883,38 @@
     /// inherited XML context (`xml:lang`, `xml:space`, `<note type>`) are
     /// seeded onto the open stack so closing tags inside `markup` naturally
     /// terminate inherited scopes.
-    static func document(_ markup: String, ancestors: [Ancestor] = []) -> Element {
+    static func document(
+      _ markup: String, ancestors: [Ancestor] = [], initialBindings: [String: String] = [:]
+    ) -> Element {
       let root = Element(name: "root")
       var stack = [root]
+      var ns = NamespaceStack(initialBindings: initialBindings)
       for ancestor in ancestors {
+        if stack.count - 1 >= Self.maxNestingDepth {
+          root.exceededNestingLimit = true
+          root.children = []
+          return root
+        }
         var attrs: [String: String] = [:]
         if let language = ancestor.language { attrs["xml:lang"] = language }
         if let space = ancestor.space { attrs["xml:space"] = space }
         if let type = ancestor.type { attrs["type"] = type }
-        let wrapper = Element(name: ancestor.name, attributes: attrs, isSynthetic: true)
+        let wrapper = Element(
+          name: ancestor.name, rawName: ancestor.rawName, namespaceURI: ancestor.namespaceURI,
+          isTEI: ancestor.isTEI, attributes: attrs, isSynthetic: true)
         stack.last?.children.append(.element(wrapper))
         stack.append(wrapper)
+        let prefix: String?
+        if let colon = ancestor.rawName.firstIndex(of: ":") {
+          prefix = String(ancestor.rawName[..<colon])
+        } else {
+          prefix = nil
+        }
+        ns.pushFrame(
+          NamespaceStack.Frame(
+            rawName: ancestor.rawName, localName: ancestor.name, prefix: prefix,
+            bindings: ancestor.bindings, namespaceURI: ancestor.namespaceURI, isTEI: ancestor.isTEI,
+            language: ancestor.language, space: ancestor.space, type: ancestor.type))
       }
       let emptyElements = Self.emptyElements
       let utf8 = markup.utf8
@@ -940,21 +1064,50 @@
         }
         guard nameStart < nameEnd else { continue }
         let qualifiedName = markup[nameStart..<nameEnd]
-        let name = String(qualifiedName.split(separator: ":").last ?? qualifiedName)
+        let rawName = String(qualifiedName)
+        let prefix: String?
+        let name: String
+        if let colon = qualifiedName.firstIndex(of: ":") {
+          let p = qualifiedName[..<colon]
+          let l = qualifiedName[qualifiedName.index(after: colon)...]
+          guard !p.isEmpty, !l.isEmpty, !l.contains(":") else { continue }
+          prefix = String(p)
+          name = String(l)
+        } else {
+          prefix = nil
+          name = rawName
+        }
         guard !name.isEmpty else { continue }
         if closing {
-          if let index = stack.lastIndex(where: { $0.name == name }), index > 0 {
+          if let index = stack.lastIndex(where: { $0.rawName == rawName }), index > 0 {
             stack[index].closedInFragment = true
             stack.removeSubrange(index...)
+            ns.truncate(to: index - 1)
           }
           continue
+        }
+        if stack.count - 1 >= Self.maxNestingDepth {
+          root.exceededNestingLimit = true
+          root.children = []
+          return root
         }
         let selfClosing = utf8[utf8.index(before: tagEnd)] == 0x2F
         let attrEnd = selfClosing ? utf8.index(before: tagEnd) : tagEnd
         let attrs = nameEnd < attrEnd ? attributes(in: markup[nameEnd..<attrEnd]) : [:]
-        let element = Element(name: name, attributes: attrs)
+        let ownBindings = NamespaceStack.namespaceBindings(in: attrs)
+        let uri = ns.resolve(prefix: prefix, ownBindings: ownBindings)
+        let isTEI = ns.isTEI(prefix: prefix, ownBindings: ownBindings)
+        let element = Element(
+          name: name, rawName: rawName, namespaceURI: uri, isTEI: isTEI, attributes: attrs)
         stack.last?.children.append(.element(element))
-        if !selfClosing && !emptyElements.contains(name) { stack.append(element) }
+        if !selfClosing && !(isTEI && emptyElements.contains(name)) {
+          stack.append(element)
+          ns.pushFrame(
+            NamespaceStack.Frame(
+              rawName: rawName, localName: name, prefix: prefix, bindings: ownBindings,
+              namespaceURI: uri, isTEI: isTEI, language: attrs["xml:lang"], space: attrs["xml:space"],
+              type: (isTEI && name == "note") ? attrs["type"] : nil))
+        }
       }
       return root
     }
