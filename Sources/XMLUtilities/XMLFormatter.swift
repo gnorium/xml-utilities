@@ -92,54 +92,105 @@
     }
 
     /// The five XML named entities plus numeric character references (`&#DDD;`
-    /// and `&#xHHH;`), decoded in a single pass so `&amp;lt;` becomes `&lt;`.
+    /// and `&#xHHH;`), decoded in a single UTF-8 byte pass so `&amp;lt;` becomes
+    /// `&lt;`, combining marks following `;` (e.g. `&#101;\u{0301}`) never fuse
+    /// with the terminator, and arbitrarily zero-padded numeric references
+    /// decode without artificial length cutoffs.
     public static func decodingEntities(_ text: String) -> String {
       guard text.utf8.contains(0x26) else { return text }
-      var out = ""
-      out.reserveCapacity(text.count)
-      var i = text.startIndex
-      while i < text.endIndex {
-        if text[i] != "&" {
+      let bytes = Array(text.utf8)
+      let count = bytes.count
+      var out: [UInt8] = []
+      out.reserveCapacity(count)
+      var i = 0
+      while i < count {
+        if bytes[i] != 0x26 {
           let start = i
-          while i < text.endIndex && text[i] != "&" { text.formIndex(after: &i) }
-          out.append(contentsOf: text[start..<i])
+          while i < count && bytes[i] != 0x26 { i += 1 }
+          out.append(contentsOf: bytes[start..<i])
           continue
         }
-        let afterAmp = text.index(after: i)
-        if let semi = text[afterAmp...].prefix(12).firstIndex(of: ";") {
-          let entity = text[afterAmp..<semi]
-          let decoded: String?
-          switch entity {
-          case "lt": decoded = "<"
-          case "gt": decoded = ">"
-          case "quot": decoded = "\""
-          case "apos": decoded = "'"
-          case "amp": decoded = "&"
-          default:
-            if entity.hasPrefix("#x") || entity.hasPrefix("#X"),
-              let code = UInt32(entity.dropFirst(2), radix: 16),
-              let scalar = UnicodeScalar(code)
-            {
-              decoded = String(scalar)
-            } else if entity.hasPrefix("#"),
-              let code = UInt32(entity.dropFirst(), radix: 10),
-              let scalar = UnicodeScalar(code)
-            {
-              decoded = String(scalar)
+        let entityStart = i + 1
+        if entityStart < count && bytes[entityStart] == 0x23 {  // '#'
+          var p = entityStart + 1
+          let isHex = p < count && (bytes[p] == 0x78 || bytes[p] == 0x58)  // 'x' or 'X'
+          if isHex { p += 1 }
+          let radix: UInt32 = isHex ? 16 : 10
+          var code: UInt32 = 0
+          var overflow = false
+          var digitCount = 0
+          while p < count {
+            let b = bytes[p]
+            let digit: UInt32
+            if b >= 0x30 && b <= 0x39 {
+              digit = UInt32(b - 0x30)
+            } else if isHex && b >= 0x41 && b <= 0x46 {
+              digit = UInt32(b - 0x41 + 10)
+            } else if isHex && b >= 0x61 && b <= 0x66 {
+              digit = UInt32(b - 0x61 + 10)
             } else {
-              decoded = nil
+              break
             }
+            digitCount += 1
+            if !overflow {
+              let candidate = code * radix + digit
+              if candidate > 0x10FFFF {
+                overflow = true
+              } else {
+                code = candidate
+              }
+            }
+            p += 1
           }
-          if let decoded {
-            out.append(decoded)
-            i = text.index(after: semi)
+          if digitCount > 0 && !overflow && p < count && bytes[p] == 0x3B,  // ';'
+            let scalar = UnicodeScalar(code)
+          {
+            out.append(contentsOf: scalar.utf8)
+            i = p + 1
             continue
           }
+        } else {
+          // Predefined XML entities are at most 4 ASCII bytes ("quot"/"apos").
+          let maxEnd = min(count, entityStart + 5)
+          var semi = entityStart
+          while semi < maxEnd && bytes[semi] != 0x3B { semi += 1 }
+          if semi < maxEnd && bytes[semi] == 0x3B {
+            let len = semi - entityStart
+            var decoded: UInt8?
+            if len == 2 {
+              if bytes[entityStart] == 0x6C && bytes[entityStart + 1] == 0x74 {
+                decoded = 0x3C  // lt -> '<'
+              } else if bytes[entityStart] == 0x67 && bytes[entityStart + 1] == 0x74 {
+                decoded = 0x3E  // gt -> '>'
+              }
+            } else if len == 3 {
+              if bytes[entityStart] == 0x61 && bytes[entityStart + 1] == 0x6D
+                && bytes[entityStart + 2] == 0x70
+              {
+                decoded = 0x26  // amp -> '&'
+              }
+            } else if len == 4 {
+              if bytes[entityStart] == 0x71 && bytes[entityStart + 1] == 0x75
+                && bytes[entityStart + 2] == 0x6F && bytes[entityStart + 3] == 0x74
+              {
+                decoded = 0x22  // quot -> '"'
+              } else if bytes[entityStart] == 0x61 && bytes[entityStart + 1] == 0x70
+                && bytes[entityStart + 2] == 0x6F && bytes[entityStart + 3] == 0x73
+              {
+                decoded = 0x27  // apos -> '\''
+              }
+            }
+            if let decoded {
+              out.append(decoded)
+              i = semi + 1
+              continue
+            }
+          }
         }
-        out.append("&")
-        i = afterAmp
+        out.append(0x26)
+        i = entityStart
       }
-      return out
+      return String(decoding: out, as: UTF8.self)
     }
 
     /// Text made safe to stand in an attribute value: the five XML entities,

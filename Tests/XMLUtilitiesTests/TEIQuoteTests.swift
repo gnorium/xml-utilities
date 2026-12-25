@@ -114,6 +114,23 @@ final class TEIQuoteTests: XCTestCase {
     XCTAssertNil(TEIRenderer.excerpt(of: document, around: "https://example.org/iiif/nowhere"))
   }
 
+  /// Negative or extreme `radius` values clamp safely instead of indexing
+  /// past page bounds or overflowing arithmetic.
+  func testExcerptGuardsNegativeAndExtremeRadius() throws {
+    for (frame, expectedLabel) in [
+      ("https://example.org/iiif/p0", "1"),
+      ("https://example.org/iiif/p1", "2"),
+      ("https://example.org/iiif/p3", "4"),
+    ] {
+      let neg = try XCTUnwrap(TEIRenderer.excerpt(of: document, around: frame, radius: -1))
+      XCTAssertEqual(TEIRenderer.pages(in: neg).map(\.label), [expectedLabel])
+      let minVal = try XCTUnwrap(TEIRenderer.excerpt(of: document, around: frame, radius: Int.min))
+      XCTAssertEqual(TEIRenderer.pages(in: minVal).map(\.label), [expectedLabel])
+    }
+    let all = try XCTUnwrap(TEIRenderer.excerpt(of: document, around: "https://example.org/iiif/p1", radius: Int.max))
+    XCTAssertEqual(TEIRenderer.pages(in: all).map(\.label), ["1", "2", "3", "4"])
+  }
+
   /// A page's words as an anchor counts them: by line and place in the
   /// line, the supplied word left out, the word broken over the page break
   /// its part here and none of the next page's.
@@ -475,7 +492,7 @@ final class TEIQuoteTests: XCTestCase {
     let doc = """
       <TEI><text><body>\
       <pb n="1" facs="https://example.org/iiif/b0/full/1300,/0/default.jpg"/>\
-      <p><w part="I">ser</w><note>gloss</note><lb break="no"/><w part="F">uants</w> <w part="I">king</w></p>\
+      <p><w part="I">ser</w><note><w>gloss</w></note><lb break="no"/><w part="F">uants</w> <w part="I">king</w></p>\
       <pb n="2" facs="https://example.org/iiif/b1/full/1300,/0/default.jpg"/>\
       <fw type="header"><w>HAMLET</w></fw>\
       <p><w part="F">dom</w> <w>here</w></p>\

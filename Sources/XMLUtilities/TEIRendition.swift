@@ -728,9 +728,14 @@ public enum TEIRendition {
       let stem = kind.isEmpty ? id + "-" : kind
       var number = 1
       if !kind.isEmpty {
-        number = (taken.compactMap { $0.hasPrefix(kind) && isStep($0) ? Int($0.dropFirst(kind.count)) : nil }.max() ?? 0) + 1
+        let highest = taken.compactMap {
+          $0.hasPrefix(kind) && isStep($0) ? Int($0.dropFirst(kind.count)) : nil
+        }.max() ?? 0
+        number = highest < Int.max ? highest + 1 : 1
       }
-      while taken.contains(stem + String(number)) { number += 1 }
+      while taken.contains(stem + String(number)) {
+        number = number < Int.max ? number + 1 : 1
+      }
       let fresh = stem + String(number)
       taken.insert(fresh)
       renamed[id] = fresh

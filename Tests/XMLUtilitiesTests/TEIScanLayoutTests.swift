@@ -132,4 +132,50 @@ final class TEIScanLayoutTests: XCTestCase {
     let page = try XCTUnwrap(TEIRenderer.pages(in: Self.document(layout: "")).first)
     XCTAssertEqual(TEIRendition.bodyLeading(in: page.renditions), 1.569)
   }
+
+  /// Extreme finite coordinates (e.g. `1e20` on a `0..1000` surface) or
+  /// out-of-surface box regions are rejected rather than yielding unbounded
+  /// percentages that could trap downstream integer conversions.
+  func testExtremeFiniteCoordinatesAreRejected() {
+    let xml = #"""
+      <TEI><facsimile>
+        <surface n="1" ulx="0" uly="0" lrx="1000" lry="1000">
+          <graphic url="\#(Self.service)/full/max/0/default.jpg" width="1e20px" height="3000px"/>
+          <zone xml:id="huge" ulx="0" uly="0" lrx="1e20" lry="1000"/>
+          <zone xml:id="oob" ulx="-50" uly="0" lrx="1200" lry="1000"/>
+          <zone xml:id="ok" ulx="100" uly="200" lrx="400" lry="600"/>
+          <zone xml:id="tb-huge" type="textblock" points="0,0 1e20,0 1e20,1000 0,1000" style="font-size:40px"/>
+        </surface>
+        <surface n="2" ulx="0" uly="0" lrx="1e-10" lry="1e-10">
+          <zone xml:id="tiny-surface" ulx="0" uly="0" lrx="1e-11" lry="1e-11"/>
+        </surface>
+      </facsimile><text><body><pb n="1" facs="\#(Self.service)/full/max/0/default.jpg"/><p>A</p></body></text></TEI>
+      """#
+    let zones = TEIFacsimile.zones(in: xml)
+    XCTAssertEqual(Set(zones.keys), ["ok"])
+    XCTAssertTrue(TEIFacsimile.textBlocks(in: xml).isEmpty)
+
+    // Direct Swift construction with extreme finite coordinates produces (0, 0, 0, 0).
+    let extremeZone = TEIZone(id: "huge", ulx: 0, uly: 0, lrx: 1e20, lry: 1000)
+    let pct = extremeZone.percent
+    XCTAssertEqual(pct.x, 0)
+    XCTAssertEqual(pct.y, 0)
+    XCTAssertEqual(pct.width, 0)
+    XCTAssertEqual(pct.height, 0)
+    XCTAssertEqual(
+      TEIRenderer.regionURL(ofFacsimile: "\(Self.service)/full/max/0/default.jpg", zone: extremeZone),
+      "\(Self.service)/pct:0,0,0,0/!600,600/0/default.jpg")
+
+    let tinySpanZone = TEIZone(
+      id: "tiny", ulx: 0, uly: 0, lrx: 1000, lry: 1000,
+      surfaceULX: 0, surfaceULY: 0, surfaceLRX: 1e-10, surfaceLRY: 1000)
+    XCTAssertEqual(tinySpanZone.percent.width, 0)
+
+    let extremeBlock = TEITextBlock(
+      id: "tb", points: [0, 0, 1e20, 0, 1e20, 1000, 0, 1000],
+      frameWidth: 2000, frameHeight: 3000, body: 40)
+    XCTAssertTrue(extremeBlock.fractions.isEmpty)
+    XCTAssertNil(extremeBlock.size)
+    XCTAssertNil(extremeBlock.typeArea)
+  }
 }

@@ -445,12 +445,12 @@
   /// A line or structured block of a transcription, carrying what the markup said it was. Line
   /// breaks are kept because they are evidence—a diplomatic transcript says
   /// where the compositor broke the line.
-  public struct TEILine: Sendable {
+  public struct TEILine: Sendable, Equatable {
     /// `mark` is a page turn inside the image: a source that photographs
     /// openings puts two sides of the book on one facsimile. `forme` is the
     /// work's own apparatus—running head, catchword, signature, printed page
     /// number—which the page carries but the text does not.
-    public enum Kind: Sendable {
+    public enum Kind: Sendable, Equatable {
       case text, heading, speaker, stage, mark
       /// Forme work, by the job it does on the page. A catchword sits at the
       /// foot under the last line and repeats the next page's first word; a
@@ -605,8 +605,8 @@
     public internal(set) var breaksReflow = false
 
     /// A stretch of one line set one way.
-    public struct Run: Sendable {
-      public enum Kind: Sendable {
+    public struct Run: Sendable, Equatable {
+      public enum Kind: Sendable, Equatable {
         case text
         /// A formula, as the page keeps it: Presentation MathML. The run's
         /// text is the symbols it prints, run together.
@@ -705,8 +705,8 @@
   /// `formulas.py`): Presentation MathML, drawn as MathML Core, each symbol it
   /// prints a word of the page (`TEIProjection.symbols`), and the TeX it was
   /// written in beside it, never drawn.
-  public struct TEIMath: Sendable {
-    public enum Node: Sendable {
+  public struct TEIMath: Sendable, Equatable {
+    public enum Node: Sendable, Equatable {
       /// A MathML element, its presentation attributes as written
       /// (`TEIMath.attributes`), and its children. An element outside
       /// MathML Core is read as an `mrow`.
@@ -718,6 +718,21 @@
       /// MathML's `<semantics>` (gnorium-python recognition `formulas.py`).
       /// Nothing was read there; no word.
       case gap(reason: String)
+
+      public static func == (lhs: Node, rhs: Node) -> Bool {
+        switch (lhs, rhs) {
+        case (.element(let ln, let la, let lc), .element(let rn, let ra, let rc)):
+          return ln == rn && lc == rc && la.count == ra.count
+            && zip(la, ra).allSatisfy { $0.name == $1.name && $0.value == $1.value }
+        case (.token(let ln, let la, let lr), .token(let rn, let ra, let rr)):
+          return ln == rn && lr == rr && la.count == ra.count
+            && zip(la, ra).allSatisfy { $0.name == $1.name && $0.value == $1.value }
+        case (.gap(let l), .gap(let r)):
+          return l == r
+        default:
+          return false
+        }
+      }
 
       /// Its tokens' runs, in reading order.
       public var runs: [TEILine.Run] {
@@ -792,15 +807,15 @@
     ]
   }
 
-  public struct TEITable: Sendable {
-    public struct Cell: Sendable {
+  public struct TEITable: Sendable, Equatable {
+    public struct Cell: Sendable, Equatable {
       public let lines: [TEILine]
       public let isLabel: Bool
       public let rows: Int
       public let columns: Int
     }
 
-    public struct Row: Sendable {
+    public struct Row: Sendable, Equatable {
       public let cells: [Cell]
     }
 

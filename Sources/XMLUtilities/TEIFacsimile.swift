@@ -45,14 +45,35 @@
 
     /// The region as percentages of its surface: its left and top edge, its
     /// width and height, as a IIIF Image API `pct:` region takes them.
+    /// Returns `(0, 0, 0, 0)` when coordinates or derived percentages are
+    /// non-finite, unbounded, or fall outside the surface.
     public var percent: (x: Double, y: Double, width: Double, height: Double) {
-      let width = surfaceLRX - surfaceULX
-      let height = surfaceLRY - surfaceULY
-      guard width > 0, height > 0 else { return (0, 0, 0, 0) }
-      return (
-        (ulx - surfaceULX) / width * 100, (uly - surfaceULY) / height * 100, (lrx - ulx) / width * 100,
-        (lry - uly) / height * 100
-      )
+      Self.validPercent(
+        ulx: ulx, uly: uly, lrx: lrx, lry: lry,
+        surfaceULX: surfaceULX, surfaceULY: surfaceULY, surfaceLRX: surfaceLRX, surfaceLRY: surfaceLRY)
+        ?? (0, 0, 0, 0)
+    }
+
+    static func validPercent(
+      ulx: Double, uly: Double, lrx: Double, lry: Double,
+      surfaceULX: Double, surfaceULY: Double, surfaceLRX: Double, surfaceLRY: Double
+    ) -> (x: Double, y: Double, width: Double, height: Double)? {
+      guard let width = TEIFacsimile.validSurfaceSpan(surfaceULX, surfaceLRX),
+        let height = TEIFacsimile.validSurfaceSpan(surfaceULY, surfaceLRY),
+        TEIFacsimile.isBoundedCoordinate(ulx), TEIFacsimile.isBoundedCoordinate(uly),
+        TEIFacsimile.isBoundedCoordinate(lrx), TEIFacsimile.isBoundedCoordinate(lry),
+        lrx > ulx, lry > uly,
+        ulx >= surfaceULX, uly >= surfaceULY, lrx <= surfaceLRX, lry <= surfaceLRY
+      else { return nil }
+      let x = (ulx - surfaceULX) / width * 100
+      let y = (uly - surfaceULY) / height * 100
+      let w = (lrx - ulx) / width * 100
+      let h = (lry - uly) / height * 100
+      guard x.isFinite, y.isFinite, w.isFinite, h.isFinite,
+        x >= 0, y >= 0, w > 0, h > 0, w <= 100, h <= 100,
+        x + w <= 100 + 1e-9, y + h <= 100 + 1e-9
+      else { return nil }
+      return (x, y, w, h)
     }
 
     /// Its corners as a zone writes them: "ulx uly lrx lry".
@@ -139,29 +160,40 @@
     }
 
     /// The corners as fractions of the page, x and y in turn: where they
-    /// are on the scan whatever its resolution.
+    /// are on the scan whatever its resolution. Empty when the surface span
+    /// or any point is non-finite or out of bounds.
     public var fractions: [Double] {
-      let width = surfaceLRX - surfaceULX
-      let height = surfaceLRY - surfaceULY
-      return points.enumerated().map { index, value in
-        if index % 2 == 0 {
-          return width > 0 ? (value - surfaceULX) / width : 0
-        }
-        return height > 0 ? (value - surfaceULY) / height : 0
+      guard let width = TEIFacsimile.validSurfaceSpan(surfaceULX, surfaceLRX),
+        let height = TEIFacsimile.validSurfaceSpan(surfaceULY, surfaceLRY)
+      else { return [] }
+      var out: [Double] = []
+      out.reserveCapacity(points.count)
+      for (index, value) in points.enumerated() {
+        guard TEIFacsimile.isBoundedCoordinate(value) else { return [] }
+        let fraction = index % 2 == 0 ? (value - surfaceULX) / width : (value - surfaceULY) / height
+        guard TEIFacsimile.isValidPolygonFraction(fraction) else { return [] }
+        out.append(fraction)
       }
+      return out
     }
 
     /// Its measure and height in the scan's pixels: its top edge's length
-    /// and its left edge's. Nil where the scan's size is not given.
+    /// and its left edge's. Nil where the scan's size is not given or invalid.
     public var size: (measure: Double, height: Double)? {
-      guard frameWidth > 0, frameHeight > 0, points.count == 8 else { return nil }
+      guard TEIFacsimile.isValidDimension(frameWidth), TEIFacsimile.isValidDimension(frameHeight),
+        points.count == 8
+      else { return nil }
       let corners = fractions
+      guard corners.count == 8 else { return nil }
       func length(_ a: Int, _ b: Int) -> Double {
         let dx = (corners[2 * b] - corners[2 * a]) * frameWidth
         let dy = (corners[2 * b + 1] - corners[2 * a + 1]) * frameHeight
         return (dx * dx + dy * dy).squareRoot()
       }
-      return (length(0, 1), length(0, 3))
+      let measure = length(0, 1)
+      let height = length(0, 3)
+      guard measure.isFinite, height.isFinite, measure > 0, height > 0 else { return nil }
+      return (measure, height)
     }
 
     /// The page as its own work type area, in its own type's em (`body`): its
@@ -171,17 +203,26 @@
     /// side (half the scan's width less the measure). Nil where its size or
     /// its type is not given.
     public var typeArea: TEIWorkTypeArea? {
-      guard body > 0, let size else { return nil }
+      guard TEIFacsimile.isValidDimension(body), let size else { return nil }
+      let measure = size.measure / body
+      let height = size.height / body
+      let width = frameWidth / body
+      guard measure.isFinite, height.isFinite, width.isFinite else { return nil }
       if let margins {
+        let head = margins.head / body
+        let foot = margins.foot / body
+        let inner = min(margins.left, margins.right) / body
+        let outer = max(margins.left, margins.right) / body
+        guard head.isFinite, foot.isFinite, inner.isFinite, outer.isFinite else { return nil }
         return TEIWorkTypeArea(
-          body: body, measure: size.measure / body, height: size.height / body, head: margins.head / body,
-          foot: margins.foot / body, inner: min(margins.left, margins.right) / body,
-          outer: max(margins.left, margins.right) / body, width: frameWidth / body)
+          body: body, measure: measure, height: height, head: head,
+          foot: foot, inner: inner, outer: outer, width: width)
       }
       let side = max(0, (paperWidth - size.measure) / 2 / body)
+      guard side.isFinite else { return nil }
       return TEIWorkTypeArea(
-        body: body, measure: size.measure / body, height: size.height / body, head: side, foot: side, inner: side,
-        outer: side, width: frameWidth / body)
+        body: body, measure: measure, height: height, head: side, foot: side, inner: side,
+        outer: side, width: width)
     }
 
     /// The white between its leaf's edges and its main text block on the
@@ -189,11 +230,16 @@
     /// head, foot, left and right margins, each at least 0. Nil where it
     /// keeps no leaf or the scan's size is not given.
     public var margins: (head: Double, foot: Double, left: Double, right: Double)? {
-      guard frameWidth > 0, frameHeight > 0, points.count == 8, let leaf = leafBox else { return nil }
+      guard TEIFacsimile.isValidDimension(frameWidth), TEIFacsimile.isValidDimension(frameHeight),
+        points.count == 8, let leaf = leafBox
+      else { return nil }
       let corners = fractions
+      guard corners.count == 8 else { return nil }
       let xs = stride(from: 0, to: 8, by: 2).map { corners[$0] * frameWidth }
       let ys = stride(from: 1, to: 8, by: 2).map { corners[$0] * frameHeight }
-      guard let left = xs.min(), let right = xs.max(), let top = ys.min(), let bottom = ys.max() else { return nil }
+      guard let left = xs.min(), let right = xs.max(), let top = ys.min(), let bottom = ys.max(),
+        left.isFinite, right.isFinite, top.isFinite, bottom.isFinite
+      else { return nil }
       return (max(0, top - leaf.top), max(0, leaf.bottom - bottom), max(0, left - leaf.left), max(0, leaf.right - right))
     }
 
@@ -267,11 +313,23 @@
     /// The leaf's box on the scan in its pixels (its zone, type="leaf").
     var leafBox: (left: Double, top: Double, right: Double, bottom: Double)? {
       guard let leaf, leaf.right > leaf.left, leaf.bottom > leaf.top,
-        surfaceLRX > surfaceULX, surfaceLRY > surfaceULY
+        TEIFacsimile.isValidDimension(frameWidth), TEIFacsimile.isValidDimension(frameHeight),
+        let width = TEIFacsimile.validSurfaceSpan(surfaceULX, surfaceLRX),
+        let height = TEIFacsimile.validSurfaceSpan(surfaceULY, surfaceLRY)
       else { return nil }
-      func x(_ value: Double) -> Double { (value - surfaceULX) / (surfaceLRX - surfaceULX) * frameWidth }
-      func y(_ value: Double) -> Double { (value - surfaceULY) / (surfaceLRY - surfaceULY) * frameHeight }
-      return (x(leaf.left), y(leaf.top), x(leaf.right), y(leaf.bottom))
+      let fLeft = (leaf.left - surfaceULX) / width
+      let fTop = (leaf.top - surfaceULY) / height
+      let fRight = (leaf.right - surfaceULX) / width
+      let fBottom = (leaf.bottom - surfaceULY) / height
+      guard TEIFacsimile.isValidPolygonFraction(fLeft), TEIFacsimile.isValidPolygonFraction(fTop),
+        TEIFacsimile.isValidPolygonFraction(fRight), TEIFacsimile.isValidPolygonFraction(fBottom)
+      else { return nil }
+      let left = fLeft * frameWidth
+      let top = fTop * frameHeight
+      let right = fRight * frameWidth
+      let bottom = fBottom * frameHeight
+      guard left.isFinite, top.isFinite, right.isFinite, bottom.isFinite else { return nil }
+      return (left, top, right, bottom)
     }
 
     /// The leaf's width on the scan, in its pixels: its zone (`type="leaf"`,
@@ -279,14 +337,30 @@
     /// (`layout`). The whole scan where it keeps none, as the measuring
     /// takes a scan whose leaf it found no edge of (`layout_measure.leaf_box`).
     public var paperWidth: Double {
-      guard let leaf, surfaceLRX > surfaceULX, leaf.right > leaf.left else { return frameWidth }
-      return (leaf.right - leaf.left) / (surfaceLRX - surfaceULX) * frameWidth
+      guard let leaf, let width = TEIFacsimile.validSurfaceSpan(surfaceULX, surfaceLRX),
+        leaf.right > leaf.left, TEIFacsimile.isValidDimension(frameWidth)
+      else { return frameWidth }
+      let fLeft = (leaf.left - surfaceULX) / width
+      let fRight = (leaf.right - surfaceULX) / width
+      guard TEIFacsimile.isValidPolygonFraction(fLeft), TEIFacsimile.isValidPolygonFraction(fRight) else {
+        return frameWidth
+      }
+      let value = (fRight - fLeft) * frameWidth
+      return value.isFinite ? value : frameWidth
     }
 
     /// Fall back independently for each axis when a leaf has no extent.
     public var paperHeight: Double {
-      guard let leaf, surfaceLRY > surfaceULY, leaf.bottom > leaf.top else { return frameHeight }
-      return (leaf.bottom - leaf.top) / (surfaceLRY - surfaceULY) * frameHeight
+      guard let leaf, let height = TEIFacsimile.validSurfaceSpan(surfaceULY, surfaceLRY),
+        leaf.bottom > leaf.top, TEIFacsimile.isValidDimension(frameHeight)
+      else { return frameHeight }
+      let fTop = (leaf.top - surfaceULY) / height
+      let fBottom = (leaf.bottom - surfaceULY) / height
+      guard TEIFacsimile.isValidPolygonFraction(fTop), TEIFacsimile.isValidPolygonFraction(fBottom) else {
+        return frameHeight
+      }
+      let value = (fBottom - fTop) * frameHeight
+      return value.isFinite ? value : frameHeight
     }
 
     var style: String {
@@ -317,8 +391,36 @@
   /// their pages when a page is handed to the recognition or laid into the
   /// document again.
   public enum TEIFacsimile {
+    /// Upper bound on any facsimile coordinate or pixel dimension (1e7 covers
+    /// gigapixel scans while keeping areas, percentages, and rounded ints finite).
+    static let maxCoordinate: Double = 10_000_000
+    /// Lower bound on a surface span so division never overflows to infinity.
+    static let minSpan: Double = 1e-6
+    /// Allowed surface-fraction range for polygon corners (accommodates minor
+    /// deskew overhangs while rejecting wild out-of-surface geometry).
+    static let polygonFractionRange: ClosedRange<Double> = -0.5...1.5
+
+    static func isBoundedCoordinate(_ value: Double) -> Bool {
+      value.isFinite && abs(value) <= maxCoordinate
+    }
+
+    static func isValidDimension(_ value: Double) -> Bool {
+      value.isFinite && value > 0 && value <= maxCoordinate
+    }
+
+    static func validSurfaceSpan(_ low: Double, _ high: Double) -> Double? {
+      guard isBoundedCoordinate(low), isBoundedCoordinate(high) else { return nil }
+      let span = high - low
+      guard span.isFinite, span >= minSpan, span <= maxCoordinate * 2 else { return nil }
+      return span
+    }
+
+    static func isValidPolygonFraction(_ value: Double) -> Bool {
+      value.isFinite && polygonFractionRange.contains(value)
+    }
+
     static func finiteDouble<S: StringProtocol>(_ raw: S) -> Double? {
-      guard let value = Double(raw), value.isFinite else { return nil }
+      guard let value = Double(raw), isBoundedCoordinate(value) else { return nil }
       return value
     }
 
@@ -357,14 +459,18 @@
         guard let surface = root.elements.first(where: { $0.name == "surface" }),
           let left = finiteDouble(surface.attribute("ulx")), let top = finiteDouble(surface.attribute("uly")),
           let right = finiteDouble(surface.attribute("lrx")), let bottom = finiteDouble(surface.attribute("lry")),
-          right > left, bottom > top
+          let surfaceWidth = validSurfaceSpan(left, right),
+          let surfaceHeight = validSurfaceSpan(top, bottom)
         else { continue }
         let surfaceRendition = surface.attribute("rendition")
         if part != .textBlocks {
           for zone in surface.elements where zone.name == "zone" {
             let id = zone.attribute("xml:id")
             guard !id.isEmpty, let ulx = finiteDouble(zone.attribute("ulx")), let uly = finiteDouble(zone.attribute("uly")),
-              let lrx = finiteDouble(zone.attribute("lrx")), let lry = finiteDouble(zone.attribute("lry")), lrx > ulx, lry > uly
+              let lrx = finiteDouble(zone.attribute("lrx")), let lry = finiteDouble(zone.attribute("lry")),
+              TEIZone.validPercent(
+                ulx: ulx, uly: uly, lrx: lrx, lry: lry,
+                surfaceULX: left, surfaceULY: top, surfaceLRX: right, surfaceLRY: bottom) != nil
             else { continue }
             boxes.append(
               TEIZone(
@@ -377,19 +483,29 @@
         let graphic = surface.elements.first { $0.name == "graphic" }
         func pixels(_ name: String) -> Double {
           let text = graphic?.attribute(name) ?? ""
-          return finiteDouble(text.hasSuffix("px") ? String(text.dropLast(2)) : text) ?? 0
+          guard let value = finiteDouble(text.hasSuffix("px") ? String(text.dropLast(2)) : text),
+            isValidDimension(value)
+          else { return 0 }
+          return value
         }
         for zone in surface.elements where zone.name == "zone" && zone.attribute("type") == textBlockType {
-          let points = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
+          let parsed = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
             $0.split(separator: ",").map(finiteDouble)
           }
-          guard points.count == 8, points.allSatisfy({ $0 != nil }) else { continue }
+          guard parsed.count == 8, parsed.allSatisfy({ $0 != nil }) else { continue }
+          let coords = parsed.compactMap { $0 }
+          let validPoints = coords.enumerated().allSatisfy { index, value in
+            let fraction = index % 2 == 0 ? (value - left) / surfaceWidth : (value - top) / surfaceHeight
+            return isValidPolygonFraction(fraction)
+          }
+          guard validPoints else { continue }
           let body = TEIRendition.Setting(TEIRendition.typeAreaTokens(zone.attribute("style"))).length("font-size")
+          let bodyValue = body.flatMap { isValidDimension($0.value) ? $0.value : nil } ?? 0
           blocks.append(
             TEITextBlock(
-              id: zone.attribute("xml:id"), points: points.compactMap { $0 }, surfaceULX: left, surfaceULY: top,
+              id: zone.attribute("xml:id"), points: coords, surfaceULX: left, surfaceULY: top,
               surfaceLRX: right, surfaceLRY: bottom, frameWidth: pixels("width"), frameHeight: pixels("height"),
-              frameURL: graphic?.attribute("url") ?? "", label: surface.attribute("n"), body: body?.value ?? 0,
+              frameURL: graphic?.attribute("url") ?? "", label: surface.attribute("n"), body: bodyValue,
               derived: zone.attribute("subtype") == derivedSubtype, layout: layoutZones(in: written),
               surfaceRendition: surfaceRendition))
         }
@@ -450,29 +566,41 @@
     public static func layout(of block: TEITextBlock) -> [LayoutZone] {
       guard !block.layout.isEmpty else { return [] }
       let root = TEIMarkup.document("<surface>" + block.layout + "</surface>")
-      guard let surface = root.elements.first(where: { $0.name == "surface" }) else { return [] }
-      let width = block.surfaceLRX - block.surfaceULX
-      let height = block.surfaceLRY - block.surfaceULY
-      guard width > 0, height > 0 else { return [] }
+      guard let surface = root.elements.first(where: { $0.name == "surface" }),
+        let width = validSurfaceSpan(block.surfaceULX, block.surfaceLRX),
+        let height = validSurfaceSpan(block.surfaceULY, block.surfaceLRY)
+      else { return [] }
       return surface.elements.compactMap { zone -> LayoutZone? in
         guard zone.name == "zone", layoutTypes.contains(zone.attribute("type")) else { return nil }
         let points = zone.attribute("points").split(whereSeparator: \.isWhitespace).flatMap {
           $0.split(separator: ",").map(finiteDouble)
         }
         guard points.count == 8, points.allSatisfy({ $0 != nil }) else { return nil }
-        func fractions(_ values: [Double]) -> [Double] {
-          values.enumerated().map { index, value in
-            index % 2 == 0 ? (value - block.surfaceULX) / width : (value - block.surfaceULY) / height
+        func fractions(_ values: [Double]) -> [Double]? {
+          var out: [Double] = []
+          out.reserveCapacity(values.count)
+          for (index, value) in values.enumerated() {
+            let fraction = index % 2 == 0 ? (value - block.surfaceULX) / width : (value - block.surfaceULY) / height
+            guard isValidPolygonFraction(fraction) else { return nil }
+            out.append(fraction)
           }
+          return out
         }
+        guard let pointFractions = fractions(points.compactMap { $0 }) else { return nil }
         let path = zone.elements.first { $0.name == "path" && $0.attribute("type") == "baseline" }
         let ends = (path?.attribute("points") ?? "").split(whereSeparator: \.isWhitespace).flatMap {
           $0.split(separator: ",").map(finiteDouble)
         }
+        let baselineFractions: [Double]
+        if ends.count == 4, ends.allSatisfy({ $0 != nil }), let validEnds = fractions(ends.compactMap { $0 }) {
+          baselineFractions = validEnds
+        } else {
+          baselineFractions = []
+        }
         return LayoutZone(
           type: zone.attribute("type"), subtype: zone.attribute("subtype"), id: zone.attribute("xml:id"),
-          fractions: fractions(points.compactMap { $0 }),
-          baseline: ends.count == 4 && ends.allSatisfy({ $0 != nil }) ? fractions(ends.compactMap { $0 }) : [])
+          fractions: pointFractions,
+          baseline: baselineFractions)
       }
     }
 
@@ -611,6 +739,7 @@
       guard !finite.isEmpty else { return 0 }
       let ordered = finite.sorted { $0.value < $1.value }
       let half = ordered.reduce(0) { $0 + $1.weight } / 2
+      guard half.isFinite else { return ordered[ordered.count / 2].value }
       var total = 0.0
       for (index, entry) in ordered.enumerated() {
         total += entry.weight

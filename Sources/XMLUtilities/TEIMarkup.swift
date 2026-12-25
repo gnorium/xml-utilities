@@ -127,8 +127,8 @@
         guard i < end else { break }
         let valueEnd = i
         utf8.formIndex(after: &i)
-        let key = String(tag[keyStart..<keyEnd])
-        values[key] = XMLFormatter.decodingEntities(String(tag[valueStart..<valueEnd]))
+        let key = String(decoding: utf8[keyStart..<keyEnd], as: UTF8.self)
+        values[key] = XMLFormatter.decodingEntities(String(decoding: utf8[valueStart..<valueEnd], as: UTF8.self))
       }
       return values
     }
@@ -587,7 +587,8 @@
         if utf8[i] != 0x3C {
           let textStart = i
           while i < end && utf8[i] != 0x3C { utf8.formIndex(after: &i) }
-          stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(markup[textStart..<i]))))
+          stack.last?.children.append(
+            .text(XMLFormatter.decodingEntities(String(decoding: utf8[textStart..<i], as: UTF8.self))))
           continue
         }
         if hasPrefix(commentOpen, at: i) {
@@ -602,7 +603,7 @@
         if hasPrefix(cdataOpen, at: i) {
           let contentStart = utf8.index(i, offsetBy: 9)
           if let closeAt = find(cdataClose, from: contentStart) {
-            stack.last?.children.append(.text(String(markup[contentStart..<closeAt])))
+            stack.last?.children.append(.text(String(decoding: utf8[contentStart..<closeAt], as: UTF8.self)))
             i = utf8.index(closeAt, offsetBy: 3)
             continue
           }
@@ -630,7 +631,7 @@
         }
         if i == end { break }
         guard let finalClose = lastClose, i < finalClose else {
-          stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(markup[i..<end]))))
+          stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(decoding: utf8[i..<end], as: UTF8.self))))
           i = end
           break
         }
@@ -660,7 +661,8 @@
         }
         guard closed else {
           if hitBareOpen {
-            stack.last?.children.append(.text(XMLFormatter.decodingEntities(String(markup[tagStart..<cursor]))))
+            stack.last?.children.append(
+              .text(XMLFormatter.decodingEntities(String(decoding: utf8[tagStart..<cursor], as: UTF8.self))))
             i = cursor
           } else {
             stack.last?.children.append(.text("<"))

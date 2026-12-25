@@ -319,4 +319,30 @@ final class XMLFormatterTests: XCTestCase {
       assertSameReading("<p><hi>be</hi><lb \(attribute)/><hi>fore</hi></p>")
     }
   }
+
+  /// Entity scanning operates on UTF-8 bytes so a combining mark immediately
+  /// following `;` (e.g. `&#101;\u{0301}`) cannot fuse with the semicolon into
+  /// a single `Character`, and arbitrarily zero-padded numeric references
+  /// decode without a fixed-length cutoff while rejecting overflowing codes.
+  func testDecodingEntitiesWithCombiningMarksAndZeroPaddedNumericRefs() {
+    let combiningDecimal = XMLFormatter.decodingEntities("&#101;\u{0301}")
+    XCTAssertEqual(Array(combiningDecimal.utf8), Array("e\u{0301}".utf8))
+
+    let combiningHex = XMLFormatter.decodingEntities("&#x65;\u{0301}")
+    XCTAssertEqual(Array(combiningHex.utf8), Array("e\u{0301}".utf8))
+
+    let combiningNamed = XMLFormatter.decodingEntities("&lt;\u{0301}")
+    XCTAssertEqual(Array(combiningNamed.utf8), Array("<\u{0301}".utf8))
+
+    XCTAssertEqual(XMLFormatter.decodingEntities("&#0000000000101;"), "e")
+    XCTAssertEqual(XMLFormatter.decodingEntities("&#x00000000000065;"), "e")
+    XCTAssertEqual(XMLFormatter.decodingEntities("&#99999999999999999999999999;"), "&#99999999999999999999999999;")
+    XCTAssertEqual(XMLFormatter.decodingEntities("&amp;lt;"), "&lt;")
+
+    let parsed = TEIMarkup.document(#"<p lemma="&#101;&#x301;" raw="&#101;"# + "\u{0301}" + #"">&#101;"# + "\u{0301}" + " &#0000000000101;</p>")
+    let p = parsed.elements.first
+    XCTAssertEqual(Array((p?.textContent ?? "").utf8), Array("e\u{0301} e".utf8))
+    XCTAssertEqual(Array((p?.attribute("lemma") ?? "").utf8), Array("e\u{0301}".utf8))
+    XCTAssertEqual(Array((p?.attribute("raw") ?? "").utf8), Array("e\u{0301}".utf8))
+  }
 }

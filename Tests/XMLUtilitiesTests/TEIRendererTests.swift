@@ -2008,7 +2008,7 @@ final class TEIRendererTests: XCTestCase {
     let document = #"""
       <TEI xmlns="http://www.tei-c.org/ns/1.0">
       <text><body>
-      <pb n="1v-2r"/>
+      <pb n="1v-2r" facs="https://example.org/p1"/>
       <ab rendition="#size-1 #leading-1">
         <lb facs="#z-L7"/>alpha
         <seg facs="#z-L8" rend="align(left)" style="margin-inline-start:16.42rem"><gap reason="illegible"/>ल</seg>
@@ -2034,7 +2034,7 @@ final class TEIRendererTests: XCTestCase {
     let document = #"""
       <TEI xmlns="http://www.tei-c.org/ns/1.0">
       <text><body>
-      <pb n="1v-2r"/>
+      <pb n="1v-2r" facs="https://example.org/p1"/>
       <ab rendition="#size-1 #leading-1">
         <lb facs="#z-L7"/>alpha
         <seg facs="#z-L8" rend="align(left)" style="margin-inline-start:16.42rem"><gap reason="cut"/></seg>
@@ -2053,8 +2053,13 @@ final class TEIRendererTests: XCTestCase {
   func testInlineGapStaysOnLineWhileGapOnlyLineEmitsGap() {
     let document = #"""
       <TEI xmlns="http://www.tei-c.org/ns/1.0">
+      <facsimile>
+        <surface ulx="0" uly="0" lrx="1000" lry="1000">
+          <zone xml:id="z-L4" ulx="100" uly="100" lrx="500" lry="140"/>
+        </surface>
+      </facsimile>
       <text><body>
-      <pb n="1"/>
+      <pb n="1" facs="https://example.org/p1"/>
       <ab rendition="#size-1 #leading-1">
         <lb facs="#z-L4"/><gap reason="worn"/>
         <lb facs="#z-L5"/>foo <gap reason="wormhole"/> bar
@@ -2069,14 +2074,14 @@ final class TEIRendererTests: XCTestCase {
     } else {
       XCTFail("Expected .gap for L4, got \(lines[0].kind)")
     }
-    XCTAssertEqual(lines[1].text, "foo  bar")
+    XCTAssertEqual(lines[1].text, "foo bar")
   }
 
   func testMarginalFwSharesTextRowWithoutBreakingBlock() {
     let document = #"""
       <TEI xmlns="http://www.tei-c.org/ns/1.0">
       <text><body>
-      <pb n="1v-2r"/>
+      <pb n="1v-2r" facs="https://example.org/p1"/>
       <ab rendition="#size-1 #leading-1">
         <lb facs="#z-L4"/>body
         <fw type="pageNum" facs="#z-L3" rend="align(left)" style="margin-inline-start:-2.64rem">९</fw>

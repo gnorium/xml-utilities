@@ -388,4 +388,28 @@ final class TEIRenditionTests: XCTestCase {
     XCTAssertEqual(declared["align-center-2"], "css:margin-inline-start=4.4752em")
     XCTAssertEqual(declared["size-4"], "css:font-size=0.999rem")
   }
+
+  /// A scale step numbered `Int.max` cannot trap on `Int.max + 1` when
+  /// reconciling a conflicting step id from an incoming page.
+  func testReconcilingStepAtIntMaxDoesNotOverflow() {
+    let maxID = "size-\(Int.max)"
+    let document =
+      #"<rendition xml:id="size-1" scheme="css">font-size:0.8rem</rendition>"#
+      + #"<rendition xml:id="\#(maxID)" scheme="css">font-size:0.62rem</rendition>"#
+    let page = #"<rendition xml:id="\#(maxID)" scheme="css">font-size:1.25rem</rendition>"#
+    let fragment = ##"<ab rendition="#\##(maxID)">Title</ab>"##
+    let reconciled = TEIRendition.reconciled(page, fragment: fragment, with: document)
+    XCTAssertEqual(reconciled.fragment, ##"<ab rendition="#size-2">Title</ab>"##)
+    XCTAssertTrue(
+      reconciled.renditions.contains(#"<rendition xml:id="size-2" scheme="css">font-size:1.25rem</rendition>"#),
+      reconciled.renditions)
+
+    // When only `size-Int.max` is taken, allocation wraps cleanly to `size-1`.
+    let onlyMaxDoc = #"<rendition xml:id="\#(maxID)" scheme="css">font-size:0.62rem</rendition>"#
+    let wrapped = TEIRendition.reconciled(page, fragment: fragment, with: onlyMaxDoc)
+    XCTAssertEqual(wrapped.fragment, ##"<ab rendition="#size-1">Title</ab>"##)
+    XCTAssertTrue(
+      wrapped.renditions.contains(#"<rendition xml:id="size-1" scheme="css">font-size:1.25rem</rendition>"#),
+      wrapped.renditions)
+  }
 }

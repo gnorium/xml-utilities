@@ -1153,8 +1153,10 @@
       guard
         let at = breaks.firstIndex(where: { self.serviceID(ofFacsimile: $0.facsimileURL) == serviceID })
       else { return nil }
-      let first = max(0, at - radius)
-      let last = min(breaks.count - 1, at + radius)
+      let clampedRadius = max(0, radius)
+      let first = at > clampedRadius ? at - clampedRadius : 0
+      let (sum, overflow) = at.addingReportingOverflow(clampedRadius)
+      let last = overflow ? breaks.count - 1 : min(breaks.count - 1, sum)
       let end = last + 1 < breaks.count ? breaks[last + 1].tag.lowerBound : body.endIndex
       // The document's facsimile comes along: its pages' zones are there.
       let root = XMLFormatter.opening("TEI", in: xml) ?? #"<TEI xmlns="http://www.tei-c.org/ns/1.0">"#
