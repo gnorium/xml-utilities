@@ -155,20 +155,49 @@
     /// carries them.
     public init(source teiXml: String, profile: Profile = .markup) {
       let bodySlice: Substring
-      if let found = TEIMarkup.elementContentRange(named: "body", in: teiXml, caseInsensitive: true) {
+      let initialNamespaces: TEIMarkup.NamespaceStack
+      if let found = TEIMarkup.elementContentWithContext(
+        named: "body", in: teiXml, caseInsensitive: true, teiOnly: true)
+      {
         bodySlice = found.isSelfClosing ? "" : teiXml[found.range]
+        initialNamespaces = found.namespaces
       } else {
         bodySlice = teiXml[...]
+        initialNamespaces = TEIMarkup.NamespaceStack()
       }
       let tokens = Self.tokenize(String(bodySlice))
       self.tokens = tokens
 
-      // Pages start at every page break that names a facsimile, as
-      // `TEIRenderer` pages the document.
-      let breaks = tokens.indices.filter { index in
-        switch tokens[index].kind {
-        case .open("pb"), .empty("pb"): return !XMLFormatter.attribute("facs", in: tokens[index].raw).isEmpty
-        default: return false
+      // Pages start at every TEI page break that names a facsimile, resolving
+      // qualified names against the TEI namespace consistently with `TEIRenderer`.
+      var ns = initialNamespaces
+      var breaks: [Int] = []
+      for index in tokens.indices {
+        let token = tokens[index]
+        switch token.kind {
+        case .text, .other:
+          continue
+        case .close:
+          if let info = TEIMarkup.tagInfo(of: token.raw[...]) {
+            ns.pop(rawName: info.rawName, localName: info.name)
+          }
+        case .open, .empty:
+          guard let info = TEIMarkup.tagInfo(of: token.raw[...]) else { continue }
+          let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token.raw[...])
+            ? TEIMarkup.attributes(in: token.raw[...]) : nil
+          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+          if info.name == "pb" && ns.isTEI(prefix: info.prefix, ownBindings: ownBindings) {
+            let attrs = parsedAttrs ?? TEIMarkup.attributes(in: token.raw[...])
+            if !(attrs["facs"] ?? "").isEmpty {
+              breaks.append(index)
+            }
+            continue
+          }
+          if case .open = token.kind, !TEIMarkup.emptyElements.contains(info.name) {
+            ns.push(
+              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token.raw[...],
+              parsedAttributes: parsedAttrs)
+          }
         }
       }
       var pages: [Page] = []
@@ -186,11 +215,34 @@
       }
       prelude = 0..<(breaks.first ?? 0)
 
+      // Reserve all explicit xml:ids across the body before allocating any
+      // synthetic `#eN` or `#{page}.eN` pointer so generated pointers never collide.
+      var usedPointers: Set<String> = []
+      for index in tokens.indices where tokens[index].ordinal > 0 {
+        let id = XMLFormatter.attribute("xml:id", in: tokens[index].raw)
+        if !id.isEmpty {
+          usedPointers.insert("#\(id)")
+        }
+      }
+      func assignPointer(for index: Int, prefix: String?, count: inout Int) -> String {
+        let id = XMLFormatter.attribute("xml:id", in: tokens[index].raw)
+        if !id.isEmpty {
+          count += 1
+          return "#\(id)"
+        }
+        while true {
+          count += 1
+          let candidate = prefix.map { "#\($0).e\(count)" } ?? "#e\(count)"
+          if usedPointers.insert(candidate).inserted {
+            return candidate
+          }
+        }
+      }
+
       var pointers: [Int: String] = [:]
       var count = 0
       for index in prelude where tokens[index].ordinal > 0 {
-        count += 1
-        pointers[index] = Self.pointer(tokens[index], or: "e\(count)")
+        pointers[index] = assignPointer(for: index, prefix: nil, count: &count)
       }
       var seenPageNames: [String: Int] = [:]
       var usedPageNames: Set<String> = []
@@ -217,8 +269,7 @@
         count = 0
         let indices = (page.pageBreak.map { [$0] } ?? []) + Array(page.tokens)
         for index in indices where tokens[index].ordinal > 0 {
-          count += 1
-          pointers[index] = Self.pointer(tokens[index], or: name.map { "\($0).e\(count)" } ?? "e\(count)")
+          pointers[index] = assignPointer(for: index, prefix: name, count: &count)
         }
       }
       self.pointers = pointers
@@ -402,28 +453,75 @@
 
     // MARK: - Checking a translation
 
-    private static let placeholderRegex = try! NSRegularExpression(pattern: "⟦([0-9]+)⟧")
+    struct PlaceholderToken {
+      let range: Range<String.UnicodeScalarView.Index>
+      /// Parsed placeholder index, or nil if the ASCII digits overflow `Int`.
+      let number: Int?
+      /// Whether both ends of the placeholder align to Swift `Character`
+      /// (extended grapheme cluster) boundaries in the text.
+      let validBoundary: Bool
+    }
+
+    /// Scans `⟦[0-9]+⟧` placeholders once in Unicode scalar coordinates so
+    /// validation and replacement always observe identical token boundaries.
+    static func tokenizePlaceholders(in text: String) -> [PlaceholderToken] {
+      let scalars = text.unicodeScalars
+      var tokens: [PlaceholderToken] = []
+      var i = scalars.startIndex
+      let end = scalars.endIndex
+      while i < end {
+        guard scalars[i] == "\u{27E6}" else {
+          scalars.formIndex(after: &i)
+          continue
+        }
+        let open = i
+        var cursor = scalars.index(after: i)
+        let digitsStart = cursor
+        while cursor < end, scalars[cursor].value >= 0x30 && scalars[cursor].value <= 0x39 {
+          scalars.formIndex(after: &cursor)
+        }
+        if cursor > digitsStart, cursor < end, scalars[cursor] == "\u{27E7}" {
+          let closeEnd = scalars.index(after: cursor)
+          let number = Int(String(scalars[digitsStart..<cursor]))
+          let validBoundary =
+            String.Index(open, within: text) != nil && String.Index(closeEnd, within: text) != nil
+          tokens.append(PlaceholderToken(range: open..<closeEnd, number: number, validBoundary: validBoundary))
+          i = closeEnd
+        } else {
+          scalars.formIndex(after: &i)
+        }
+      }
+      return tokens
+    }
 
     /// The placeholders a text carries, in the order it carries them.
-    /// Any ASCII-digit placeholder that overflows `Int` maps to `-1` so `violations()` rejects it.
+    /// Any placeholder that overflows `Int` or sits on an invalid grapheme
+    /// boundary maps to `-1` so validation rejects it.
     public static func placeholders(in text: String) -> [Int] {
-      placeholderRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { match in
-        Range(match.range(at: 1), in: text).flatMap { Int(text[$0]) } ?? -1
+      tokenizePlaceholders(in: text).map { token in
+        guard token.validBoundary, let number = token.number else { return -1 }
+        return number
       }
     }
 
-    /// What a page's translation breaks: a segment it leaves out, a key the
-    /// page has no segment for, a segment whose placeholders are not the
-    /// source's, all of them, in order. Empty when it keeps the structure.
-    public static func violations(of texts: [String: String], for segments: [Segment]) -> [String] {
+    private static func validate(
+      texts: [String: String], for segments: [Segment]
+    ) -> (violations: [String], tokensByKey: [String: [PlaceholderToken]]) {
       var out: [String] = []
+      var tokensByKey: [String: [PlaceholderToken]] = [:]
       let keys = Set(segments.map(\.key))
       for segment in segments {
         guard let text = texts[segment.key] else {
           out.append("segment \(segment.key) (\(segment.element)) is missing")
           continue
         }
-        let found = placeholders(in: text)
+        let tokens = tokenizePlaceholders(in: text)
+        tokensByKey[segment.key] = tokens
+        if tokens.contains(where: { !$0.validBoundary }) {
+          out.append("segment \(segment.key) (\(segment.element)) has a placeholder on an invalid character boundary")
+          continue
+        }
+        let found = tokens.map { $0.number ?? -1 }
         let expected = Array(1...max(segment.placeholders, 1)).prefix(segment.placeholders)
         if found != Array(expected) {
           out.append(
@@ -434,7 +532,14 @@
       for key in texts.keys.sorted() where !keys.contains(key) {
         out.append("segment \(key) is not on the page")
       }
-      return out
+      return (out, tokensByKey)
+    }
+
+    /// What a page's translation breaks: a segment it leaves out, a key the
+    /// page has no segment for, a segment whose placeholders are not the
+    /// source's, all of them, in order. Empty when it keeps the structure.
+    public static func violations(of texts: [String: String], for segments: [Segment]) -> [String] {
+      validate(texts: texts, for: segments).violations
     }
 
     // MARK: - Writing the translation
@@ -460,9 +565,14 @@
     /// One page of the translation—its page break and everything to the
     /// next—cloned from the source's, its segments' text replaced by
     /// `texts`. The texts must keep the structure (`violations(of:for:)`).
+    /// Throws `Broken` if `pageIndex` is out of bounds or any placeholder
+    /// validation or boundary check fails.
     public func translatedPage(_ pageIndex: Int, texts: [String: String]) throws -> String {
+      guard pages.indices.contains(pageIndex) else {
+        throw Broken(violations: ["page index \(pageIndex) is out of bounds"])
+      }
       let page = pages[pageIndex]
-      let problems = Self.violations(of: texts, for: page.segments)
+      let (problems, tokensByKey) = Self.validate(texts: texts, for: page.segments)
       guard problems.isEmpty else { throw Broken(violations: problems) }
 
       // What each text token becomes, and text put after a tag where the
@@ -472,19 +582,23 @@
       var after: [Int: String] = [:]
       for segment in page.segments {
         guard let flow = page.flows[segment.key], let text = texts[segment.key] else { continue }
-        // The translation between its `⟦n⟧` placeholders: slot 0 before the
-        // first, slot n after the n-th. Split strictly on placeholderRegex
-        // matches so literal `⟦…⟧` brackets in the translation stay intact.
-        let matches = Self.placeholderRegex.matches(
-          in: text, range: NSRange(text.startIndex..., in: text))
+        // Reuse the exact Unicode-scalar placeholder tokens validated above so
+        // validation and replacement can never disagree on boundaries.
+        let matches = tokensByKey[segment.key] ?? []
+        let scalars = text.unicodeScalars
         var slots: [String] = []
-        var cursor = text.startIndex
-        for match in matches {
-          guard let range = Range(match.range, in: text) else { continue }
-          slots.append(String(text[cursor..<range.lowerBound]))
-          cursor = range.upperBound
+        slots.reserveCapacity(matches.count + 1)
+        var cursor = scalars.startIndex
+        for token in matches {
+          guard token.validBoundary else {
+            throw Broken(
+              violations: ["segment \(segment.key) (\(segment.element)) has a placeholder on an invalid character boundary"]
+            )
+          }
+          slots.append(String(scalars[cursor..<token.range.lowerBound]))
+          cursor = token.range.upperBound
         }
-        slots.append(String(text[cursor...]))
+        slots.append(String(scalars[cursor...]))
         // The flow in the same gaps: the text tokens between placeholders.
         var gaps: [[Int]] = [[]]
         var firstTags: [Int] = []
@@ -536,14 +650,24 @@
 
     /// One page of this document as it stands—its page break and
     /// everything to the next—for a translation to keep a page it does not
-    /// translate again.
+    /// translate again. Returns `""` if `pageIndex` is out of bounds.
     public func rawPage(_ pageIndex: Int) -> String {
+      guard pages.indices.contains(pageIndex) else { return "" }
       let page = pages[pageIndex]
       return ((page.pageBreak.map { [$0] } ?? []) + Array(page.tokens)).map { tokens[$0].raw }.joined()
     }
 
+    /// Checked throwing variant of `rawPage(_:)` that throws `Broken` when
+    /// `pageIndex` is out of bounds.
+    public func rawPage(at pageIndex: Int) throws -> String {
+      guard pages.indices.contains(pageIndex) else {
+        throw Broken(violations: ["page index \(pageIndex) is out of bounds"])
+      }
+      return rawPage(pageIndex)
+    }
+
     /// A translation that does not keep the source's structure.
-    public struct Broken: Error, CustomStringConvertible {
+    public struct Broken: Error, CustomStringConvertible, Sendable, Equatable {
       public let violations: [String]
       public var description: String { violations.joined(separator: "; ") }
     }

@@ -243,19 +243,34 @@
       }
     }
 
-    static func opening(_ name: String, in markup: String) -> String? {
-      // A whole facsimile can precede the text. Seek the literal prefix
-      // first, then scan just its tag, respecting quoted attribute values.
-      let prefix = "<" + name
-      var start = markup.startIndex
-      while let found = markup.range(of: prefix, options: .literal, range: start..<markup.endIndex) {
-        start = found.upperBound
-        guard start < markup.endIndex else { return nil }
-        guard markup[start] == ">" || markup[start].isWhitespace else { continue }
-        guard let end = TEIMarkup.tagCloseIndex(in: markup, from: found.lowerBound) else { return nil }
-        return String(markup[found.lowerBound...end])
+    /// Returns the opening tag and raw qualified name of the first TEI element
+    /// matching `name`, ignoring comments, processing instructions, CDATA, and
+    /// non-TEI namespaces while preserving namespace declarations on the tag.
+    static func openingElement(_ name: String, in markup: String) -> (tag: String, rawName: String)? {
+      var ns = TEIMarkup.NamespaceStack()
+      for range in TEIMarkup.tagRanges(in: markup) {
+        let token = markup[range]
+        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if info.isClosing {
+          ns.pop(rawName: info.rawName, localName: info.name)
+          continue
+        }
+        let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
+        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+        if info.name == name && ns.isTEI(prefix: info.prefix, ownBindings: ownBindings) {
+          return (String(token), info.rawName)
+        }
+        if !info.isSelfClosing && !TEIMarkup.emptyElements.contains(info.name) {
+          ns.push(
+            rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+            parsedAttributes: parsedAttrs)
+        }
       }
       return nil
+    }
+
+    static func opening(_ name: String, in markup: String) -> String? {
+      openingElement(name, in: markup)?.tag
     }
 
     /// The outer text, including title pages and other front/back matter.
@@ -267,7 +282,7 @@
     /// Where the outer text's content stands in `xml`: after its opening
     /// tag, up to its closing one (or the end); nil without one.
     public static func textRange(of xml: String) -> Range<String.Index>? {
-      guard let found = TEIMarkup.elementContentRange(named: "text", in: xml),
+      guard let found = TEIMarkup.elementContentRange(named: "text", in: xml, teiOnly: true),
         !found.isSelfClosing, found.range.lowerBound < found.range.upperBound
       else { return nil }
       return found.range

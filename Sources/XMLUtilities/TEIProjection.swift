@@ -58,6 +58,36 @@
       var id = ""
     }
 
+    /// A logical text stream within a page: main body text, page furniture
+    /// (`speaker`, `fw`, `label`, provenance/binding `<note>`), or a distinct
+    /// non-furniture `<note>` identified by its traversal ordinal.
+    enum StreamKey: Hashable, Sendable {
+      case body
+      case furniture
+      case note(Int)
+    }
+
+    struct NoteSpan: Equatable, Sendable {
+      let id: Int
+      let range: Range<Int>
+      let depth: Int
+    }
+
+    /// The leading body continuation fragments on a page (one or more
+    /// `<w part="M|F">` before any non-furniture, non-note body word), computed
+    /// once per page and reused for unit numbering, surface assembly,
+    /// highlighting, and surrounding-sentence exclusion.
+    struct LeadingContinuation: Equatable, Sendable {
+      let ranges: [Range<Int>]
+      let text: String
+      let ends: Bool
+    }
+
+    struct Analysis: Equatable, Sendable {
+      let units: [Unit]
+      let leadingContinuation: LeadingContinuation
+    }
+
     /// A `<w>`, or a form cited as a form (an `<m>` outside any `<w>`): its
     /// span, its `part` ("I", "M" or "F" for a word broken over lines or
     /// pages; "" when whole), its element, and what the transcription says
@@ -81,6 +111,16 @@
       var zones: [String] = []
       /// Its `xml:id`, as the first pass's code writes it; "" where it has none.
       var id = ""
+      /// Whether it stands inside page furniture.
+      var isFurniture = false
+      /// The innermost enclosing non-furniture `<note>` ordinal, or nil outside notes.
+      var noteID: Int? = nil
+
+      var stream: StreamKey {
+        if isFurniture { return .furniture }
+        if let noteID { return .note(noteID) }
+        return .body
+      }
     }
 
     /// A word as an anchor counts it (gnorium-python `quotes/text.py`
@@ -106,6 +146,14 @@
       /// Its first part's `xml:id` (`Word.id`); "" for none.
       var id = ""
       var range: Range<Int> { ranges[0].lowerBound..<ranges[ranges.count - 1].upperBound }
+
+      func contains(_ subrange: Range<Int>) -> Bool {
+        ranges.contains { $0.lowerBound <= subrange.lowerBound && subrange.upperBound <= $0.upperBound }
+      }
+
+      func overlaps(_ other: Range<Int>) -> Bool {
+        ranges.contains { $0.overlaps(other) }
+      }
     }
 
     private static let excluded: Set<String> = [
@@ -169,8 +217,9 @@
     private(set) var marks: [Word] = []
     /// Spans of page furniture (`FURNITURE`, provenance/binding `<note>`).
     private(set) var furniture: [Range<Int>] = []
-    /// Spans of `<note>` elements, used to avoid severing intra-page broken words.
-    private(set) var noteSpans: [Range<Int>] = []
+    /// Spans of `<note>` elements, keyed by traversal ordinal and nesting depth
+    /// so intervening notes maintain independent broken-word state.
+    private(set) var noteSpans: [NoteSpan] = []
     /// Where each line after the first starts, in document order
     /// (`tei-line-word-v7`, gnorium-python `ANCHOR_VERSION`): after each
     /// `<lb/>` (`break="no"` too) and at the start of each verse line, block
@@ -179,8 +228,13 @@
     private(set) var breaks: [Int] = []
     /// Whether text has been read since the last line start.
     private var read = false
-    /// The `xml:lang` of each element being visited that names one.
+    /// The `xml:lang` of each element being visited that specifies one.
     private var languages: [String] = []
+    /// Current nesting depth inside page furniture.
+    private var furnitureDepth = 0
+    /// Stack of open non-furniture `<note>` traversal ordinals.
+    private var noteStack: [Int] = []
+    private var nextNoteID = 0
     /// The text, scalar by scalar.
     private(set) var scalars: [Unicode.Scalar] = []
     /// Whether what was last added ends a line; nil before anything is.
@@ -200,9 +254,9 @@
       visit(root)
     }
 
-    /// A page's projection, from its markup.
-    static func of(markup: String) -> TEIProjection {
-      TEIProjection(TEIMarkup.document(normalized(markup)))
+    /// A page's projection, from its markup and optional inherited ancestors.
+    static func of(markup: String, ancestors: [TEIMarkup.Ancestor] = []) -> TEIProjection {
+      TEIProjection(TEIMarkup.document(normalized(markup), ancestors: ancestors))
     }
 
     private mutating func append(_ text: String) {
@@ -230,6 +284,43 @@
     }
 
     private mutating func visit(_ element: TEIMarkup.Element, firstOfSpeech: Bool = false, inMath: Bool = false) {
+      if element.isSynthetic {
+        let langAttr = element.attributes["xml:lang"]
+        if let langAttr { languages.append(langAttr) }
+        defer { if langAttr != nil { languages.removeLast() } }
+        let isFurn = Self.furnitureElements.contains(element.name)
+          || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type")))
+        if isFurn { furnitureDepth += 1 }
+        defer { if isFurn { furnitureDepth -= 1 } }
+        var pushedNoteID: Int?
+        if element.name == "note" && !isFurn {
+          nextNoteID += 1
+          pushedNoteID = nextNoteID
+          noteStack.append(nextNoteID)
+        }
+        defer { if pushedNoteID != nil { noteStack.removeLast() } }
+        let start = size
+        element.projectedStart = start
+        for (index, node) in element.children.enumerated() {
+          switch node {
+          case .text(let text):
+            element.projected[index] = .init(start: size, counted: true)
+            append(text)
+          case .element(let child):
+            visit(child, firstOfSpeech: false, inMath: false)
+          }
+        }
+        if size > start {
+          if isFurn { furniture.append(start..<size) }
+          if let noteID = pushedNoteID {
+            noteSpans.append(NoteSpan(id: noteID, range: start..<size, depth: noteStack.count))
+          }
+        }
+        if element.closedInFragment && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name)) {
+          endLine()
+        }
+        return
+      }
       if Self.excluded.contains(element.name) || (inMath && Self.mathSources.contains(element.name))
         || (element.name == "formula" && !element.elements.contains { $0.name == "math" })
       {
@@ -240,9 +331,20 @@
       if Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name) || firstOfSpeech {
         startLine()
       }
-      let language = element.attribute("xml:lang")
-      if !language.isEmpty { languages.append(language) }
-      defer { if !language.isEmpty { languages.removeLast() } }
+      let langAttr = element.attributes["xml:lang"]
+      if let langAttr { languages.append(langAttr) }
+      defer { if langAttr != nil { languages.removeLast() } }
+      let isFurn = Self.furnitureElements.contains(element.name)
+        || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type")))
+      if isFurn { furnitureDepth += 1 }
+      defer { if isFurn { furnitureDepth -= 1 } }
+      var pushedNoteID: Int?
+      if element.name == "note" && !isFurn {
+        nextNoteID += 1
+        pushedNoteID = nextNoteID
+        noteStack.append(nextNoteID)
+      }
+      defer { if pushedNoteID != nil { noteStack.removeLast() } }
       var start = size
       element.projectedStart = start
       if element.name == "formula" { symbolPrinted = false }
@@ -302,20 +404,18 @@
       if element.name == "s", size > start {
         sentences.append(.init(range: start..<size, part: element.attribute("part"), id: element.attribute("xml:id")))
       }
-      if size > start,
-        Self.furnitureElements.contains(element.name)
-          || (element.name == "note" && Self.furnitureNoteTypes.contains(element.attribute("type")))
-      {
+      if size > start, isFurn {
         furniture.append(start..<size)
       }
-      if element.name == "note", size > start {
-        noteSpans.append(start..<size)
+      if let noteID = pushedNoteID, size > start {
+        noteSpans.append(NoteSpan(id: noteID, range: start..<size, depth: noteStack.count))
       }
       if element.name == "formula", size > start {
         formulas.append(start..<size)
       }
       if inMath, Self.mathTokens.contains(element.name), size > start {
-        symbols += mathWords(element.name, in: start..<size)
+        symbols += mathWords(
+          element.name, in: start..<size, isFurniture: furnitureDepth > 0, noteID: noteStack.last)
       }
       if element.name == "w" || element.name == "m", size > start {
         let word = Word(
@@ -323,7 +423,8 @@
           lemma: element.attribute("lemma"), msd: element.attribute("msd"), language: languages.last ?? "",
           wordClass: element.attribute("class"),
           zones: element.attribute("facs").split(whereSeparator: \.isWhitespace).filter { $0.hasPrefix("#") }
-            .map { String($0.dropFirst()) }, id: element.attribute("xml:id"))
+            .map { String($0.dropFirst()) }, id: element.attribute("xml:id"),
+          isFurniture: furnitureDepth > 0, noteID: noteStack.last)
         if element.name == "w" {
           // Descendants close immediately before their word. Take just
           // those parts, without walking every preceding word on the page.
@@ -348,7 +449,8 @@
             range: start..<size, part: "", element: "pc", lemma: element.attribute("lemma"),
             msd: element.attribute("msd"), language: languages.last ?? "", wordClass: element.attribute("class"),
             zones: element.attribute("facs").split(whereSeparator: \.isWhitespace).filter { $0.hasPrefix("#") }
-              .map { String($0.dropFirst()) }, id: element.attribute("xml:id")))
+              .map { String($0.dropFirst()) }, id: element.attribute("xml:id"),
+            isFurniture: furnitureDepth > 0, noteID: noteStack.last))
       }
       // A line-starting element (and a speech's first child) ends its line,
       // so its last word never runs into the next line's first.
@@ -363,7 +465,9 @@
     /// `math_words`): an `mtext`'s runs between white space; any other
     /// token's text, white space trimmed, as one word, unless it prints
     /// nothing (`invisible`).
-    private func mathWords(_ name: String, in range: Range<Int>) -> [Word] {
+    private func mathWords(
+      _ name: String, in range: Range<Int>, isFurniture: Bool, noteID: Int?
+    ) -> [Word] {
       var runs: [Range<Int>] = []
       var begun: Int?
       for index in range {
@@ -376,15 +480,27 @@
       }
       if let start = begun { runs.append(start..<range.upperBound) }
       guard let firstRun = runs.first, let lastRun = runs.last else { return [] }
-      if name == "mtext" { return runs.map { Word(range: $0, part: "", element: name) } }
+      if name == "mtext" {
+        return runs.map { Word(range: $0, part: "", element: name, isFurniture: isFurniture, noteID: noteID) }
+      }
       let printed = firstRun.lowerBound..<lastRun.upperBound
       if scalars[printed].allSatisfy({ Self.invisible.contains($0) }) { return [] }
-      return [Word(range: printed, part: "", element: name)]
+      return [Word(range: printed, part: "", element: name, isFurniture: isFurniture, noteID: noteID)]
     }
 
     /// The line a point of the text is on: 1 + the line starts at or before it.
     func line(at offset: Int) -> Int {
-      1 + breaks.filter { $0 <= offset }.count
+      var low = 0
+      var high = breaks.count
+      while low < high {
+        let mid = low + (high - low) / 2
+        if breaks[mid] <= offset {
+          low = mid + 1
+        } else {
+          high = mid
+        }
+      }
+      return 1 + low
     }
 
     func text(_ range: Range<Int>) -> String {
@@ -393,41 +509,46 @@
       return text
     }
 
-    /// Every printed Unicode unit in the text: letter runs (with internal
+    private static func isLetterScalar(_ scalar: Unicode.Scalar) -> Bool {
+      switch scalar.properties.generalCategory {
+      case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: return true
+      default: return false
+      }
+    }
+
+    private static func isMarkScalar(_ scalar: Unicode.Scalar) -> Bool {
+      switch scalar.properties.generalCategory {
+      case .nonspacingMark, .spacingMark, .enclosingMark: return true
+      default: return false
+      }
+    }
+
+    private static func isNumberScalar(_ scalar: Unicode.Scalar) -> Bool {
+      switch scalar.properties.generalCategory {
+      case .decimalNumber, .letterNumber, .otherNumber: return true
+      default: return false
+      }
+    }
+
+    private static func isPunctuationOrSymbolScalar(_ scalar: Unicode.Scalar) -> Bool {
+      guard scalar != "\u{FFFC}" else { return false }
+      switch scalar.properties.generalCategory {
+      case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+        .initialPunctuation, .finalPunctuation, .otherPunctuation,
+        .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol:
+        return true
+      default: return false
+      }
+    }
+
+    /// Every printed Unicode unit in `range`: letter runs (with internal
     /// apostrophes), number runs (with internal decimal/group marks), and each
     /// punctuation mark, symbol (excluding U+FFFC gap placeholders) or
     /// standalone combining mark with any trailing combining marks
     /// (gnorium-python `tokens`).
-    var tokens: [Range<Int>] {
+    func tokens(in range: Range<Int>) -> [Range<Int>] {
       enum Mode { case letter, number, mark }
-      func isLetter(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.properties.generalCategory {
-        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: return true
-        default: return false
-        }
-      }
-      func isMark(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.properties.generalCategory {
-        case .nonspacingMark, .spacingMark, .enclosingMark: return true
-        default: return false
-        }
-      }
-      func isNumber(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.properties.generalCategory {
-        case .decimalNumber, .letterNumber, .otherNumber: return true
-        default: return false
-        }
-      }
-      func isPunctuationOrSymbol(_ scalar: Unicode.Scalar) -> Bool {
-        guard scalar != "\u{FFFC}" else { return false }
-        switch scalar.properties.generalCategory {
-        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
-          .initialPunctuation, .finalPunctuation, .otherPunctuation,
-          .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol:
-          return true
-        default: return false
-        }
-      }
+      guard !range.isEmpty else { return [] }
       var found: [Range<Int>] = []
       var start: Int?
       var mode: Mode?
@@ -438,35 +559,36 @@
           mode = nil
         }
       }
-      for (index, scalar) in scalars.enumerated() {
-        if isMark(scalar) {
+      for index in range {
+        let scalar = scalars[index]
+        if Self.isMarkScalar(scalar) {
           if start == nil {
             start = index
             mode = .mark
           }
-        } else if isLetter(scalar) {
+        } else if Self.isLetterScalar(scalar) {
           if mode != .letter {
             flush(index)
             start = index
             mode = .letter
           }
-        } else if isNumber(scalar) {
+        } else if Self.isNumberScalar(scalar) {
           if mode != .number {
             flush(index)
             start = index
             mode = .number
           }
         } else if (scalar == "'" || scalar == "\u{2019}" || scalar == "\u{200C}" || scalar == "\u{200D}")
-          && mode == .letter && index + 1 < scalars.count
-          && (isLetter(scalars[index + 1]) || isMark(scalars[index + 1]))
+          && mode == .letter && index + 1 < range.upperBound
+          && (Self.isLetterScalar(scalars[index + 1]) || Self.isMarkScalar(scalars[index + 1]))
         {
           continue
         } else if (scalar == "." || scalar == "," || scalar == "\u{066B}" || scalar == "\u{066C}")
-          && mode == .number && index + 1 < scalars.count
-          && isNumber(scalars[index + 1])
+          && mode == .number && index + 1 < range.upperBound
+          && Self.isNumberScalar(scalars[index + 1])
         {
           continue
-        } else if isPunctuationOrSymbol(scalar) {
+        } else if Self.isPunctuationOrSymbolScalar(scalar) {
           flush(index)
           start = index
           mode = .mark
@@ -474,27 +596,21 @@
           flush(index)
         }
       }
-      flush(scalars.count)
+      flush(range.upperBound)
       return found
     }
 
-    /// Whether `range` lies inside page furniture (`FURNITURE` or provenance/binding note).
-    private func isFurniture(_ range: Range<Int>) -> Bool {
-      furniture.contains { $0.lowerBound <= range.lowerBound && range.upperBound <= $0.upperBound }
+    var tokens: [Range<Int>] {
+      tokens(in: 0..<scalars.count)
     }
 
-    /// The first `<note>` span enclosing `range`, if any.
-    private func enclosingNote(_ range: Range<Int>) -> Range<Int>? {
-      noteSpans.first { $0.lowerBound <= range.lowerBound && range.upperBound <= $0.upperBound }
+    private func isPunctuationOnlyLooseToken(_ range: Range<Int>) -> Bool {
+      !scalars[range].contains { Self.isLetterScalar($0) || Self.isNumberScalar($0) }
     }
 
-    /// The page's words as anchors count them (`tei-line-word-v7`), in order:
-    /// its `<w>`s, its single-mark `<pc>`s, the symbols each `<formula>` prints
-    /// (`symbols`), and any token of text none of them covers. The parts of a
-    /// word broken over lines are one word; a page's leading continuation
-    /// (`<w part="M|F">` before any non-furniture word of its own) is the
-    /// previous page's word.
-    var units: [Unit] {
+    /// Computes both the page's units and its leading body continuation once
+    /// from one consistent stream-aware tokenization pass.
+    func analyze() -> Analysis {
       func mergeRanges(_ input: [Range<Int>]) -> [Range<Int>] {
         let nonEmpty: [Range<Int>] = input.filter { !$0.isEmpty }.sorted { (a: Range<Int>, b: Range<Int>) -> Bool in
           if a.lowerBound != b.lowerBound { return a.lowerBound < b.lowerBound }
@@ -525,59 +641,149 @@
         }
         return low < merged.count && merged[low].lowerBound < range.upperBound
       }
-      // Keep only non-dominated word ranges so lowerBound and upperBound are both strictly increasing.
-      let rawWordRanges: [Range<Int>] = words.map(\.range)
-      let sortedWordRanges: [Range<Int>] = rawWordRanges.sorted { (a: Range<Int>, b: Range<Int>) -> Bool in
-        if a.lowerBound != b.lowerBound { return a.lowerBound < b.lowerBound }
-        return a.upperBound > b.upperBound
-      }
-      var wordEnvelope: [Range<Int>] = []
-      wordEnvelope.reserveCapacity(sortedWordRanges.count)
-      var maxUpper = Int.min
-      for r in sortedWordRanges {
-        if r.upperBound > maxUpper {
-          wordEnvelope.append(r)
-          maxUpper = r.upperBound
+      func nonDominatedEnvelope(_ input: [Range<Int>]) -> [Range<Int>] {
+        let sorted = input.filter { !$0.isEmpty }.sorted { (a: Range<Int>, b: Range<Int>) -> Bool in
+          if a.lowerBound != b.lowerBound { return a.lowerBound < b.lowerBound }
+          return a.upperBound > b.upperBound
         }
+        var envelope: [Range<Int>] = []
+        envelope.reserveCapacity(sorted.count)
+        var maxUpper = Int.min
+        for r in sorted {
+          if r.upperBound > maxUpper {
+            envelope.append(r)
+            maxUpper = r.upperBound
+          }
+        }
+        return envelope
       }
-      func containedInAnyWord(_ range: Range<Int>) -> Bool {
-        guard !wordEnvelope.isEmpty else { return false }
+      func containedInEnvelope(_ range: Range<Int>, _ envelope: [Range<Int>]) -> Bool {
+        guard !envelope.isEmpty else { return false }
         var low = 0
-        var high = wordEnvelope.count
+        var high = envelope.count
         while low < high {
           let mid = low + (high - low) / 2
-          if wordEnvelope[mid].lowerBound <= range.lowerBound {
+          if envelope[mid].lowerBound <= range.lowerBound {
             low = mid + 1
           } else {
             high = mid
           }
         }
         let idx = low - 1
-        return idx >= 0 && wordEnvelope[idx].upperBound >= range.upperBound
+        return idx >= 0 && envelope[idx].upperBound >= range.upperBound
       }
+      let rawWordRanges: [Range<Int>] = words.map(\.range)
+      let wordEnvelope = nonDominatedEnvelope(rawWordRanges)
       let mergedFormulas = mergeRanges(formulas)
       var activeMarks: [Word] = []
       activeMarks.reserveCapacity(marks.count)
       for mark in marks {
-        if !containedInAnyWord(mark.range) && !overlapsAny(mark.range, in: mergedFormulas) {
+        if !containedInEnvelope(mark.range, wordEnvelope) && !overlapsAny(mark.range, in: mergedFormulas) {
           activeMarks.append(mark)
         }
       }
       let activeMarkRanges: [Range<Int>] = activeMarks.map(\.range)
       let mergedCovered = mergeRanges(rawWordRanges + activeMarkRanges + formulas)
+
+      // Subtract covered intervals before tokenizing uncovered text so
+      // partially annotated words such as `pre<w>fix</w>` retain `pre`.
       var loose: [Range<Int>] = []
-      loose.reserveCapacity(tokens.count)
-      for token in tokens {
-        if !overlapsAny(token, in: mergedCovered) {
-          loose.append(token)
+      var pos = 0
+      for covered in mergedCovered {
+        if pos < covered.lowerBound {
+          loose.append(contentsOf: tokens(in: pos..<covered.lowerBound))
         }
+        pos = max(pos, covered.upperBound)
       }
-      let items =
-        (words.map { ($0.range, Optional($0.part), Optional($0)) }
-        + activeMarks.map { ($0.range, String?.none, Optional($0)) }
-        + symbols.map { ($0.range, String?.none, Optional($0)) }
-        + loose.map { ($0, String?.none, Word?.none) })
-        .sorted { $0.0.lowerBound < $1.0.lowerBound }
+      if pos < scalars.count {
+        loose.append(contentsOf: tokens(in: pos..<scalars.count))
+      }
+
+      // Resolve logical text streams for loose tokens in O((L + N) log N).
+      let furnitureEnvelope = nonDominatedEnvelope(furniture)
+      let sortedNotes = noteSpans.sorted { a, b in
+        if a.range.lowerBound != b.range.lowerBound { return a.range.lowerBound < b.range.lowerBound }
+        if a.range.upperBound != b.range.upperBound { return a.range.upperBound > b.range.upperBound }
+        return a.depth < b.depth
+      }
+      var activeNotes: [NoteSpan] = []
+      var noteCursor = 0
+      var looseItems: [(range: Range<Int>, part: String?, word: Word?, stream: StreamKey, isPunctuationOnly: Bool)] = []
+      looseItems.reserveCapacity(loose.count)
+      for range in loose {
+        while noteCursor < sortedNotes.count && sortedNotes[noteCursor].range.lowerBound <= range.lowerBound {
+          if sortedNotes[noteCursor].range.upperBound > range.lowerBound {
+            activeNotes.append(sortedNotes[noteCursor])
+          }
+          noteCursor += 1
+        }
+        if !activeNotes.isEmpty {
+          activeNotes.removeAll { $0.range.upperBound <= range.lowerBound }
+        }
+        let stream: StreamKey
+        if containedInEnvelope(range, furnitureEnvelope) {
+          stream = .furniture
+        } else if let innerNote = activeNotes.last(where: { $0.range.upperBound >= range.upperBound }) {
+          stream = .note(innerNote.id)
+        } else {
+          stream = .body
+        }
+        looseItems.append((range, nil, nil, stream, isPunctuationOnlyLooseToken(range)))
+      }
+
+      struct Item {
+        let range: Range<Int>
+        let part: String?
+        let word: Word?
+        let stream: StreamKey
+        let isPunctuationOnly: Bool
+      }
+      var items: [Item] = []
+      items.reserveCapacity(words.count + activeMarks.count + symbols.count + looseItems.count)
+      for w in words {
+        items.append(Item(range: w.range, part: w.part, word: w, stream: w.stream, isPunctuationOnly: false))
+      }
+      for m in activeMarks {
+        items.append(Item(range: m.range, part: nil, word: m, stream: m.stream, isPunctuationOnly: true))
+      }
+      for s in symbols {
+        items.append(Item(range: s.range, part: nil, word: s, stream: s.stream, isPunctuationOnly: false))
+      }
+      for l in looseItems {
+        items.append(Item(range: l.range, part: l.part, word: l.word, stream: l.stream, isPunctuationOnly: l.isPunctuationOnly))
+      }
+      items.sort { $0.range.lowerBound < $1.range.lowerBound }
+
+      // Compute leading body continuation ownership ONCE per page boundary.
+      var continuationRanges: [Range<Int>] = []
+      var continuationText = ""
+      var continuationEnds = true
+      var continuationItems: Set<Int> = []
+      var startedContinuation = false
+      for (itemIndex, item) in items.enumerated() {
+        guard item.stream == .body else { continue }
+        if let part = item.part, part == "M" || part == "F" {
+          continuationRanges.append(item.range)
+          continuationText += text(item.range)
+          continuationItems.insert(itemIndex)
+          startedContinuation = true
+          if part == "F" {
+            continuationEnds = true
+            break
+          }
+          continuationEnds = false
+          continue
+        }
+        if item.isPunctuationOnly { continue }
+        continuationEnds = true
+        break
+      }
+      let leading = LeadingContinuation(
+        ranges: continuationRanges, text: continuationText,
+        ends: startedContinuation ? continuationEnds : true)
+
+      // Assemble numbered units, keying pending broken-word state by logical
+      // stream so intervening notes and furniture never steal or sever body state.
       var found: [Unit] = []
       var perLine: [Int: Int] = [:]
       @inline(__always)
@@ -592,67 +798,43 @@
             zones: word?.zones ?? [], id: word?.id ?? ""))
         return found.count - 1
       }
-      var openBody: Int? = nil
-      var openFurniture: Int? = nil
-      var seenBody = false
-      for (range, part, word) in items {
-        let isFurn = isFurniture(range)
-        if let part, part == "M" || part == "F" {
-          let openIdx = isFurn ? openFurniture : openBody
-          if let openIdx {
+      var openByStream: [StreamKey: Int] = [:]
+      for (itemIndex, item) in items.enumerated() {
+        if continuationItems.contains(itemIndex) { continue }
+        let stream = item.stream
+        if let part = item.part, part == "M" || part == "F" {
+          if let openIdx = openByStream[stream] {
             var prev = found[openIdx]
             let stillOpen = part == "M"
-            prev.ranges.append(range)
-            prev.surface += text(range)
+            prev.ranges.append(item.range)
+            prev.surface += text(item.range)
             prev.runsOn = stillOpen
-            prev.zones += word?.zones.filter { !prev.zones.contains($0) } ?? []
+            prev.zones += item.word?.zones.filter { !prev.zones.contains($0) } ?? []
             found[openIdx] = prev
             if !stillOpen {
-              if isFurn { openFurniture = nil } else { openBody = nil }
+              openByStream[stream] = nil
             }
             continue
           }
-          if (!isFurn && !seenBody) || (isFurn && found.isEmpty) { continue }
         }
-        if isFurn {
-          if let openIdx = openFurniture, word != nil {
-            found[openIdx].runsOn = false
-            openFurniture = nil
-          }
-          let idx = add(range, part, word)
-          if part == "I" || part == "M" { openFurniture = idx }
-        } else {
-          if let openIdx = openBody, word != nil {
-            let itemNote = enclosingNote(range)
-            let prevNote = enclosingNote(found[openIdx].range)
-            // An intervening <note> that does not enclose the open word must not
-            // sever an intra-page <w part="I">…<w part="F"> join.
-            if itemNote == nil || itemNote == prevNote {
-              found[openIdx].runsOn = false
-              openBody = nil
-            }
-          }
-          let idx = add(range, part, word)
-          seenBody = true
-          if part == "I" || part == "M" { openBody = idx }
+        if let openIdx = openByStream[stream], item.word != nil || !item.isPunctuationOnly {
+          found[openIdx].runsOn = false
+          openByStream[stream] = nil
+        }
+        let idx = add(item.range, item.part, item.word)
+        if item.part == "I" || item.part == "M" {
+          openByStream[stream] = idx
         }
       }
-      return found
+      return Analysis(units: found, leadingContinuation: leading)
     }
 
-    /// The text a page begins with that goes on with the previous page's
-    /// broken word (its leading non-furniture `<w part="M|F">`s), and whether
-    /// the word ends on this page.
-    var leadingContinuation: (text: String, ends: Bool) {
-      var continued = ""
-      for word in words {
-        if isFurniture(word.range) { continue }
-        guard word.part == "M" || word.part == "F" else { return (continued, true) }
-        continued += text(word.range)
-        if word.part == "F" { return (continued, true) }
-      }
-      return (continued, continued.isEmpty)
-    }
+    /// The page's words as anchors count them (`tei-line-word-v7`), in order.
+    var units: [Unit] { analyze().units }
+
+    /// The text and ranges a page begins with that continue the previous
+    /// page's broken word.
+    var leadingContinuation: LeadingContinuation { analyze().leadingContinuation }
 
     /// How surfaces are compared: compatibility-folded, case-folded, long s
     /// as s, curly apostrophe as straight, white space single
@@ -773,14 +955,59 @@
   }
 
   extension TEIRenderer {
-    /// Resolve the IDs in a filed quote in order. An <m> may be cited
-    /// alone or inside a <w>. Only the former has its own word number.
-    public static func quoteSpans(of ids: [String], on page: TEIPage) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
+    private struct ResolvedWord {
+      let unit: TEIProjection.Unit
+      let surface: String
+      /// Participating component ranges per page offset from the starting page
+      /// (0 = starting page, 1 = next page, ...).
+      let pageRanges: [(pageOffset: Int, ranges: [Range<Int>])]
+    }
+
+    private static func coalesceAdjacent(_ ranges: [Range<Int>]) -> [Range<Int>] {
+      let sorted = ranges.filter { !$0.isEmpty }.sorted {
+        $0.lowerBound == $1.lowerBound ? $0.upperBound < $1.upperBound : $0.lowerBound < $1.lowerBound
+      }
+      var merged: [Range<Int>] = []
+      for range in sorted {
+        if let last = merged.last, range.lowerBound <= last.upperBound {
+          merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+        } else {
+          merged.append(range)
+        }
+      }
+      return merged
+    }
+
+    private static func resolveWord(
+      _ unit: TEIProjection.Unit,
+      following: (Int) -> TEIProjection.LeadingContinuation?
+    ) -> ResolvedWord {
+      var surface = unit.surface
+      var pageRanges: [(pageOffset: Int, ranges: [Range<Int>])] = [(0, coalesceAdjacent(unit.ranges))]
+      if unit.runsOn {
+        var offset = 1
+        while let continuation = following(offset) {
+          if !continuation.ranges.isEmpty {
+            surface += continuation.text
+            pageRanges.append((offset, coalesceAdjacent(continuation.ranges)))
+          }
+          if continuation.ends { break }
+          offset += 1
+        }
+      }
+      return ResolvedWord(unit: unit, surface: surface, pageRanges: pageRanges)
+    }
+
+    private static func resolveQuoteSpans(
+      of ids: [String], on page: TEIPage,
+      following: (Int) -> TEIProjection.LeadingContinuation?
+    ) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
       guard !ids.isEmpty else { return nil }
       let projection = page.projection
       let units = page.units
       func position(_ unit: TEIProjection.Unit, part: String? = nil) -> TEIWordPosition {
-        .init(line: unit.line, word: unit.number, surface: unit.surface, morphemeID: part)
+        let resolved = resolveWord(unit, following: following)
+        return .init(line: unit.line, word: unit.number, surface: resolved.surface, morphemeID: part)
       }
       func member(_ place: TEIWordPlace) -> TEIProjection.Unit? {
         units.first { $0.line == place.line && $0.number == place.word }
@@ -790,8 +1017,8 @@
       for id in ids {
         guard !id.isEmpty else { return nil }
         if let part = projection.morphemes[id] {
-          guard !part.isEmpty, let word = units.first(where: { $0.range.contains(part.lowerBound) }),
-            word.element == "w", part.upperBound <= word.range.upperBound
+          guard !part.isEmpty, let word = units.first(where: { $0.contains(part) }),
+            word.element == "w"
           else { return nil }
           let at = position(word, part: id)
           spans.append((at, at))
@@ -809,6 +1036,30 @@
       return spans
     }
 
+    /// Resolve the IDs in a filed quote in order. An <m> may be cited
+    /// alone or inside a <w>. Only the former has its own word number.
+    /// When `page` was read from a multi-page document (`TEIRenderer.pages(in:)`),
+    /// cross-page broken words resolve their complete joined surface.
+    public static func quoteSpans(of ids: [String], on page: TEIPage) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
+      resolveQuoteSpans(of: ids, on: page) { offset in
+        page.followingAnalysis(atOffset: offset)?.leadingContinuation
+      }
+    }
+
+    /// Resolve the IDs in a filed quote on `frameID` within `pages`, joining
+    /// any cross-page broken-word continuation across following pages.
+    public static func quoteSpans(
+      of ids: [String], in pages: [TEIPage], frameID: String
+    ) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
+      guard let at = pages.firstIndex(where: { serviceID(ofFacsimile: $0.facsimileURL) == frameID }) else {
+        return nil
+      }
+      return resolveQuoteSpans(of: ids, on: pages[at]) { offset in
+        let target = at + offset
+        return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
+      }
+    }
+
     /// A page's words as a quote's anchor counts them
     /// (`tei-line-word-v5`), in reading order: each its place, its surface
     /// as written on this page and what its `<w>` says of it. A word broken
@@ -821,6 +1072,34 @@
           lemma: $0.lemma, morphology: $0.msd, language: $0.language, wordClass: $0.wordClass, zones: $0.zones,
           id: $0.id)
       }
+    }
+
+    /// Assigns each unit in `units` (ordered by first component lowerBound) to
+    /// the index of the smallest sentence in `ordered` (ordered by lowerBound)
+    /// containing its start, in an O(W + S) ordered interval sweep.
+    private static func sentenceIndices(
+      for units: [TEIProjection.Unit], in ordered: [TEIProjection.Sentence]
+    ) -> [Int?] {
+      var result = Array<Int?>(repeating: nil, count: units.count)
+      guard !ordered.isEmpty else { return result }
+      var active: [Int] = []
+      var nextSentence = 0
+      for (unitIndex, unit) in units.enumerated() {
+        let start = unit.ranges[0].lowerBound
+        while nextSentence < ordered.count && ordered[nextSentence].range.lowerBound <= start {
+          if ordered[nextSentence].range.upperBound > start {
+            active.append(nextSentence)
+          }
+          nextSentence += 1
+        }
+        if !active.isEmpty {
+          active.removeAll { ordered[$0].range.upperBound <= start }
+        }
+        if let smallest = active.min(by: { ordered[$0].range.count < ordered[$1].range.count }) {
+          result[unitIndex] = smallest
+        }
+      }
+      return result
     }
 
     /// The sentence each word of a page is read in (user, 2026-11-01): the
@@ -839,6 +1118,7 @@
       let ordered = projection.sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
       // Each <s>'s sentence: its parts one.
       var numbers: [Int] = []
+      numbers.reserveCapacity(ordered.count)
       var count = 0
       var open: Int?
       for sentence in ordered {
@@ -850,11 +1130,12 @@
         }
         open = sentence.part == "I" || sentence.part == "M" ? numbers.last : nil
       }
+      let units = page.units
+      let assigned = sentenceIndices(for: units, in: ordered)
       var found: [TEIWordPlace: Int] = [:]
-      for unit in page.units {
-        let start = unit.range.lowerBound
-        let holding = ordered.indices.filter { ordered[$0].range.contains(start) }
-        guard let smallest = holding.min(by: { ordered[$0].range.count < ordered[$1].range.count }) else { continue }
+      found.reserveCapacity(units.count)
+      for (index, unit) in units.enumerated() {
+        guard let smallest = assigned[index] else { continue }
         found[.init(line: unit.line, word: unit.number)] = numbers[smallest]
       }
       return found
@@ -868,28 +1149,21 @@
     /// word broken over the page break is its whole surface, its parts on
     /// the pages it runs over, as an anchor names it (`quote(in:)`).
     public static func sentenceElements(in pages: [TEIPage]) -> [[TEISentence]] {
-      let projections = pages.map(\.projection)
-      return projections.indices.map { index in
-        let projection = projections[index]
+      return pages.indices.map { index in
+        let projection = pages[index].projection
         let ordered = projection.sentences.sorted { $0.range.lowerBound < $1.range.lowerBound }
         var held: [[TEIWord]] = Array(repeating: [], count: ordered.count)
-        for unit in pages[index].units {
-          let start = unit.range.lowerBound
-          let holding = ordered.indices.filter { ordered[$0].range.contains(start) }
-          guard let smallest = holding.min(by: { ordered[$0].range.count < ordered[$1].range.count }) else {
-            continue
-          }
-          var surface = unit.surface
-          if unit.runsOn {
-            for following in projections.dropFirst(index + 1) {
-              let continuation = following.leadingContinuation
-              surface += continuation.text
-              if continuation.ends { break }
-            }
+        let units = pages[index].units
+        let assigned = sentenceIndices(for: units, in: ordered)
+        for (unitIndex, unit) in units.enumerated() {
+          guard let smallest = assigned[unitIndex] else { continue }
+          let resolved = resolveWord(unit) { offset in
+            let target = index + offset
+            return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
           }
           held[smallest].append(
             TEIWord(
-              place: .init(line: unit.line, word: unit.number), surface: surface, element: unit.element,
+              place: .init(line: unit.line, word: unit.number), surface: resolved.surface, element: unit.element,
               lemma: unit.lemma, morphology: unit.msd, language: unit.language, wordClass: unit.wordClass,
               zones: unit.zones, id: unit.id))
         }
@@ -898,6 +1172,33 @@
           return TEISentence(id: ordered[at].id, part: ordered[at].part, text: text, words: held[at])
         }
       }
+    }
+
+    /// Subtracts sorted intervening ranges (notes / furniture that do not
+    /// enclose either selection endpoint) from `envelope`, skipping any
+    /// trailing newline synthesized immediately after an excluded block.
+    private static func subtractIntervening(
+      _ excluded: [Range<Int>], from envelope: Range<Int>, in scalars: [Unicode.Scalar]
+    ) -> [Range<Int>] {
+      let merged = coalesceAdjacent(excluded)
+      guard !merged.isEmpty else { return [envelope] }
+      var result: [Range<Int>] = []
+      var cursor = envelope.lowerBound
+      for cut in merged {
+        guard cut.upperBound > cursor else { continue }
+        guard cut.lowerBound < envelope.upperBound else { break }
+        if cursor < cut.lowerBound {
+          result.append(cursor..<cut.lowerBound)
+        }
+        cursor = min(cut.upperBound, envelope.upperBound)
+        if cursor < envelope.upperBound && cursor < scalars.count && scalars[cursor] == "\n" {
+          cursor += 1
+        }
+      }
+      if cursor < envelope.upperBound {
+        result.append(cursor..<envelope.upperBound)
+      }
+      return result
     }
 
     /// Where a quote reads in a document's pages: its words, found by
@@ -935,23 +1236,19 @@
       // explicitly continued sentence can take us beyond its two neighbours.
       let projection = pages[at].projection
       let units = pages[at].units
-      // Each word's whole surface: a word broken over the page break is its
-      // parts on the pages it runs over.
-      func located(_ position: TEIWordPosition, on index: Int) -> TEIProjection.Unit? {
+      // Each word's whole surface and participating page component ranges:
+      // a word broken over the page break is its parts on the pages it runs over.
+      func located(_ position: TEIWordPosition, on index: Int) -> ResolvedWord? {
         let onPage = index == at ? units : pages[index].units
         guard
           let unit = onPage.first(where: { $0.line == position.line && $0.number == position.word })
         else { return nil }
-        var surface = unit.surface
-        if unit.runsOn {
-          for following in pages.indices.dropFirst(index + 1) {
-            let continuation = pages[following].projection.leadingContinuation
-            surface += continuation.text
-            if continuation.ends { break }
-          }
+        let resolved = resolveWord(unit) { offset in
+          let target = index + offset
+          return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
         }
-        guard TEIProjection.fold(surface) == TEIProjection.fold(position.surface) else { return nil }
-        return unit
+        guard TEIProjection.fold(resolved.surface) == TEIProjection.fold(position.surface) else { return nil }
+        return resolved
       }
       var sorted: [Int: [TEIProjection.Sentence]] = [:]
       func ordered(_ index: Int) -> [TEIProjection.Sentence] {
@@ -976,36 +1273,69 @@
             page.sentences.filter { $0.range.contains(offset) }.min { $0.range.count < $1.range.count }?.range
           }
           var highlights: [String: [TEIHighlight]] = [:]
-          let opening = sentence(projection, holding: first.range.lowerBound)
-            ?? (first.range.lowerBound..<projection.size)
-          let closing = sentence(next, holding: max(last.range.upperBound - 1, 0))
-            ?? (0..<last.range.upperBound)
+          let firstStart = first.unit.ranges[0].lowerBound
+          let lastEnd = last.unit.ranges[last.unit.ranges.count - 1].upperBound
+          let opening = sentence(projection, holding: firstStart)
+            ?? (firstStart..<projection.size)
+          let closing = sentence(next, holding: max(lastEnd - 1, 0))
+            ?? (0..<lastEnd)
           highlights[frameID] = [
-            .init(min(opening.lowerBound, first.range.lowerBound)..<projection.size, kind: .sentence),
-            .init(first.range.lowerBound..<projection.size, kind: .title),
+            .init(min(opening.lowerBound, firstStart)..<projection.size, kind: .sentence),
+            .init(firstStart..<projection.size, kind: .title),
           ]
           highlights[endFrameID] = [
-            .init(0..<max(closing.upperBound, last.range.upperBound), kind: .sentence),
-            .init(0..<last.range.upperBound, kind: .title),
+            .init(0..<max(closing.upperBound, lastEnd), kind: .sentence),
+            .init(0..<lastEnd, kind: .title),
           ]
+          for continuation in last.pageRanges where continuation.pageOffset > 0 {
+            let pageIdx = at + 1 + continuation.pageOffset
+            guard pages.indices.contains(pageIdx) else { break }
+            let targetID = ids[pageIdx]
+            for range in continuation.ranges {
+              highlights[targetID, default: []].append(.init(range, kind: .title))
+            }
+          }
           return highlights
         }
         guard let first = located(start, on: at), let last = located(end, on: at),
-          first.range.lowerBound < last.range.upperBound
+          first.unit.ranges[0].lowerBound < last.unit.ranges[last.unit.ranges.count - 1].upperBound
         else { return nil }
-        let title: Range<Int>
+        let titleRanges: [Range<Int>]
+        let continuationPages: [(pageOffset: Int, ranges: [Range<Int>])]
         if let id = start.morphemeID {
-          guard let part = projection.morphemes[id], !part.isEmpty, first.element == "w",
-            first.range.contains(part.lowerBound), part.upperBound <= first.range.upperBound
+          guard let part = projection.morphemes[id], !part.isEmpty, first.unit.element == "w",
+            first.unit.contains(part)
           else { return nil }
-          title = part
+          titleRanges = [part]
+          continuationPages = []
+        } else if first.unit == last.unit {
+          titleRanges = coalesceAdjacent(first.unit.ranges)
+          continuationPages = first.pageRanges.filter { $0.pageOffset > 0 }
         } else {
-          title = first.range.lowerBound..<last.range.upperBound
+          let firstStart = first.unit.ranges[0].lowerBound
+          let firstEnd = first.unit.ranges[first.unit.ranges.count - 1].upperBound
+          let lastStart = last.unit.ranges[0].lowerBound
+          let lastEnd = last.unit.ranges[last.unit.ranges.count - 1].upperBound
+          let envelope = firstStart..<max(firstEnd, lastEnd)
+          let intervening = (projection.noteSpans.map(\.range) + projection.furniture).filter { span in
+            span.overlaps(envelope)
+              && !(span.lowerBound <= firstStart && firstEnd <= span.upperBound)
+              && !(span.lowerBound <= lastStart && lastEnd <= span.upperBound)
+          }
+          titleRanges = subtractIntervening(intervening, from: envelope, in: projection.scalars)
+          continuationPages = last.pageRanges.filter { $0.pageOffset > 0 }
         }
+        guard let firstTitle = titleRanges.first, let lastTitle = titleRanges.last else { return nil }
         var highlights: [String: [TEIHighlight]] = [:]
-        if let own = here.indices.filter({ i in
-          here[i].range.lowerBound <= title.lowerBound && title.upperBound <= here[i].range.upperBound
-        }).min(by: { here[$0].range.count < here[$1].range.count }) {
+        var usedExplicitSentence = false
+        let holdingAll = here.indices.filter { i in
+          titleRanges.allSatisfy { here[i].range.lowerBound <= $0.lowerBound && $0.upperBound <= here[i].range.upperBound }
+        }.min(by: { here[$0].range.count < here[$1].range.count })
+        let ownSentence: Int? = holdingAll ?? (first.unit == last.unit ? here.indices.filter { i in
+          here[i].range.lowerBound <= firstTitle.lowerBound && firstTitle.upperBound <= here[i].range.upperBound
+        }.min(by: { here[$0].range.count < here[$1].range.count }) : nil)
+        if let own = ownSentence {
+          usedExplicitSentence = true
           var low = own
           var high = own
           let continued = ["M", "F"]
@@ -1040,11 +1370,36 @@
         } else {
           // The words' lines: from the line end before the first to the line end after the last.
           let breaks = projection.breaks
-          let from = first.line >= 2 && first.line - 2 < breaks.count ? breaks[first.line - 2] : 0
-          let to = last.line - 1 < breaks.count ? breaks[last.line - 1] : projection.size
-          highlights[frameID, default: []].append(.init(min(from, title.lowerBound)..<max(to, title.upperBound), kind: .sentence))
+          let from = first.unit.line >= 2 && first.unit.line - 2 < breaks.count ? breaks[first.unit.line - 2] : 0
+          let lastLine = projection.line(at: max(lastTitle.upperBound - 1, firstTitle.lowerBound))
+          let to = lastLine - 1 < breaks.count ? breaks[lastLine - 1] : projection.size
+          highlights[frameID, default: []].append(
+            .init(min(from, firstTitle.lowerBound)..<max(to, lastTitle.upperBound), kind: .sentence))
         }
-        highlights[frameID, default: []].append(.init(title, kind: .title))
+        for title in titleRanges {
+          highlights[frameID, default: []].append(.init(title, kind: .title))
+        }
+        for continuation in continuationPages {
+          let pageIdx = at + continuation.pageOffset
+          guard pages.indices.contains(pageIdx), !continuation.ranges.isEmpty else { continue }
+          let targetID = ids[pageIdx]
+          if !usedExplicitSentence,
+            !(highlights[targetID]?.contains(where: { $0.kind == .sentence }) ?? false),
+            let contFirst = continuation.ranges.first, let contLast = continuation.ranges.last
+          {
+            let contProj = pages[pageIdx].projection
+            let contBreaks = contProj.breaks
+            let startLine = contProj.line(at: contFirst.lowerBound)
+            let endLine = contProj.line(at: max(contLast.upperBound - 1, contFirst.lowerBound))
+            let from = startLine >= 2 && startLine - 2 < contBreaks.count ? contBreaks[startLine - 2] : 0
+            let to = endLine - 1 < contBreaks.count ? contBreaks[endLine - 1] : contProj.size
+            highlights[targetID, default: []].append(
+              .init(min(from, contFirst.lowerBound)..<max(to, contLast.upperBound), kind: .sentence))
+          }
+          for range in continuation.ranges {
+            highlights[targetID, default: []].append(.init(range, kind: .title))
+          }
+        }
         return highlights
       }
       if spans.count == 1 { return marks(from: spans[0].start, to: spans[0].end) }
@@ -1077,7 +1432,7 @@
         guard !sentences.isEmpty else { continue }
         let titles = (highlights[id] ?? []).filter { $0.kind == .title }.map(\.range)
         for unit in page.units
-        where sentences.contains(where: { $0.overlaps(unit.range) }) {
+        where sentences.contains(where: { unit.overlaps($0) }) {
           found.append(
             (
               id,
@@ -1085,7 +1440,7 @@
                 place: .init(line: unit.line, word: unit.number), surface: unit.surface, element: unit.element,
                 lemma: unit.lemma, morphology: unit.msd, language: unit.language, wordClass: unit.wordClass,
                 zones: unit.zones, id: unit.id),
-              titles.contains { $0.overlaps(unit.range) }
+              titles.contains { unit.overlaps($0) }
             ))
         }
       }
@@ -1093,31 +1448,19 @@
     }
 
     /// The held sentence around an anchor, excluding the anchored text.
-    /// Uses the same validated surfaces, diplomatic projection and explicit
-    /// cross-page sentence continuation as the reader. No unseen text is added.
+    /// Uses the same validated surfaces, diplomatic projection, continuation
+    /// ownership and explicit cross-page sentence continuation as the reader.
+    /// No unseen text is added.
     public static func surroundingSentence(
       in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition
     ) -> String? {
       guard let highlights = quote(in: pages, frameID: frameID, start: start, end: end) else {
         return nil
       }
-      var excludedByPage = highlights.mapValues { $0.filter { $0.kind == .title }.map(\.range) }
-      if let at = pages.firstIndex(where: { serviceID(ofFacsimile: $0.facsimileURL) == frameID }),
-        pages[at].units.first(where: {
-          $0.line == end.line && $0.number == end.word
-        })?.runsOn == true
-      {
-        for page in pages.dropFirst(at + 1) {
-          let projection = page.projection
-          let id = serviceID(ofFacsimile: page.facsimileURL)
-          for word in projection.words {
-            guard word.part == "M" || word.part == "F" else { break }
-            excludedByPage[id, default: []].append(word.range)
-            if word.part == "F" { break }
-          }
-          if projection.leadingContinuation.ends { break }
-        }
-      }
+      // `quote` already emits `.title` highlights for all component ranges on
+      // every participating page, including leading cross-page continuations
+      // computed from the single canonical `leadingContinuation`.
+      let excludedByPage = highlights.mapValues { $0.filter { $0.kind == .title }.map(\.range) }
       var parts: [String] = []
       var seenIDs: Set<String> = []
       for page in pages {
@@ -1148,8 +1491,11 @@
     /// exactly as the whole document has it (so offsets counted in a page
     /// hold in the excerpt). Nil when no page reads that image.
     public static func excerpt(of xml: String, around serviceID: String, radius: Int = 1) -> String? {
-      guard let body = XMLFormatter.text(of: xml) else { return nil }
-      let breaks = pageBreaks(in: body)
+      guard let textInfo = TEIMarkup.elementContentWithContext(named: "text", in: xml, teiOnly: true),
+        !textInfo.isSelfClosing, textInfo.range.lowerBound < textInfo.range.upperBound
+      else { return nil }
+      let body = String(xml[textInfo.range])
+      let breaks = pageBreaks(in: body[...], initialNamespaces: textInfo.namespaces)
       guard
         let at = breaks.firstIndex(where: { self.serviceID(ofFacsimile: $0.facsimileURL) == serviceID })
       else { return nil }
@@ -1159,10 +1505,15 @@
       let last = overflow ? breaks.count - 1 : min(breaks.count - 1, sum)
       let end = last + 1 < breaks.count ? breaks[last + 1].tag.lowerBound : body.endIndex
       // The document's facsimile comes along: its pages' zones are there.
-      let root = XMLFormatter.opening("TEI", in: xml) ?? #"<TEI xmlns="http://www.tei-c.org/ns/1.0">"#
-      let opening = XMLFormatter.opening("text", in: xml) ?? "<text>"
+      let rootInfo = XMLFormatter.openingElement("TEI", in: xml)
+      let openingInfo = XMLFormatter.openingElement("text", in: xml)
+      let root = rootInfo?.tag ?? #"<TEI xmlns="http://www.tei-c.org/ns/1.0">"#
+      let rootClose = "</\(rootInfo?.rawName ?? "TEI")>"
+      let opening = openingInfo?.tag ?? "<text>"
+      let textClose = "</\(openingInfo?.rawName ?? "text")>"
       return root + TEIFacsimile.blocks(in: xml) + opening
-        + XMLFormatter.balancedSlice(of: body, range: breaks[first].tag.lowerBound..<end) + "</text></TEI>"
+        + XMLFormatter.balancedSlice(of: body, range: breaks[first].tag.lowerBound..<end)
+        + textClose + rootClose
     }
   }
 #endif

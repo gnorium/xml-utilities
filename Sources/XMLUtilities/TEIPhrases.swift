@@ -39,7 +39,7 @@
     /// inside it, its first part on this page); a phrase none of whose words
     /// is on the page is left out. Nested phrases are each listed.
     public static func phrases(of page: TEIPage) -> [TEIPhrase] {
-      let root = TEIMarkup.document(TEIProjection.normalized(page.markup))
+      let root = page.parsedRoot()
       let units = TEIProjection(root).units
       var found: [TEIPhrase] = []
       func starts(under element: TEIMarkup.Element) -> [Int] {
@@ -49,9 +49,9 @@
         }
       }
       func visit(_ element: TEIMarkup.Element, languages: [String]) {
-        let language = element.attribute("xml:lang")
-        let languages = language.isEmpty ? languages : languages + [language]
-        if element.name == "phr" {
+        let langAttr = element.attributes["xml:lang"]
+        let languages = langAttr.map { languages + [$0] } ?? languages
+        if !element.isSynthetic, element.name == "phr" {
           let starts = Set(starts(under: element))
           let members = units.filter { starts.contains($0.ranges[0].lowerBound) }
           if !members.isEmpty {

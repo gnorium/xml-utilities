@@ -68,8 +68,12 @@
       var found: [(element: TEIMarkup.Element, path: [TEIMarkup.Element])] = []
       func visit(_ element: TEIMarkup.Element, path: [TEIMarkup.Element]) {
         for child in element.elements {
-          found.append((child, path))
-          visit(child, path: path + [child])
+          if child.isSynthetic {
+            visit(child, path: path)
+          } else {
+            found.append((child, path))
+            visit(child, path: path + [child])
+          }
         }
       }
       visit(root, path: [])
@@ -87,7 +91,7 @@
     /// A sentence's words share the same document, projection and element spans.
     public static func encodings(of page: TEIPage, at places: Set<TEIWordPlace>) -> [TEIWordPlace: [TEIEncoding]] {
       guard !places.isEmpty else { return [:] }
-      let root = TEIMarkup.document(TEIProjection.normalized(page.markup))
+      let root = page.parsedRoot()
       let projection = TEIProjection(root)
       var spans: [ObjectIdentifier: Range<Int>] = [:]
       measure(root, into: &spans)
@@ -149,7 +153,7 @@
     /// elements in document order (`elements(of:)`): the elements around
     /// it, it, and the elements within it. Nil where there is none.
     public static func encoding(of page: TEIPage, element index: Int) -> [TEIEncoding]? {
-      let root = TEIMarkup.document(TEIProjection.normalized(page.markup))
+      let root = page.parsedRoot()
       let all = elements(of: root)
       guard index >= 0, index < all.count else { return nil }
       let opened = all[index].element

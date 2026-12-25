@@ -879,14 +879,16 @@ public enum TEIRendition {
 
   static func declarations(in root: TEIMarkup.Element) -> [String: String] {
     var result: [String: String] = [:]
-    func visit(_ node: TEIMarkup.Element) {
+    var stack: [TEIMarkup.Element] = [root]
+    while let node = stack.popLast() {
       if node.name == "rendition", ["", "css"].contains(node.attribute("scheme")), !node.attribute("xml:id").isEmpty {
         let id = node.attribute("xml:id")
         result[id] = id == typeAreaID ? typeAreaTokens(node.textContent) : tokens(node.textContent)
       }
-      for child in node.elements { visit(child) }
+      for case .element(let child) in node.children.reversed() {
+        stack.append(child)
+      }
     }
-    visit(root)
     return result
   }
 
