@@ -62,6 +62,18 @@
       laidOut(markup, keepingMixedContent: true)
     }
 
+    /// UTF-8 byte-exact equality (never Unicode canonically normalized), preserving
+    /// NFC vs NFD editorial edits across whole-page, surface, and batch gates (`F07`).
+    public static func bytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+      lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    /// True when `lhs` and `rhs` match byte-for-byte either raw or after
+    /// `XMLFormatter.formatted(_:)` layout normalization (`F07`).
+    public static func equalsFormattedOrRaw(_ lhs: String, _ rhs: String) -> Bool {
+      bytesEqual(lhs, rhs) || bytesEqual(formatted(lhs), formatted(rhs))
+    }
+
     /// `prettified` and `formatted`: element-only containers laid out alike;
     /// mixed content one printed line a row (`PrettyNode.printedLines`), or,
     /// `keepingMixedContent`, as written.
@@ -73,10 +85,12 @@
       var pending = ""
       root.lay(at: -1, in: "root", keepingMixedContent: keepingMixedContent, into: &items, pending: &pending)
       guard !items.isEmpty else { return markup }
+      let canBreak = PrettyItem.breakability(in: items)
       var out = items[0].text
+      out.reserveCapacity(markup.utf8.count)
       for index in 1..<items.count {
         let item = items[index]
-        if !item.space.isEmpty || PrettyItem.breakable(before: index, in: items) {
+        if !item.space.isEmpty || canBreak[index] {
           out += "\n" + String(repeating: "  ", count: max(item.indent, 0))
         }
         out += item.text
@@ -289,6 +303,7 @@
           ns.pop(rawName: info.rawName, localName: info.name)
           continue
         }
+        if ns.frames.count >= TEIMarkup.maxNestingDepth { return nil }
         let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
         let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
         let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
@@ -416,6 +431,51 @@
         projectionLeft == .separator || projectionRight == .separator
         || (projectionLeft == .word && projectionRight == .word)
       return reading && projection
+    }
+
+    /// Precomputes `breakable(before: index, in: items)` for every index in
+    /// `items` in two O(N) passes so long runs of `.silent` items (such as
+    /// consecutive XML comments) never trigger quadratic rescanning.
+    static func breakability(in items: [PrettyItem]) -> [Bool] {
+      let count = items.count
+      guard count > 0 else { return [] }
+      var leftReading = [Reading](repeating: .block, count: count)
+      var leftProjection = [Projection](repeating: .separator, count: count)
+      var rPrev = Reading.block
+      var pPrev = Projection.separator
+      for index in 0..<count {
+        let item = items[index]
+        let incomingR: Reading = item.space.isEmpty ? rPrev : .text
+        let incomingP: Projection = item.space.isEmpty ? pPrev : .separator
+        let rOut = item.reading.right != .silent ? item.reading.right : incomingR
+        let pOut = item.projection.right != .silent ? item.projection.right : incomingP
+        leftReading[index] = rOut
+        leftProjection[index] = pOut
+        rPrev = rOut
+        pPrev = pOut
+      }
+      var result = [Bool](repeating: false, count: count)
+      result[0] = true
+      var rAfter = Reading.block
+      var pAfter = Projection.separator
+      for index in stride(from: count - 1, through: 1, by: -1) {
+        let item = items[index]
+        let rHere = item.reading.left != .silent ? item.reading.left : rAfter
+        let pHere = item.projection.left != .silent ? item.projection.left : pAfter
+        let lr = leftReading[index - 1]
+        let lp = leftProjection[index - 1]
+        let reading = lr == .block || rHere == .block
+        let projection = lp == .separator || pHere == .separator || (lp == .word && pHere == .word)
+        result[index] = reading && projection
+        if !item.space.isEmpty {
+          rAfter = .text
+          pAfter = .separator
+        } else {
+          rAfter = rHere
+          pAfter = pHere
+        }
+      }
+      return result
     }
   }
 

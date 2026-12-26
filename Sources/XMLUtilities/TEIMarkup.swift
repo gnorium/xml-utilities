@@ -59,6 +59,11 @@
     /// `xml:space`) across a linear tag scan.
     struct NamespaceStack: Sendable {
       struct Frame: Sendable {
+        struct PreviousBinding: Sendable {
+          let key: String
+          let previous: String?
+        }
+
         let rawName: String
         let localName: String
         let prefix: String?
@@ -68,22 +73,36 @@
         let language: String?
         let space: String?
         let type: String?
+        fileprivate var previousBindings: [PreviousBinding]
+
+        init(
+          rawName: String, localName: String, prefix: String?, bindings: [String: String],
+          namespaceURI: String?, isTEI: Bool, language: String?, space: String?, type: String?
+        ) {
+          self.rawName = rawName
+          self.localName = localName
+          self.prefix = prefix
+          self.bindings = bindings
+          self.namespaceURI = namespaceURI
+          self.isTEI = isTEI
+          self.language = language
+          self.space = space
+          self.type = type
+          self.previousBindings = []
+        }
       }
 
-      private let initialBindings: [String: String]
+      private var active: [String: String]
       private(set) var frames: [Frame] = []
 
       init(initialBindings: [String: String] = [:]) {
-        self.initialBindings = initialBindings
+        self.active = initialBindings
       }
 
       func resolve(prefix: String?, ownBindings: [String: String] = [:]) -> String? {
         let key = prefix ?? ""
         if let own = ownBindings[key] { return own }
-        for frame in frames.reversed() {
-          if let uri = frame.bindings[key] { return uri }
-        }
-        return initialBindings[key]
+        return active[key]
       }
 
       func isTEI(prefix: String?, ownBindings: [String: String] = [:]) -> Bool {
@@ -94,13 +113,18 @@
       }
 
       var activeBindings: [String: String] {
-        var result = initialBindings
-        for frame in frames where !frame.bindings.isEmpty {
-          for (key, value) in frame.bindings {
-            result[key] = value
-          }
+        active
+      }
+
+      /// Active non-empty namespace prefix bindings inherited from enclosing
+      /// elements, sorted deterministically by prefix and excluding the
+      /// built-in `"xml"` prefix (`F08`).
+      func activePrefixBindings() -> [(prefix: String, uri: String)] {
+        active.compactMap { prefix, uri -> (prefix: String, uri: String)? in
+          guard !prefix.isEmpty, prefix != "xml", !uri.isEmpty else { return nil }
+          return (prefix: prefix, uri: uri)
         }
-        return result
+        .sorted { $0.prefix < $1.prefix }
       }
 
       static func namespaceBindings(in attrs: [String: String]) -> [String: String] {
@@ -138,13 +162,31 @@
       }
 
       mutating func pushFrame(_ frame: Frame) {
-        frames.append(frame)
+        var stored = frame
+        if !stored.bindings.isEmpty {
+          var undo: [Frame.PreviousBinding] = []
+          undo.reserveCapacity(stored.bindings.count)
+          for (key, value) in stored.bindings {
+            undo.append(Frame.PreviousBinding(key: key, previous: active[key]))
+            active[key] = value
+          }
+          stored.previousBindings = undo
+        } else {
+          stored.previousBindings = []
+        }
+        frames.append(stored)
       }
 
       mutating func truncate(to count: Int) {
-        if count < frames.count {
-          frames.removeSubrange(count...)
+        let target = max(0, count)
+        guard target < frames.count else { return }
+        for index in stride(from: frames.count - 1, through: target, by: -1) {
+          let undo = frames[index].previousBindings
+          for entry in undo.reversed() {
+            active[entry.key] = entry.previous
+          }
         }
+        frames.removeSubrange(target...)
       }
 
       mutating func push(
@@ -162,7 +204,7 @@
         let bindings = attrs.map(Self.namespaceBindings) ?? [:]
         let uri = resolve(prefix: prefix, ownBindings: bindings)
         let tei = isTEI(prefix: prefix, ownBindings: bindings)
-        frames.append(
+        pushFrame(
           Frame(
             rawName: rawName, localName: localName, prefix: prefix, bindings: bindings,
             namespaceURI: uri, isTEI: tei,
@@ -172,7 +214,7 @@
 
       mutating func pop(rawName: String, localName: String) {
         if let idx = frames.lastIndex(where: { $0.rawName == rawName }) {
-          frames.removeSubrange(idx...)
+          truncate(to: idx)
         }
       }
 
@@ -569,6 +611,7 @@
             ns.pop(rawName: info.rawName, localName: info.name)
             continue
           }
+          if ns.frames.count >= Self.maxNestingDepth { return nil }
           let parsedAttrs = NamespaceStack.hasXMLAttribute(in: token) ? attributes(in: token) : nil
           let ownBindings = parsedAttrs.map(NamespaceStack.namespaceBindings) ?? [:]
           let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
@@ -601,6 +644,7 @@
               }
             }
           } else {
+            if ns.frames.count >= Self.maxNestingDepth { return nil }
             let parsedAttrs = NamespaceStack.hasXMLAttribute(in: token) ? attributes(in: token) : nil
             let ownBindings = parsedAttrs.map(NamespaceStack.namespaceBindings) ?? [:]
             let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
@@ -645,6 +689,7 @@
             ns.pop(rawName: info.rawName, localName: info.name)
             continue
           }
+          if ns.frames.count >= Self.maxNestingDepth { return [] }
           let parsedAttrs = NamespaceStack.hasXMLAttribute(in: token) ? attributes(in: token) : nil
           let ownBindings = parsedAttrs.map(NamespaceStack.namespaceBindings) ?? [:]
           let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
@@ -686,6 +731,7 @@
             }
           }
         } else {
+          if ns.frames.count >= Self.maxNestingDepth { return [] }
           let parsedAttrs = NamespaceStack.hasXMLAttribute(in: token) ? attributes(in: token) : nil
           let ownBindings = parsedAttrs.map(NamespaceStack.namespaceBindings) ?? [:]
           let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)

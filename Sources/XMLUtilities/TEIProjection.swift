@@ -3,7 +3,7 @@
 
   /// A stretch of a page's reading to set apart, counted as the quotes service
   /// counts a page (`TEIProjection`): a quote's sentence, and its word.
-  public struct TEIHighlight: Sendable, Equatable {
+  public struct TEIHighlight: Sendable, Equatable, Hashable {
     public enum Kind: String, Sendable {
       /// The sentence a quote is: an `<s>`, or the passage an anchor
       /// names where no `<s>` holds its word.
@@ -42,7 +42,265 @@
   /// each symbol it prints a word (`symbols`), a mark that could not be read
   /// (TEI's gap in a MathML `<semantics>`, `isMathGap`) one U+FFFC as a gap
   /// is; a `<formula>` without MathML is left out.
-  struct TEIProjection: Sendable {
+  public struct TEIProjection: Sendable {
+    /// Reusable page-local index mapping word keys (`xml:id`, else first `@facs`
+    /// zone ID), `(line, word)` positions, morpheme-containing units, sorted
+    /// sentence intervals, and non-body note/furniture spans once per page (`F09`).
+    public struct PageWordIndex: Sendable {
+      /// Words of the page in reading order (matching `TEIRenderer.words(of:)`).
+      public let words: [TEIWord]
+      /// First word slot (index into `words`) for each non-empty `word.key`
+      /// (`xml:id`, else first `@facs` zone ID).
+      public let slotByID: [String: Int]
+      /// Word slot for each `(line, word)` place on the page.
+      public let slotByPlace: [TEIWordPlace: Int]
+      /// Sorted sentence spans (`lowerBound` ascending, `upperBound` descending on ties).
+      public let sentenceRanges: [Range<Int>]
+
+      let units: [TEIProjection.Unit]
+      let orderedSentences: [TEIProjection.Sentence]
+      let sentencePrefixMaxUpper: [Int]
+      let unitRangeIndex: [(range: Range<Int>, unitIndex: Int)]
+      let unitPrefixMaxUpper: [Int]
+      let nonBodySpans: [Range<Int>]
+      let nonBodyPrefixMaxUpper: [Int]
+
+      /// Returns the cached page-local word, position, and sentence index for `page`.
+      public init(page: TEIPage) {
+        self = page.wordIndex
+      }
+
+      /// Returns the cached page-local word, position, and sentence index for `page`.
+      public static func of(_ page: TEIPage) -> PageWordIndex {
+        page.wordIndex
+      }
+
+      init(projection: TEIProjection, units: [TEIProjection.Unit]) {
+        self.units = units
+        var words: [TEIWord] = []
+        words.reserveCapacity(units.count)
+        var slotByID: [String: Int] = [:]
+        slotByID.reserveCapacity(units.count)
+        var slotByPlace: [TEIWordPlace: Int] = [:]
+        slotByPlace.reserveCapacity(units.count)
+        var unitRanges: [(range: Range<Int>, unitIndex: Int)] = []
+        unitRanges.reserveCapacity(units.count)
+
+        for (i, unit) in units.enumerated() {
+          let place = TEIWordPlace(line: unit.line, word: unit.number)
+          let word = TEIWord(
+            place: place, surface: unit.surface, element: unit.element,
+            lemma: unit.lemma, morphology: unit.msd, language: unit.language,
+            wordClass: unit.wordClass, zones: unit.zones, id: unit.id)
+          words.append(word)
+          if slotByPlace[place] == nil {
+            slotByPlace[place] = i
+          }
+          let key = word.key
+          if !key.isEmpty, slotByID[key] == nil {
+            slotByID[key] = i
+          }
+          for part in unit.ranges where !part.isEmpty {
+            unitRanges.append((part, i))
+          }
+        }
+        self.words = words
+        self.slotByID = slotByID
+        self.slotByPlace = slotByPlace
+
+        unitRanges.sort {
+          if $0.range.lowerBound != $1.range.lowerBound {
+            return $0.range.lowerBound < $1.range.lowerBound
+          }
+          return $0.unitIndex < $1.unitIndex
+        }
+        var uPrefixMax: [Int] = []
+        uPrefixMax.reserveCapacity(unitRanges.count)
+        var runningUnitMax = Int.min
+        for entry in unitRanges {
+          if entry.range.upperBound > runningUnitMax { runningUnitMax = entry.range.upperBound }
+          uPrefixMax.append(runningUnitMax)
+        }
+        self.unitRangeIndex = unitRanges
+        self.unitPrefixMaxUpper = uPrefixMax
+
+        let sortedSentences = projection.sentences.sorted {
+          if $0.range.lowerBound != $1.range.lowerBound {
+            return $0.range.lowerBound < $1.range.lowerBound
+          }
+          return $0.range.upperBound > $1.range.upperBound
+        }
+        self.orderedSentences = sortedSentences
+        self.sentenceRanges = sortedSentences.map(\.range)
+
+        var sPrefixMax: [Int] = []
+        sPrefixMax.reserveCapacity(sortedSentences.count)
+        var runningSentenceMax = Int.min
+        for sentence in sortedSentences {
+          if sentence.range.upperBound > runningSentenceMax {
+            runningSentenceMax = sentence.range.upperBound
+          }
+          sPrefixMax.append(runningSentenceMax)
+        }
+        self.sentencePrefixMaxUpper = sPrefixMax
+
+        var combinedNonBody: [Range<Int>] = []
+        combinedNonBody.reserveCapacity(projection.noteSpans.count + projection.furniture.count)
+        for note in projection.noteSpans where !note.range.isEmpty {
+          combinedNonBody.append(note.range)
+        }
+        for furn in projection.furniture where !furn.isEmpty {
+          combinedNonBody.append(furn)
+        }
+        combinedNonBody.sort {
+          if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
+          return $0.upperBound < $1.upperBound
+        }
+        var nbPrefixMax: [Int] = []
+        nbPrefixMax.reserveCapacity(combinedNonBody.count)
+        var runningNonBodyMax = Int.min
+        for span in combinedNonBody {
+          if span.upperBound > runningNonBodyMax { runningNonBodyMax = span.upperBound }
+          nbPrefixMax.append(runningNonBodyMax)
+        }
+        self.nonBodySpans = combinedNonBody
+        self.nonBodyPrefixMaxUpper = nbPrefixMax
+      }
+
+      /// O(1) lookup of word slot by `xml:id` (or first `@facs` zone fallback `TEIWord.key`).
+      public func index(forID id: String) -> Int? { slotByID[id] }
+
+      /// O(1) lookup of `TEIWord` by `xml:id` (or first `@facs` zone fallback `TEIWord.key`).
+      public func word(forID id: String) -> TEIWord? { slotByID[id].map { words[$0] } }
+
+      /// O(1) lookup of word slot by `(line, word)` place.
+      public func index(at place: TEIWordPlace) -> Int? { slotByPlace[place] }
+
+      /// O(1) lookup of `TEIWord` by `(line, word)` place.
+      public func word(at place: TEIWordPlace) -> TEIWord? { slotByPlace[place].map { words[$0] } }
+
+      /// O(1) lookup of word slot by `(line, word)`.
+      public func index(line: Int, word: Int) -> Int? {
+        slotByPlace[TEIWordPlace(line: line, word: word)]
+      }
+
+      /// O(log S) lookup of the smallest sentence index in `sentenceRanges` containing `offset`.
+      public func smallestSentenceIndex(containing offset: Int) -> Int? {
+        guard offset < Int.max else { return nil }
+        return smallestSentenceIndex(enclosing: offset..<(offset + 1))
+      }
+
+      /// O(log S) lookup of the smallest sentence index in `sentenceRanges`
+      /// enclosing `subrange` (breaking equal-length ties by earliest index).
+      public func smallestSentenceIndex(enclosing subrange: Range<Int>) -> Int? {
+        guard !orderedSentences.isEmpty else { return nil }
+        var lo = 0
+        var hi = orderedSentences.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if orderedSentences[mid].range.lowerBound <= subrange.lowerBound {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        guard lo > 0 else { return nil }
+        var best: Int? = nil
+        var bestCount = Int.max
+        var i = lo - 1
+        while i >= 0 {
+          if sentencePrefixMaxUpper[i] < subrange.upperBound { break }
+          let r = orderedSentences[i].range
+          if r.upperBound >= subrange.upperBound {
+            let count = r.count
+            // Walking backward: `<=` guarantees earliest index wins equal-length ties.
+            if best == nil || count <= bestCount {
+              best = i
+              bestCount = count
+            }
+          }
+          i -= 1
+        }
+        return best
+      }
+
+      /// O(log S) lookup of the smallest sentence index enclosing every range in `ranges`.
+      public func smallestSentenceIndex(enclosingAll ranges: [Range<Int>]) -> Int? {
+        guard let first = ranges.first else { return nil }
+        var minLower = first.lowerBound
+        var maxUpper = first.upperBound
+        for r in ranges.dropFirst() {
+          if r.lowerBound < minLower { minLower = r.lowerBound }
+          if r.upperBound > maxUpper { maxUpper = r.upperBound }
+        }
+        return smallestSentenceIndex(enclosing: minLower..<maxUpper)
+      }
+
+      /// O(log W) lookup of the first unit containing `subrange` (e.g. a morpheme inside `<w>`).
+      func unit(containing subrange: Range<Int>) -> TEIProjection.Unit? {
+        guard !unitRangeIndex.isEmpty else { return nil }
+        var lo = 0
+        var hi = unitRangeIndex.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if unitRangeIndex[mid].range.lowerBound <= subrange.lowerBound {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        guard lo > 0 else { return nil }
+        var bestUnitIndex: Int? = nil
+        var i = lo - 1
+        while i >= 0 {
+          if unitPrefixMaxUpper[i] < subrange.upperBound { break }
+          let entry = unitRangeIndex[i]
+          if entry.range.upperBound >= subrange.upperBound {
+            if let current = bestUnitIndex {
+              if entry.unitIndex < current { bestUnitIndex = entry.unitIndex }
+            } else {
+              bestUnitIndex = entry.unitIndex
+            }
+          }
+          i -= 1
+        }
+        return bestUnitIndex.map { units[$0] }
+      }
+
+      /// O(log N + k) lookup of non-body spans overlapping `envelope` that do
+      /// not enclose either `[firstStart..<firstEnd]` or `[lastStart..<lastEnd]`.
+      func interveningNonBodySpans(
+        in envelope: Range<Int>, firstStart: Int, firstEnd: Int, lastStart: Int, lastEnd: Int
+      ) -> [Range<Int>] {
+        guard !nonBodySpans.isEmpty else { return [] }
+        // Find all spans with `lowerBound < envelope.upperBound`.
+        var lo = 0
+        var hi = nonBodySpans.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if nonBodySpans[mid].lowerBound < envelope.upperBound {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        guard lo > 0 else { return [] }
+        var result: [Range<Int>] = []
+        var i = lo - 1
+        while i >= 0 {
+          if nonBodyPrefixMaxUpper[i] <= envelope.lowerBound { break }
+          let span = nonBodySpans[i]
+          if span.upperBound > envelope.lowerBound
+            && !(span.lowerBound <= firstStart && firstEnd <= span.upperBound)
+            && !(span.lowerBound <= lastStart && lastEnd <= span.upperBound)
+          {
+            result.append(span)
+          }
+          i -= 1
+        }
+        return result
+      }
+    }
     /// Where a text node starts, and whether the projection counts it: one it
     /// leaves out stands at the point where it would be.
     struct Position {
@@ -1130,28 +1388,39 @@
     ) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
       guard !ids.isEmpty else { return nil }
       let projection = page.projection
-      let units = page.units
+      let wordIndex = page.wordIndex
       func position(_ unit: TEIProjection.Unit, part: String? = nil) -> TEIWordPosition {
         let resolved = resolveWord(unit, following: following)
         return .init(line: unit.line, word: unit.number, surface: resolved.surface, morphemeID: part)
       }
       func member(_ place: TEIWordPlace) -> TEIProjection.Unit? {
-        units.first { $0.line == place.line && $0.number == place.word }
+        wordIndex.slotByPlace[place].map { wordIndex.units[$0] }
       }
-      lazy var phrases = Self.phrases(of: page)
+      var phrasesByID: [String: TEIPhrase]? = nil
+      func phrase(for id: String) -> TEIPhrase? {
+        if phrasesByID == nil {
+          var map: [String: TEIPhrase] = [:]
+          for item in Self.phrases(of: page) where !item.id.isEmpty && map[item.id] == nil {
+            map[item.id] = item
+          }
+          phrasesByID = map
+        }
+        return phrasesByID?[id]
+      }
       var spans: [(start: TEIWordPosition, end: TEIWordPosition)] = []
+      spans.reserveCapacity(ids.count)
       for id in ids {
         guard !id.isEmpty else { return nil }
         if let part = projection.morphemes[id] {
-          guard !part.isEmpty, let word = units.first(where: { $0.contains(part) }),
+          guard !part.isEmpty, let word = wordIndex.unit(containing: part),
             word.element == "w"
           else { return nil }
           let at = position(word, part: id)
           spans.append((at, at))
-        } else if let unit = units.first(where: { ($0.id.isEmpty ? $0.zones.first : $0.id) == id }) {
-          let at = position(unit)
+        } else if let slot = wordIndex.slotByID[id] {
+          let at = position(wordIndex.units[slot])
           spans.append((at, at))
-        } else if let phrase = phrases.first(where: { $0.id == id }),
+        } else if let phrase = phrase(for: id),
           let first = phrase.words.first.flatMap(member), let last = phrase.words.last.flatMap(member)
         {
           spans.append((position(first), position(last)))
@@ -1192,12 +1461,7 @@
     /// over the page break is its part on this page; the part a page begins
     /// with belongs to the previous page's word.
     public static func words(of page: TEIPage) -> [TEIWord] {
-      page.units.map {
-        TEIWord(
-          place: .init(line: $0.line, word: $0.number), surface: $0.surface, element: $0.element,
-          lemma: $0.lemma, morphology: $0.msd, language: $0.language, wordClass: $0.wordClass, zones: $0.zones,
-          id: $0.id)
-      }
+      page.wordIndex.words
     }
 
     /// Assigns each unit in `units` (ordered by first component lowerBound) to
@@ -1228,15 +1492,6 @@
       return result
     }
 
-    private static func orderedSentences(of projection: TEIProjection) -> [TEIProjection.Sentence] {
-      projection.sentences.sorted {
-        if $0.range.lowerBound != $1.range.lowerBound {
-          return $0.range.lowerBound < $1.range.lowerBound
-        }
-        return $0.range.upperBound > $1.range.upperBound
-      }
-    }
-
     /// The sentence each word of a page is read in (user, 2026-11-01): the
     /// smallest `<s>` of the page holding the word's start, by its place
     /// among the page's sentences in reading order, from 0, as a quote's
@@ -1251,8 +1506,8 @@
     /// sentence. A part the page opens with continues the page before and is
     /// a sentence of its own here.
     public static func sentences(of page: TEIPage) -> [TEIWordPlace: Int] {
-      let projection = page.projection
-      let ordered = orderedSentences(of: projection)
+      let wordIndex = page.wordIndex
+      let ordered = wordIndex.orderedSentences
       // Each <s>'s sentence: its parts one within its logical stream.
       var numbers: [Int] = []
       numbers.reserveCapacity(ordered.count)
@@ -1269,7 +1524,7 @@
         numbers.append(number)
         openByStream[sentence.stream] = sentence.part == "I" || sentence.part == "M" ? number : nil
       }
-      let units = page.units
+      let units = wordIndex.units
       let assigned = sentenceIndices(for: units, in: ordered)
       var found: [TEIWordPlace: Int] = [:]
       found.reserveCapacity(units.count)
@@ -1294,7 +1549,8 @@
 
       for (pageIndex, page) in pages.enumerated() {
         let projection = page.projection
-        let ordered = orderedSentences(of: projection)
+        let wordIndex = page.wordIndex
+        let ordered = wordIndex.orderedSentences
 
         var noteStreamByID: [Int: TEISentenceOrdinal.Stream] = [:]
         for (depth, noteID) in projection.syntheticNoteIDs.enumerated() {
@@ -1333,7 +1589,7 @@
           openOrdinalByStream[stream] = sentence.part == "I" || sentence.part == "M" ? ordinal : nil
         }
 
-        let units = page.units
+        let units = wordIndex.units
         let assigned = sentenceIndices(for: units, in: ordered)
         var pageMap: [TEIWordPlace: TEISentenceOrdinal] = [:]
         pageMap.reserveCapacity(units.count)
@@ -1355,11 +1611,16 @@
       in pages: [TEIPage]
     ) -> Bool {
       guard spans.count > 1 else { return true }
-      let ids = pages.map { serviceID(ofFacsimile: $0.facsimileURL) }
+      var indexByID: [String: Int] = [:]
+      indexByID.reserveCapacity(pages.count)
+      for (i, page) in pages.enumerated() {
+        let id = serviceID(ofFacsimile: page.facsimileURL)
+        if indexByID[id] == nil { indexByID[id] = i }
+      }
       let ordinals = sentenceStreamOrdinals(in: pages)
       for (before, after) in zip(spans, spans.dropFirst()) {
-        guard let last = ids.firstIndex(of: before.endFrameID ?? before.startFrameID),
-          let next = ids.firstIndex(of: after.startFrameID), next >= last,
+        guard let last = indexByID[before.endFrameID ?? before.startFrameID],
+          let next = indexByID[after.startFrameID], next >= last,
           let closing = ordinals[last][before.end],
           let opening = ordinals[next][after.start]
         else { return false }
@@ -1380,9 +1641,10 @@
     public static func sentenceElements(in pages: [TEIPage]) -> [[TEISentence]] {
       return pages.indices.map { index in
         let projection = pages[index].projection
-        let ordered = orderedSentences(of: projection)
+        let wordIndex = pages[index].wordIndex
+        let ordered = wordIndex.orderedSentences
         var held: [[TEIWord]] = Array(repeating: [], count: ordered.count)
-        let units = pages[index].units
+        let units = wordIndex.units
         let assigned = sentenceIndices(for: units, in: ordered)
         for (unitIndex, unit) in units.enumerated() {
           guard let smallest = assigned[unitIndex] else { continue }
@@ -1464,14 +1726,14 @@
       // A quote normally needs only its own leaf. A broken word or an
       // explicitly continued sentence can take us beyond its two neighbours.
       let projection = pages[at].projection
-      let units = pages[at].units
+      let pageWordIndex = pages[at].wordIndex
       // Each word's whole surface and participating page component ranges:
       // a word broken over the page break is its parts on the pages it runs over.
       func located(_ position: TEIWordPosition, on index: Int) -> ResolvedWord? {
-        let onPage = index == at ? units : pages[index].units
-        guard
-          let unit = onPage.first(where: { $0.line == position.line && $0.number == position.word })
+        let wordIndex = index == at ? pageWordIndex : pages[index].wordIndex
+        guard let slot = wordIndex.slotByPlace[TEIWordPlace(line: position.line, word: position.word)]
         else { return nil }
+        let unit = wordIndex.units[slot]
         let resolved = resolveWord(unit) { offset in
           let target = index + offset
           return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
@@ -1479,12 +1741,8 @@
         guard TEIProjection.fold(resolved.surface) == TEIProjection.fold(position.surface) else { return nil }
         return resolved
       }
-      var sorted: [Int: [TEIProjection.Sentence]] = [:]
       func ordered(_ index: Int) -> [TEIProjection.Sentence] {
-        if let cached = sorted[index] { return cached }
-        let sentences = orderedSentences(of: pages[index].projection)
-        sorted[index] = sentences
-        return sentences
+        (index == at ? pageWordIndex : pages[index].wordIndex).orderedSentences
       }
       func sentenceChain(startingAt own: Int, on startPage: Int) -> [(page: Int, sentence: TEIProjection.Sentence)] {
         let startSentences = ordered(startPage)
@@ -1601,17 +1859,19 @@
             let last = located(end, on: at + 1)
           else { return nil }
           let next = pages[at + 1].projection
+          let nextWordIndex = pages[at + 1].wordIndex
           // Each page's part of the sentence and of the words: the first
           // page from the first word on, the next up to the last.
-          func sentence(_ page: TEIProjection, holding offset: Int) -> Range<Int>? {
-            page.sentences.filter { $0.range.contains(offset) }.min { $0.range.count < $1.range.count }?.range
-          }
           var highlights: [String: [TEIHighlight]] = [:]
           let firstStart = first.unit.ranges[0].lowerBound
           let lastEnd = last.unit.ranges[last.unit.ranges.count - 1].upperBound
-          let opening = sentence(projection, holding: firstStart)
+          let opening =
+            pageWordIndex.smallestSentenceIndex(containing: firstStart).map { here[$0].range }
             ?? (firstStart..<projection.size)
-          let closing = sentence(next, holding: max(lastEnd - 1, 0))
+          let closing =
+            nextWordIndex.smallestSentenceIndex(containing: max(lastEnd - 1, 0)).map {
+              nextWordIndex.orderedSentences[$0].range
+            }
             ?? (0..<lastEnd)
           highlights[frameID] = [
             .init(min(opening.lowerBound, firstStart)..<projection.size, kind: .sentence),
@@ -1651,38 +1911,27 @@
           let lastStart = last.unit.ranges[0].lowerBound
           let lastEnd = last.unit.ranges[last.unit.ranges.count - 1].upperBound
           let envelope = firstStart..<max(firstEnd, lastEnd)
-          let intervening = (projection.noteSpans.map(\.range) + projection.furniture).filter { span in
-            span.overlaps(envelope)
-              && !(span.lowerBound <= firstStart && firstEnd <= span.upperBound)
-              && !(span.lowerBound <= lastStart && lastEnd <= span.upperBound)
-          }
+          let intervening = pageWordIndex.interveningNonBodySpans(
+            in: envelope, firstStart: firstStart, firstEnd: firstEnd, lastStart: lastStart, lastEnd: lastEnd)
           titleRanges = subtractIntervening(intervening, from: envelope, in: projection.scalars)
           continuationPages = last.pageRanges.filter { $0.pageOffset > 0 }
         }
         guard let firstTitle = titleRanges.first, let lastTitle = titleRanges.last else { return nil }
         var highlights: [String: [TEIHighlight]] = [:]
         var usedExplicitSentence = false
-        let holdingAll = here.indices.filter { i in
-          titleRanges.allSatisfy { here[i].range.lowerBound <= $0.lowerBound && $0.upperBound <= here[i].range.upperBound }
-        }.min(by: { here[$0].range.count < here[$1].range.count })
+        let holdingAll = pageWordIndex.smallestSentenceIndex(enclosingAll: titleRanges)
         var chain: [(page: Int, sentence: TEIProjection.Sentence)]?
         if let own = holdingAll {
           chain = sentenceChain(startingAt: own, on: at)
         } else if first.unit == last.unit {
-          if let own = here.indices.filter({ i in
-            here[i].range.lowerBound <= firstTitle.lowerBound && firstTitle.upperBound <= here[i].range.upperBound
-          }).min(by: { here[$0].range.count < here[$1].range.count }) {
+          if let own = pageWordIndex.smallestSentenceIndex(enclosing: firstTitle) {
             chain = sentenceChain(startingAt: own, on: at)
           }
         } else {
           let firstAnchor = first.unit.ranges[0]
           let lastAnchor = last.unit.ranges[last.unit.ranges.count - 1]
-          if let startOwn = here.indices.filter({ i in
-            here[i].range.lowerBound <= firstAnchor.lowerBound && firstAnchor.upperBound <= here[i].range.upperBound
-          }).min(by: { here[$0].range.count < here[$1].range.count }),
-            let endOwn = here.indices.filter({ i in
-              here[i].range.lowerBound <= lastAnchor.lowerBound && lastAnchor.upperBound <= here[i].range.upperBound
-            }).min(by: { here[$0].range.count < here[$1].range.count })
+          if let startOwn = pageWordIndex.smallestSentenceIndex(enclosing: firstAnchor),
+            let endOwn = pageWordIndex.smallestSentenceIndex(enclosing: lastAnchor)
           {
             let candidate = sentenceChain(startingAt: startOwn, on: at)
             if candidate.contains(where: { $0.page == at && $0.sentence == here[endOwn] }) {
@@ -1732,15 +1981,36 @@
       }
       if spans.count == 1 { return marks(from: spans[0].start, to: spans[0].end) }
       var highlights: [String: [TEIHighlight]] = [:]
+      var seenByFrame: [String: Set<TEIHighlight>] = [:]
       for span in spans {
         guard let own = marks(from: span.start, to: span.end) else { return nil }
         for (id, ranges) in own {
-          for mark in ranges where !(highlights[id]?.contains(mark) ?? false) {
+          for mark in ranges where seenByFrame[id, default: []].insert(mark).inserted {
             highlights[id, default: []].append(mark)
           }
         }
       }
       return highlights
+    }
+
+    private static func unitOverlapsMerged(_ unit: TEIProjection.Unit, in merged: [Range<Int>]) -> Bool {
+      guard !merged.isEmpty else { return false }
+      for r in unit.ranges where !r.isEmpty {
+        var lo = 0
+        var hi = merged.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if merged[mid].upperBound <= r.lowerBound {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        if lo < merged.count && merged[lo].lowerBound < r.upperBound {
+          return true
+        }
+      }
+      return false
     }
 
     /// The words a quote reads, in reading order (user, 2026-10-09):
@@ -1758,11 +2028,10 @@
       var found: [(frameID: String, word: TEIWord, isTitle: Bool)] = []
       for (pageIndex, page) in pages.enumerated() {
         let id = serviceID(ofFacsimile: page.facsimileURL)
-        let sentences = (highlights[id] ?? []).filter { $0.kind == .sentence }.map(\.range)
+        let sentences = coalesceAdjacent((highlights[id] ?? []).filter { $0.kind == .sentence }.map(\.range))
         guard !sentences.isEmpty else { continue }
-        let titles = (highlights[id] ?? []).filter { $0.kind == .title }.map(\.range)
-        for unit in page.units
-        where sentences.contains(where: { unit.overlaps($0) }) {
+        let titles = coalesceAdjacent((highlights[id] ?? []).filter { $0.kind == .title }.map(\.range))
+        for unit in page.units where unitOverlapsMerged(unit, in: sentences) {
           let resolved = resolveWord(unit) { offset in
             let target = pageIndex + offset
             return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
@@ -1774,7 +2043,7 @@
                 place: .init(line: unit.line, word: unit.number), surface: resolved.surface, element: unit.element,
                 lemma: unit.lemma, morphology: unit.msd, language: unit.language, wordClass: unit.wordClass,
                 zones: unit.zones, id: unit.id),
-              titles.contains { unit.overlaps($0) }
+              unitOverlapsMerged(unit, in: titles)
             ))
         }
       }
@@ -1794,25 +2063,47 @@
       // `quote` already emits `.title` highlights for all component ranges on
       // every participating page, including leading cross-page continuations
       // computed from the single canonical `leadingContinuation`.
-      let excludedByPage = highlights.mapValues { $0.filter { $0.kind == .title }.map(\.range) }
+      let excludedByPage = highlights.mapValues {
+        coalesceAdjacent($0.filter { $0.kind == .title }.map(\.range))
+      }
       var parts: [String] = []
       var seenIDs: Set<String> = []
       for page in pages {
         let id = serviceID(ofFacsimile: page.facsimileURL)
         guard seenIDs.insert(id).inserted, let marked = highlights[id] else { continue }
         let projection = page.projection
+        let scalars = projection.scalars
         let excluded = excludedByPage[id] ?? []
         for sentence in marked where sentence.kind == .sentence {
-          var fragment = ""
-          for offset in sentence.range {
-            guard offset >= 0, offset < projection.scalars.count else { break }
-            if excluded.contains(where: { $0.contains(offset) }) {
-              fragment += " "
-            } else {
-              fragment.unicodeScalars.append(projection.scalars[offset])
+          let lower = max(0, sentence.range.lowerBound)
+          let upper = min(scalars.count, sentence.range.upperBound)
+          guard lower < upper else { continue }
+          var fragment = String.UnicodeScalarView()
+          fragment.reserveCapacity(upper - lower)
+          var cursor = lower
+          // Binary search for the first excluded span whose upperBound > lower.
+          var lo = 0
+          var hi = excluded.count
+          while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if excluded[mid].upperBound <= lower { lo = mid + 1 } else { hi = mid }
+          }
+          var cutIdx = lo
+          while cutIdx < excluded.count && excluded[cutIdx].lowerBound < upper {
+            let cut = excluded[cutIdx]
+            cutIdx += 1
+            if cursor < cut.lowerBound {
+              fragment.append(contentsOf: scalars[cursor..<cut.lowerBound])
+            }
+            if cut.upperBound > cursor {
+              fragment.append(" ")
+              cursor = min(cut.upperBound, upper)
             }
           }
-          parts.append(fragment)
+          if cursor < upper {
+            fragment.append(contentsOf: scalars[cursor..<upper])
+          }
+          parts.append(String(fragment))
         }
       }
       let context = parts.joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(
@@ -1823,31 +2114,36 @@
     /// A document cut down to the pages around one: the page reading
     /// `serviceID` and up to `radius` pages either side, each page's markup
     /// exactly as the whole document has it (so offsets counted in a page
-    /// hold in the excerpt). Nil when no page reads that image.
+    /// hold in the excerpt) and carrying ONLY the `<surface>` element(s)
+    /// referenced by the included pages. Nil when no page reads that image.
     public static func excerpt(of xml: String, around serviceID: String, radius: Int = 1) -> String? {
-      guard let textInfo = TEIMarkup.elementContentWithContext(named: "text", in: xml, teiOnly: true),
-        !textInfo.isSelfClosing, textInfo.range.lowerBound < textInfo.range.upperBound
-      else { return nil }
-      let body = String(xml[textInfo.range])
-      let breaks = pageBreaks(in: body[...], initialNamespaces: textInfo.namespaces)
-      guard
-        let at = breaks.firstIndex(where: { self.serviceID(ofFacsimile: $0.facsimileURL) == serviceID })
-      else { return nil }
+      let index = buildPageRangeIndex(in: xml)
+      guard index.hasText, let at = index.serviceToIndex[serviceID] else { return nil }
       let clampedRadius = max(0, radius)
       let first = at > clampedRadius ? at - clampedRadius : 0
       let (sum, overflow) = at.addingReportingOverflow(clampedRadius)
-      let last = overflow ? breaks.count - 1 : min(breaks.count - 1, sum)
-      let end = last + 1 < breaks.count ? breaks[last + 1].tag.lowerBound : body.endIndex
-      // The document's facsimile comes along: its pages' zones are there.
-      let rootInfo = XMLFormatter.openingElement("TEI", in: xml)
-      let openingInfo = XMLFormatter.openingElement("text", in: xml)
-      let root = rootInfo?.tag ?? #"<TEI xmlns="http://www.tei-c.org/ns/1.0">"#
-      let rootClose = "</\(rootInfo?.rawName ?? "TEI")>"
-      let opening = openingInfo?.tag ?? "<text>"
-      let textClose = "</\(openingInfo?.rawName ?? "text")>"
-      return root + TEIFacsimile.blocks(in: xml) + opening
-        + XMLFormatter.balancedSlice(of: body, range: breaks[first].tag.lowerBound..<end)
-        + textClose + rootClose
+      let last = overflow ? index.ranges.count - 1 : min(index.ranges.count - 1, sum)
+      let included = Array(index.ranges[first...last])
+      let sliceStart = index.ranges[first].tag.lowerBound
+      let sliceEnd = last + 1 < index.ranges.count ? index.ranges[last + 1].tag.lowerBound : index.ranges[last].rawRange.upperBound
+      let facsimile = selectiveFacsimile(for: included, in: xml, index: index)
+      let prefix = index.ranges[first].openPrefixBeforeTag
+      let suffix = index.ranges[last].closeSuffix
+      let bodySlice = xml[sliceStart..<sliceEnd]
+      var out = ""
+      out.reserveCapacity(
+        index.rootOpen.utf8.count + facsimile.utf8.count + index.textOpen.utf8.count
+          + prefix.utf8.count + bodySlice.utf8.count + suffix.utf8.count
+          + index.textClose.utf8.count + index.rootClose.utf8.count)
+      out += index.rootOpen
+      out += facsimile
+      out += index.textOpen
+      out += prefix
+      out += bodySlice
+      out += suffix
+      out += index.textClose
+      out += index.rootClose
+      return out
     }
   }
 #endif

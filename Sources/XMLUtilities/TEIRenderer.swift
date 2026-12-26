@@ -1,3 +1,224 @@
+/// Canonical TEI search-normalization rules shared by the server page indexer
+/// (`ReaderPages`) and the Embedded Swift browser Find bar (`ArtifactFindView`).
+/// Compiled on both server and WASI without `Foundation` or Swift stdlib
+/// Unicode-normalization triggers.
+public enum TEISearchNormalization {
+  /// Exact Unicode hyphens stripped immediately before `<lb break="no"/>`:
+  /// `U+002D` (`-`), `U+2010` (`‐`), `U+2011` (`‑`), `U+00AD` (soft hyphen),
+  /// `U+00AC` (`¬`), and `U+2E17` (`⸗`).
+  public static func isLineBreakHyphen(_ scalar: UInt32) -> Bool {
+    scalar == 0x002D
+      || scalar == 0x2010
+      || scalar == 0x2011
+      || scalar == 0x00AD
+      || scalar == 0x00AC
+      || scalar == 0x2E17
+  }
+
+  /// Strips at most one trailing line-break hyphen from a UTF-8 buffer.
+  public static func stripTrailingLineBreakHyphen(from utf8: inout [UInt8]) {
+    let count = utf8.count
+    guard count > 0 else { return }
+    if utf8[count - 1] == 0x2D {
+      utf8.removeLast()
+      return
+    }
+    if count >= 2, utf8[count - 2] == 0xC2 {
+      let last = utf8[count - 1]
+      if last == 0xAD || last == 0xAC {
+        utf8.removeLast(2)
+        return
+      }
+    }
+    if count >= 3, utf8[count - 3] == 0xE2 {
+      let mid = utf8[count - 2]
+      let last = utf8[count - 1]
+      if mid == 0x80 && (last == 0x90 || last == 0x91) {
+        utf8.removeLast(3)
+        return
+      }
+      if mid == 0xB8 && last == 0x97 {
+        utf8.removeLast(3)
+        return
+      }
+    }
+  }
+
+  /// Whether a BMP UTF-16 code unit counts as a search space (folded to ASCII `0x20`):
+  /// ASCII controls/space (`<= U+0020`), `U+00A0` (NBSP), `U+2000...U+200A`,
+  /// `U+202F` (narrow NBSP), and `U+3000` (ideographic space).
+  public static func isSearchSpace(_ unit: UInt16) -> Bool {
+    unit <= 0x20
+      || unit == 0xA0
+      || (unit >= 0x2000 && unit <= 0x200A)
+      || unit == 0x202F
+      || unit == 0x3000
+  }
+
+  /// Returns the UTF-8 byte length of a search-space scalar starting at `index`
+  /// in `utf8`, or `0` if `utf8[index...]` does not begin with a search space.
+  public static func searchSpaceUTF8Length(in utf8: [UInt8], at index: Int) -> Int {
+    guard index < utf8.count else { return 0 }
+    let b0 = utf8[index]
+    if b0 <= 0x20 { return 1 }
+    if b0 == 0xC2, index + 1 < utf8.count, utf8[index + 1] == 0xA0 {
+      return 2
+    }
+    if b0 == 0xE2, index + 2 < utf8.count, utf8[index + 1] == 0x80 {
+      let b2 = utf8[index + 2]
+      if (b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xAF {
+        return 3
+      }
+    }
+    if b0 == 0xE3, index + 2 < utf8.count, utf8[index + 1] == 0x80, utf8[index + 2] == 0x80 {
+      return 3
+    }
+    return 0
+  }
+
+  /// Expands a Unicode alphabetic presentation-form ligature (`U+FB00...U+FB06`:
+  /// `ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ`) into folded ASCII lowercase UTF-16 code units (`ﬅ` folds
+  /// its long s to `s`), or `nil` for other units.
+  public static func ligatureLetters(_ unit: UInt16) -> [UInt16]? {
+    switch unit {
+    case 0xFB00: return [0x66, 0x66]
+    case 0xFB01: return [0x66, 0x69]
+    case 0xFB02: return [0x66, 0x6C]
+    case 0xFB03: return [0x66, 0x66, 0x69]
+    case 0xFB04: return [0x66, 0x66, 0x6C]
+    case 0xFB05, 0xFB06: return [0x73, 0x74]
+    default: return nil
+    }
+  }
+
+  /// Folds a single BMP UTF-16 code unit for search comparison: Latin (ASCII &
+  /// Latin-1), Greek, and Cyrillic capitals to lowercase; long s (`U+017F` `ſ`)
+  /// to `s`; curly apostrophe (`U+2019` `’`) to straight apostrophe (`'`).
+  public static func fold(_ unit: UInt16) -> UInt16 {
+    switch unit {
+    case 0x41...0x5A: return unit + 0x20
+    case 0xC0...0xDE where unit != 0xD7: return unit + 0x20
+    case 0x17F: return 0x73
+    case 0x2019: return 0x27
+    case 0x391...0x3A9 where unit != 0x3A2: return unit + 0x20
+    case 0x400...0x40F: return unit + 0x50
+    case 0x410...0x42F: return unit + 0x20
+    default: return unit
+    }
+  }
+
+  /// Normalizes UTF-16 code units for search matching (collapsing runs of
+  /// `isSearchSpace` to a single ASCII space `0x20`, trimming leading/trailing
+  /// spaces, expanding `U+FB00...U+FB06` ligatures, and folding case, long s,
+  /// and curly apostrophes).
+  public static func normalizeSearchUnits(_ units: [UInt16]) -> [UInt16] {
+    var out: [UInt16] = []
+    out.reserveCapacity(units.count)
+    for unit in units {
+      if isSearchSpace(unit) {
+        if let last = out.last, last != 0x20 {
+          out.append(0x20)
+        }
+      } else if let letters = ligatureLetters(unit) {
+        for letter in letters {
+          out.append(letter)
+        }
+      } else {
+        out.append(fold(unit))
+      }
+    }
+    if let last = out.last, last == 0x20 {
+      out.removeLast()
+    }
+    return out
+  }
+
+  /// Expands ligature presentation forms (`U+FB00...U+FB06`), folds case, long s
+  /// (`ſ` -> `s`), and curly apostrophe (`’` -> `'`), and collapses runs of
+  /// `isSearchSpace` to a single ASCII space (`0x20`) via pure UTF-8 decoding.
+  public static func foldSearchText(_ text: String) -> String {
+    let utf8 = Array(text.utf8)
+    let count = utf8.count
+    var out: [UInt8] = []
+    out.reserveCapacity(count)
+    var i = 0
+    while i < count {
+      let b0 = utf8[i]
+      let scalar: UInt32
+      let step: Int
+      if b0 < 0x80 {
+        scalar = UInt32(b0)
+        step = 1
+      } else if (b0 & 0xE0) == 0xC0, i + 1 < count, (utf8[i + 1] & 0xC0) == 0x80 {
+        scalar = (UInt32(b0 & 0x1F) << 6) | UInt32(utf8[i + 1] & 0x3F)
+        step = 2
+      } else if (b0 & 0xF0) == 0xE0, i + 2 < count,
+        (utf8[i + 1] & 0xC0) == 0x80, (utf8[i + 2] & 0xC0) == 0x80
+      {
+        scalar =
+          (UInt32(b0 & 0x0F) << 12)
+          | (UInt32(utf8[i + 1] & 0x3F) << 6)
+          | UInt32(utf8[i + 2] & 0x3F)
+        step = 3
+      } else if (b0 & 0xF8) == 0xF0, i + 3 < count,
+        (utf8[i + 1] & 0xC0) == 0x80, (utf8[i + 2] & 0xC0) == 0x80, (utf8[i + 3] & 0xC0) == 0x80
+      {
+        out.append(b0)
+        out.append(utf8[i + 1])
+        out.append(utf8[i + 2])
+        out.append(utf8[i + 3])
+        i += 4
+        continue
+      } else {
+        out.append(b0)
+        i += 1
+        continue
+      }
+      i += step
+      if scalar <= 0xFFFF {
+        let unit = UInt16(scalar)
+        if isSearchSpace(unit) {
+          if let last = out.last, last != 0x20 {
+            out.append(0x20)
+          }
+          continue
+        }
+        if let letters = ligatureLetters(unit) {
+          for letter in letters {
+            out.append(UInt8(letter))
+          }
+          continue
+        }
+        appendUTF8(UInt32(fold(unit)), to: &out)
+      } else {
+        appendUTF8(scalar, to: &out)
+      }
+    }
+    if let last = out.last, last == 0x20 {
+      out.removeLast()
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+
+  private static func appendUTF8(_ scalar: UInt32, to bytes: inout [UInt8]) {
+    if scalar < 0x80 {
+      bytes.append(UInt8(scalar))
+    } else if scalar < 0x800 {
+      bytes.append(UInt8(0xC0 | (scalar >> 6)))
+      bytes.append(UInt8(0x80 | (scalar & 0x3F)))
+    } else if scalar < 0x10000 {
+      bytes.append(UInt8(0xE0 | (scalar >> 12)))
+      bytes.append(UInt8(0x80 | ((scalar >> 6) & 0x3F)))
+      bytes.append(UInt8(0x80 | (scalar & 0x3F)))
+    } else {
+      bytes.append(UInt8(0xF0 | (scalar >> 18)))
+      bytes.append(UInt8(0x80 | ((scalar >> 12) & 0x3F)))
+      bytes.append(UInt8(0x80 | ((scalar >> 6) & 0x3F)))
+      bytes.append(UInt8(0x80 | (scalar & 0x3F)))
+    }
+  }
+}
+
 #if SERVER
   import Foundation
 
@@ -26,8 +247,9 @@
     struct Structure: Sendable {
       let projection = Once<TEIProjection>()
       let analysis = Once<TEIProjection.Analysis>()
+      let wordIndex = Once<TEIProjection.PageWordIndex>()
       let layout = Once<[TEIFacsimile.LayoutZone]>()
-      let elementZones = Once<[(element: Int, zone: TEIZone)]>()
+      let elementZones = Once<[TEIElementZone]>()
     }
 
     /// Lightweight document-wide page descriptors shared across pages read from
@@ -66,6 +288,10 @@
     let effectiveMarkup: String
     let documentContext: DocumentContext?
     let pageIndex: Int?
+    /// Zone IDs belonging to this page's own `<surface>` (plus any referenced
+    /// in its markup) when parsed from a multi-page document; `nil` when all
+    /// entries in `zones` belong to this page.
+    let ownZoneIDs: Set<String>?
 
     func parsedRoot() -> TEIMarkup.Element {
       TEIMarkup.document(TEIProjection.normalized(effectiveMarkup), ancestors: ancestors)
@@ -79,6 +305,11 @@
     }
     var units: [TEIProjection.Unit] { analysis.units }
     var leadingContinuation: TEIProjection.LeadingContinuation { analysis.leadingContinuation }
+
+    /// Cached page-local word, position, and sentence index (`F09`).
+    public var wordIndex: TEIProjection.PageWordIndex {
+      structure.wordIndex.value { TEIProjection.PageWordIndex(projection: projection, units: units) }
+    }
 
     func followingAnalysis(atOffset offset: Int) -> TEIProjection.Analysis? {
       guard offset > 0, let documentContext, let pageIndex else { return nil }
@@ -141,6 +372,7 @@
       documentLanguage: String = "",
       structure: Structure = Structure(), ancestors: [TEIMarkup.Ancestor] = [],
       effectiveMarkup: String? = nil, documentContext: DocumentContext? = nil, pageIndex: Int? = nil,
+      ownZoneIDs: Set<String>? = nil,
       read: @escaping @Sendable () -> [TEILine]
     ) {
       self.structure = structure
@@ -148,6 +380,7 @@
       self.effectiveMarkup = effectiveMarkup ?? markup
       self.documentContext = documentContext
       self.pageIndex = pageIndex
+      self.ownZoneIDs = ownZoneIDs
       self.label = label
       self.facsimileURL = facsimileURL
       self.reading = Reading(read)
@@ -415,6 +648,7 @@
           return line
         }
         let box = zone.percent
+        guard box.width > 0, box.height > 0 else { return line }
         let left = box.x / 100 * block.frameWidth
         let top = box.y / 100 * block.frameHeight
         let width = box.width / 100 * block.frameWidth
@@ -496,6 +730,23 @@
         }
         return cached
       }
+    }
+  }
+
+  /// One physically anchored glossable element on a page (`TEIRenderer.elementZones(of:)`),
+  /// holding its document-order element index and its independent normalized `[0, 1]`
+  /// surface polygons without unioning disjoint zones.
+  public struct TEIElementZone: Sendable, Equatable {
+    /// Document-order element index from `TEIRenderer.elements(of:)`.
+    public let element: Int
+    /// Independent resolved zone polygons in normalized `[0, 1]` surface coordinates
+    /// (`[x0, y0, x1, y1, ...]`, each polygon having ≥3 vertices = ≥6 finite doubles).
+    /// Never unioned across disjoint zones.
+    public let polygons: [[Double]]
+
+    public init(element: Int, polygons: [[Double]]) {
+      self.element = element
+      self.polygons = polygons
     }
   }
 
@@ -781,6 +1032,9 @@
       /// MathML's `<semantics>` (gnorium-python recognition `formulas.py`).
       /// Nothing was read there; no word.
       case gap(reason: String)
+      /// A `<menclose notation="...">` enclosure preserved for lossless MathML
+      /// serialization and pure-CSS MathML Core rendering (`F25`).
+      case enclose(notations: [String], attributes: [(name: String, value: String)], children: [Node])
 
       public static func == (lhs: Node, rhs: Node) -> Bool {
         switch (lhs, rhs) {
@@ -792,6 +1046,9 @@
             && zip(la, ra).allSatisfy { $0.name == $1.name && $0.value == $1.value }
         case (.gap(let l), .gap(let r)):
           return l == r
+        case (.enclose(let ln, let la, let lc), .enclose(let rn, let ra, let rc)):
+          return ln == rn && lc == rc && la.count == ra.count
+            && zip(la, ra).allSatisfy { $0.name == $1.name && $0.value == $1.value }
         default:
           return false
         }
@@ -800,7 +1057,7 @@
       /// Its tokens' runs, in reading order.
       public var runs: [TEILine.Run] {
         switch self {
-        case .element(_, _, let children): return children.flatMap(\.runs)
+        case .element(_, _, let children), .enclose(_, _, let children): return children.flatMap(\.runs)
         case .token(_, _, let runs): return runs
         case .gap: return []
         }
@@ -822,6 +1079,15 @@
           return #"<semantics><mrow/><annotation-xml encoding="application/tei+xml">"#
             + #"<gap xmlns="http://www.tei-c.org/ns/1.0" reason=""# + XMLFormatter.escapingAttribute(reason)
             + #""/></annotation-xml></semantics>"#
+        case .enclose(let notations, let attributes, let children):
+          var allAttrs = attributes.filter { $0.name != "notation" }
+          if !notations.isEmpty {
+            allAttrs.insert((name: "notation", value: notations.joined(separator: " ")), at: 0)
+          }
+          let inner = children.map(\.markup).joined()
+          return inner.isEmpty
+            ? "<\(opening("menclose", allAttrs))/>"
+            : "<\(opening("menclose", allAttrs))>\(inner)</menclose>"
         }
       }
     }
@@ -1088,7 +1354,9 @@
       in xml: String, highlights: [String: [TEIHighlight]], marksWords: Bool
     ) -> [TEIPage] {
       let facsimile = TEIFacsimile.blocks(in: xml)
-      let (boxes, textBlocks) = TEIFacsimile.measurements(in: facsimile, for: .both)
+      let measured = TEIFacsimile.surfaceMeasurements(in: facsimile, for: .both)
+      let boxes = measured.boxes
+      let textBlocks = measured.blocks
       let zones = TEIFacsimile.indexed(boxes)
       let zoneIDs = TEIFacsimile.zoneIDs(in: facsimile)
       let workPage = TEIFacsimile.workPage(of: textBlocks)
@@ -1141,6 +1409,16 @@
         })
       return prepared.enumerated().map { index, item in
         let id = serviceID(ofFacsimile: item.span.facsimileURL)
+        let ownZoneIDs: Set<String>?
+        if let surfaceIDs = measured.boxIDsByService[id] ?? measured.boxIDsByLabel[item.span.label] {
+          var ids = surfaceIDs
+          ids.formUnion(TEIFacsimile.references(in: item.markup))
+          ownZoneIDs = ids
+        } else if prepared.count == 1 && measured.boxIDsByService.isEmpty && measured.boxIDsByLabel.isEmpty {
+          ownZoneIDs = nil
+        } else {
+          ownZoneIDs = Set(TEIFacsimile.references(in: item.markup))
+        }
         return reading(
           label: item.span.label, facsimileURL: item.span.facsimileURL, markup: item.markup, zones: zones,
           zoneIDs: zoneIDs, renditions: renditions, textBlock: byService[id] ?? byLabel[item.span.label],
@@ -1148,7 +1426,7 @@
           documentLanguage: documentLanguage,
           highlights: highlights[id] ?? [], marksWords: marksWords, structure: item.structure,
           ancestors: item.span.ancestors, effectiveMarkup: item.effectiveMarkup,
-          documentContext: context, pageIndex: index)
+          documentContext: context, pageIndex: index, ownZoneIDs: ownZoneIDs)
       }
     }
 
@@ -1158,7 +1436,8 @@
         renditions: page.renditions, textBlock: page.textBlock, workPage: page.workPage, ink: page.ink,
         documentLanguage: page.documentLanguage,
         highlights: highlights, marksWords: marksWords, structure: page.structure, ancestors: page.ancestors,
-        effectiveMarkup: page.effectiveMarkup, documentContext: page.documentContext, pageIndex: page.pageIndex)
+        effectiveMarkup: page.effectiveMarkup, documentContext: page.documentContext, pageIndex: page.pageIndex,
+        ownZoneIDs: page.ownZoneIDs)
     }
 
     private static func reading(
@@ -1167,14 +1446,16 @@
       ink: String?, documentLanguage: String = "", highlights: [TEIHighlight], marksWords: Bool,
       structure: TEIPage.Structure = .init(),
       ancestors: [TEIMarkup.Ancestor] = [], effectiveMarkup: String? = nil,
-      documentContext: TEIPage.DocumentContext? = nil, pageIndex: Int? = nil
+      documentContext: TEIPage.DocumentContext? = nil, pageIndex: Int? = nil,
+      ownZoneIDs: Set<String>? = nil
     ) -> TEIPage {
       let renderSource = effectiveMarkup ?? markup
       return TEIPage(
         label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
         renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink,
         documentLanguage: documentLanguage, structure: structure,
-        ancestors: ancestors, effectiveMarkup: renderSource, documentContext: documentContext, pageIndex: pageIndex
+        ancestors: ancestors, effectiveMarkup: renderSource, documentContext: documentContext, pageIndex: pageIndex,
+        ownZoneIDs: ownZoneIDs
       ) {
         let read = lines(
           in: renderSource, ancestors: ancestors, highlights: highlights, marksWords: marksWords, zones: zones,
@@ -1184,6 +1465,481 @@
             renditions: renditions, textBlock: textBlock, workPage: workPage, first: read.first, lines: read)
         return TEIPage.placedByZone(read, typeArea: area, textBlock: textBlock)
       }
+    }
+
+    /// Returns the cached page-local word, position, and sentence index for `page`.
+    public static func wordIndex(of page: TEIPage) -> TEIProjection.PageWordIndex {
+      page.wordIndex
+    }
+
+    /// One page break and body range inside a TEI document (`PageRangeIndex`).
+    public struct PageRange: Sendable, Equatable {
+      /// Range of the page's `<pb .../>` tag in the source XML.
+      public let tag: Range<String.Index>
+      /// Expanded leaf label (`n` attribute).
+      public let label: String
+      /// Raw `@facs` URL on the `<pb>` tag.
+      public let facsimileURL: String
+      /// Normalized IIIF service ID of `facsimileURL`.
+      public let serviceID: String
+      /// Page body content range in the source XML (matching `pageRanges(in:)`).
+      public let range: Range<String.Index>
+      /// Raw page slice range extending to the next `<pb>` or `</text>`.
+      let rawRange: Range<String.Index>
+      /// Balanced opening ancestor tags inside `<text>` immediately before `tag`.
+      let openPrefixBeforeTag: String
+      /// Balanced opening ancestor tags inside `<text>` immediately after `tag`.
+      let openPrefix: String
+      /// Balanced closing ancestor tags inside `<text>` at `rawRange.upperBound`.
+      let closeSuffix: String
+    }
+
+    /// Reusable single-pass structural index of a TEI document: `<teiHeader>`,
+    /// ordered `<pb>` page ranges, IIIF service map, and selective `<surface>`
+    /// ranges (`F04`, `F05`).
+    public struct PageRangeIndex: Sendable {
+      /// The document's `<teiHeader>...</teiHeader>` block as written (`""` if absent).
+      public let header: String
+      /// Ordered `<pb>` and body slice ranges in the source XML.
+      public let ranges: [PageRange]
+      /// First 0-based page index for each non-empty IIIF service ID.
+      public let serviceToIndex: [String: Int]
+      /// Selective facsimile map: surface `xml:id` and descendant zone `xml:id` -> `<surface>` range.
+      public let surfaceByID: [String: Range<String.Index>]
+      /// Selective facsimile map: surface `<graphic>` IIIF service ID -> `<surface>` range.
+      public let surfaceByService: [String: Range<String.Index>]
+      /// Surfaces without `<graphic>` indexed by raw and expanded `n` label.
+      let surfaceByLabel: [String: Range<String.Index>]
+      let rootOpen: String
+      let rootClose: String
+      let textOpen: String
+      let textClose: String
+      let facsimileOpen: String
+      let facsimileClose: String
+      let hasText: Bool
+    }
+
+    /// Builds a reusable single-pass index of `<teiHeader>`, `<facsimile>`
+    /// surfaces, and `<text>` page ranges without mutating or copying `xml`.
+    public static func buildPageRangeIndex(in xml: String) -> PageRangeIndex {
+      var ns = TEIMarkup.NamespaceStack()
+
+      var rootOpen = #"<TEI xmlns="http://www.tei-c.org/ns/1.0">"#
+      var rootClose = "</TEI>"
+      var foundRoot = false
+
+      var header = ""
+      var headerDepth = 0
+      var headerStart: String.Index?
+      var foundHeader = false
+
+      var facsimileOpen = "<facsimile>"
+      var facsimileClose = "</facsimile>"
+      var foundFacsimile = false
+
+      var surfaceByID: [String: Range<String.Index>] = [:]
+      var surfaceByService: [String: Range<String.Index>] = [:]
+      var surfaceByLabel: [String: Range<String.Index>] = [:]
+      var surfaceDepth = 0
+      var surfaceStart: String.Index?
+      var surfaceID = ""
+      var surfaceLabel = ""
+      var surfaceGraphic = ""
+      var surfaceZoneIDs: [String] = []
+
+      var textOpen = "<text>"
+      var textClose = "</text>"
+      var foundText = false
+      var textClosed = false
+      var textDepth = 0
+      var textContentEnd: String.Index?
+
+      struct RawBreak {
+        let tag: Range<String.Index>
+        let label: String
+        let facsimileURL: String
+        let serviceID: String
+        let openPrefixBeforeTag: String
+        let openPrefix: String
+        var rawEnd: String.Index?
+        var closeSuffix: String = ""
+      }
+
+      var breaks: [RawBreak] = []
+      var balanceStack: [(name: String, tag: String)] = []
+
+      func recordSurface(_ fullRange: Range<String.Index>) {
+        if !surfaceID.isEmpty, surfaceByID[surfaceID] == nil {
+          surfaceByID[surfaceID] = fullRange
+        }
+        for zid in surfaceZoneIDs where surfaceByID[zid] == nil {
+          surfaceByID[zid] = fullRange
+        }
+        if !surfaceGraphic.isEmpty {
+          let sid = serviceID(ofFacsimile: surfaceGraphic)
+          if !sid.isEmpty, surfaceByService[sid] == nil {
+            surfaceByService[sid] = fullRange
+          }
+        } else if !surfaceLabel.isEmpty {
+          if surfaceByLabel[surfaceLabel] == nil { surfaceByLabel[surfaceLabel] = fullRange }
+          let expanded = expandedLeafLabel(surfaceLabel)
+          if surfaceByLabel[expanded] == nil { surfaceByLabel[expanded] = fullRange }
+        }
+      }
+
+      func updateBalanceStack(token: Substring, rawName: String, isClosing: Bool, isSelfClosing: Bool) {
+        guard !isSelfClosing, !token.hasPrefix("<!"), !token.hasPrefix("<?") else { return }
+        if isClosing {
+          if let idx = balanceStack.lastIndex(where: { $0.name == rawName }) {
+            balanceStack.removeSubrange(idx...)
+          }
+        } else {
+          balanceStack.append((rawName, String(token)))
+        }
+      }
+
+      func emptyIndex() -> PageRangeIndex {
+        PageRangeIndex(
+          header: "", ranges: [], serviceToIndex: [:], surfaceByID: [:], surfaceByService: [:],
+          surfaceByLabel: [:], rootOpen: rootOpen, rootClose: rootClose, textOpen: textOpen,
+          textClose: textClose, facsimileOpen: facsimileOpen, facsimileClose: facsimileClose, hasText: false)
+      }
+
+      for range in TEIMarkup.tagRanges(in: xml) {
+        let token = xml[range]
+        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if info.isClosing {
+          let isTEI = ns.isTEI(prefix: info.prefix)
+          if isTEI {
+            if info.name == "teiHeader", headerDepth > 0 {
+              headerDepth -= 1
+              if headerDepth == 0, let start = headerStart, !foundHeader {
+                header = String(xml[start..<range.upperBound])
+                foundHeader = true
+                headerStart = nil
+              }
+            } else if info.name == "surface", surfaceDepth > 0 {
+              surfaceDepth -= 1
+              if surfaceDepth == 0, let start = surfaceStart {
+                recordSurface(start..<range.upperBound)
+                surfaceStart = nil
+                surfaceID = ""
+                surfaceLabel = ""
+                surfaceGraphic = ""
+                surfaceZoneIDs.removeAll(keepingCapacity: true)
+              }
+            } else if foundText && !textClosed && info.name == "text" {
+              textDepth -= 1
+              if textDepth == 0 {
+                textClosed = true
+                textContentEnd = range.lowerBound
+                if !breaks.isEmpty {
+                  breaks[breaks.count - 1].rawEnd = range.lowerBound
+                  breaks[breaks.count - 1].closeSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
+                }
+                balanceStack.removeAll(keepingCapacity: false)
+                ns.pop(rawName: info.rawName, localName: info.name)
+                continue
+              }
+            }
+          }
+          if foundText && !textClosed {
+            updateBalanceStack(token: token, rawName: info.rawName, isClosing: true, isSelfClosing: false)
+          }
+          ns.pop(rawName: info.rawName, localName: info.name)
+          continue
+        }
+
+        if ns.frames.count >= TEIMarkup.maxNestingDepth {
+          return emptyIndex()
+        }
+
+        let needsAttrs =
+          TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+          || info.name == "surface"
+          || (surfaceDepth > 0 && (info.name == "graphic" || info.name == "zone"))
+          || (foundText && !textClosed && info.name == "pb")
+        let parsedAttrs = needsAttrs ? TEIMarkup.attributes(in: token) : nil
+        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+
+        if isTEI {
+          if !foundRoot && info.name == "TEI" {
+            foundRoot = true
+            rootOpen = String(token)
+            rootClose = "</\(info.rawName)>"
+          } else if !foundHeader && info.name == "teiHeader" {
+            if info.isSelfClosing {
+              header = String(token)
+              foundHeader = true
+            } else {
+              if headerDepth == 0 { headerStart = range.lowerBound }
+              headerDepth += 1
+            }
+          } else if !foundFacsimile && info.name == "facsimile" {
+            foundFacsimile = true
+            if info.isSelfClosing {
+              var open = token.dropLast(2)
+              while let last = open.last, last.isWhitespace { open = open.dropLast() }
+              facsimileOpen = String(open) + ">"
+            } else {
+              facsimileOpen = String(token)
+            }
+            facsimileClose = "</\(info.rawName)>"
+          } else if info.name == "surface" {
+            if info.isSelfClosing {
+              if surfaceDepth == 0 {
+                surfaceID = parsedAttrs?["xml:id"] ?? ""
+                surfaceLabel = parsedAttrs?["n"] ?? ""
+                surfaceGraphic = ""
+                surfaceZoneIDs.removeAll(keepingCapacity: true)
+                recordSurface(range)
+                surfaceID = ""
+                surfaceLabel = ""
+              }
+            } else {
+              if surfaceDepth == 0 {
+                surfaceStart = range.lowerBound
+                surfaceID = parsedAttrs?["xml:id"] ?? ""
+                surfaceLabel = parsedAttrs?["n"] ?? ""
+                surfaceGraphic = ""
+                surfaceZoneIDs.removeAll(keepingCapacity: true)
+              }
+              surfaceDepth += 1
+            }
+          } else if surfaceDepth > 0 {
+            if info.name == "graphic", surfaceGraphic.isEmpty {
+              surfaceGraphic = parsedAttrs?["url"] ?? ""
+            } else if info.name == "zone", let zid = parsedAttrs?["xml:id"], !zid.isEmpty {
+              surfaceZoneIDs.append(zid)
+            }
+          }
+        }
+
+        if !foundText {
+          if isTEI && info.name == "text" {
+            if info.isSelfClosing {
+              foundText = true
+              textClosed = true
+              textOpen = String(token)
+              textClose = "</\(info.rawName)>"
+            } else {
+              foundText = true
+              textDepth = 1
+              textOpen = String(token)
+              textClose = "</\(info.rawName)>"
+            }
+          }
+          if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+            ns.push(
+              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+              parsedAttributes: parsedAttrs)
+          }
+          continue
+        }
+
+        if !textClosed {
+          if isTEI && info.name == "text" && !info.isSelfClosing {
+            textDepth += 1
+          }
+          if isTEI && info.name == "pb" {
+            let facs = parsedAttrs?["facs"] ?? ""
+            if !facs.isEmpty {
+              if !breaks.isEmpty {
+                breaks[breaks.count - 1].rawEnd = range.lowerBound
+                breaks[breaks.count - 1].closeSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
+              }
+              let beforePrefix = balanceStack.map(\.tag).joined()
+              updateBalanceStack(
+                token: token, rawName: info.rawName, isClosing: false, isSelfClosing: info.isSelfClosing)
+              let afterPrefix = info.isSelfClosing ? beforePrefix : balanceStack.map(\.tag).joined()
+              breaks.append(
+                RawBreak(
+                  tag: range,
+                  label: expandedLeafLabel(parsedAttrs?["n"] ?? ""),
+                  facsimileURL: facs,
+                  serviceID: serviceID(ofFacsimile: facs),
+                  openPrefixBeforeTag: beforePrefix,
+                  openPrefix: afterPrefix))
+              continue
+            }
+          }
+          updateBalanceStack(
+            token: token, rawName: info.rawName, isClosing: false, isSelfClosing: info.isSelfClosing)
+        }
+
+        if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+          ns.push(
+            rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+            parsedAttributes: parsedAttrs)
+        }
+      }
+
+      guard foundText, !breaks.isEmpty else {
+        return PageRangeIndex(
+          header: header, ranges: [], serviceToIndex: [:], surfaceByID: surfaceByID,
+          surfaceByService: surfaceByService, surfaceByLabel: surfaceByLabel,
+          rootOpen: rootOpen, rootClose: rootClose, textOpen: textOpen, textClose: textClose,
+          facsimileOpen: facsimileOpen, facsimileClose: facsimileClose, hasText: foundText && textContentEnd != nil)
+      }
+
+      let endOfText = textContentEnd ?? xml.endIndex
+      if breaks[breaks.count - 1].rawEnd == nil {
+        breaks[breaks.count - 1].rawEnd = endOfText
+        breaks[breaks.count - 1].closeSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
+      }
+
+      var ranges: [PageRange] = []
+      ranges.reserveCapacity(breaks.count)
+      var serviceToIndex: [String: Int] = [:]
+      serviceToIndex.reserveCapacity(breaks.count)
+
+      for i in breaks.indices {
+        let item = breaks[i]
+        let start = item.tag.upperBound
+        let rawEnd = item.rawEnd ?? endOfText
+        let bodyRange: Range<String.Index>
+        if i + 1 < breaks.count {
+          bodyRange = start..<breaks[i + 1].tag.lowerBound
+        } else {
+          let kept = withoutTrailingStructure(String(xml[start..<endOfText]))
+          bodyRange = start..<xml.utf8.index(start, offsetBy: kept.utf8.count)
+        }
+        if !item.serviceID.isEmpty, serviceToIndex[item.serviceID] == nil {
+          serviceToIndex[item.serviceID] = i
+        }
+        ranges.append(
+          PageRange(
+            tag: item.tag,
+            label: item.label,
+            facsimileURL: item.facsimileURL,
+            serviceID: item.serviceID,
+            range: bodyRange,
+            rawRange: start..<rawEnd,
+            openPrefixBeforeTag: item.openPrefixBeforeTag,
+            openPrefix: item.openPrefix,
+            closeSuffix: item.closeSuffix))
+      }
+
+      return PageRangeIndex(
+        header: header,
+        ranges: ranges,
+        serviceToIndex: serviceToIndex,
+        surfaceByID: surfaceByID,
+        surfaceByService: surfaceByService,
+        surfaceByLabel: surfaceByLabel,
+        rootOpen: rootOpen,
+        rootClose: rootClose,
+        textOpen: textOpen,
+        textClose: textClose,
+        facsimileOpen: facsimileOpen,
+        facsimileClose: facsimileClose,
+        hasText: true)
+    }
+
+    /// Assembles a `<facsimile>...</facsimile>` containing ONLY the distinct
+    /// `<surface>` elements referenced by `pages` (by IIIF service ID, surface
+    /// label fallback, or `facs="#..."` zone/surface pointers), in document order.
+    static func selectiveFacsimile(for pages: [PageRange], in xml: String, index: PageRangeIndex) -> String {
+      guard !index.surfaceByService.isEmpty || !index.surfaceByID.isEmpty || !index.surfaceByLabel.isEmpty else {
+        return ""
+      }
+      var selectedByLower: [String.Index: Range<String.Index>] = [:]
+      for page in pages {
+        if !page.serviceID.isEmpty, let bySvc = index.surfaceByService[page.serviceID] {
+          selectedByLower[bySvc.lowerBound] = bySvc
+        } else if !page.label.isEmpty, let byLbl = index.surfaceByLabel[page.label] {
+          selectedByLower[byLbl.lowerBound] = byLbl
+        }
+        if !index.surfaceByID.isEmpty {
+          for ref in TEIFacsimile.references(in: xml[page.rawRange]) {
+            if let byID = index.surfaceByID[ref] {
+              selectedByLower[byID.lowerBound] = byID
+            }
+          }
+        }
+      }
+      guard !selectedByLower.isEmpty else { return "" }
+      let ordered = selectedByLower.values.sorted { $0.lowerBound < $1.lowerBound }
+      var capacity = index.facsimileOpen.utf8.count + index.facsimileClose.utf8.count
+      for r in ordered { capacity += xml.utf8.distance(from: r.lowerBound, to: r.upperBound) }
+      var out = ""
+      out.reserveCapacity(capacity)
+      out += index.facsimileOpen
+      for r in ordered { out += xml[r] }
+      out += index.facsimileClose
+      return out
+    }
+
+    /// Materializes ONE page document containing that page's balanced body and
+    /// ONLY the `<surface>` element(s) referenced by that page (never the
+    /// entire book's facsimile). The document's `<teiHeader>` is available
+    /// separately via `index.header`.
+    public static func pageDocument(at pageIndex: Int, in xml: String, index: PageRangeIndex) -> String? {
+      guard index.hasText, index.ranges.indices.contains(pageIndex) else { return nil }
+      let page = index.ranges[pageIndex]
+      let slice = xml[page.rawRange]
+      let facsimile = selectiveFacsimile(for: [page], in: xml, index: index)
+      var out = ""
+      out.reserveCapacity(
+        index.rootOpen.utf8.count + facsimile.utf8.count + index.textOpen.utf8.count
+          + page.openPrefix.utf8.count + slice.utf8.count + page.closeSuffix.utf8.count
+          + index.textClose.utf8.count + index.rootClose.utf8.count)
+      out += index.rootOpen
+      out += facsimile
+      out += index.textOpen
+      out += page.openPrefix
+      out += slice
+      out += page.closeSuffix
+      out += index.textClose
+      out += index.rootClose
+      return out
+    }
+
+    /// Single-pass ordered replacement of multiple pages `(index, fragment)`
+    /// in `xml` using a prebuilt `PageRangeIndex`. Each replacement matches
+    /// `replacingPage(_:with:in:)` byte for byte while scanning and allocating
+    /// the document once.
+    public static func replacingPages(
+      _ edits: [(index: Int, fragment: String)], in xml: String, index: PageRangeIndex
+    ) -> String {
+      guard !edits.isEmpty, !index.ranges.isEmpty else { return xml }
+      var deduplicated: [Int: String] = [:]
+      deduplicated.reserveCapacity(edits.count)
+      for edit in edits where index.ranges.indices.contains(edit.index) {
+        deduplicated[edit.index] = edit.fragment
+      }
+      guard !deduplicated.isEmpty else { return xml }
+      let ordered = deduplicated.sorted { $0.key < $1.key }
+      let formattedEdits: [(pageIndex: Int, formatted: String)] = ordered.map {
+        ($0.key, XMLFormatter.formatted($0.value))
+      }
+      var delta = 0
+      for item in formattedEdits {
+        let range = index.ranges[item.pageIndex].range
+        delta += item.formatted.utf8.count - xml.utf8.distance(from: range.lowerBound, to: range.upperBound)
+      }
+      var out = ""
+      out.reserveCapacity(max(0, xml.utf8.count + delta))
+      var cursor = xml.startIndex
+      for item in formattedEdits {
+        let range = index.ranges[item.pageIndex].range
+        guard cursor <= range.lowerBound else { continue }
+        if let first = xml[range].firstIndex(where: { !$0.isWhitespace }),
+          let last = xml[range].lastIndex(where: { !$0.isWhitespace })
+        {
+          out += xml[cursor..<first]
+          out += item.formatted
+          cursor = xml.index(after: last)
+        } else {
+          let at = xml[range].firstIndex(where: \.isNewline).map { xml.index(after: $0) } ?? range.lowerBound
+          out += xml[cursor..<at]
+          out += item.formatted
+          cursor = at
+        }
+      }
+      out += xml[cursor...]
+      return out
     }
 
     /// Where each page's own content stands in the whole document, in the
@@ -1379,6 +2135,7 @@
     public static func layingPages(_ pages: [(index: Int, markup: String)], in xml: String) -> String? {
       let spans = pageSpans(in: xml)
       var out = ""
+      out.reserveCapacity(xml.utf8.count)
       var cursor = xml.startIndex
       for (index, markup) in pages.sorted(by: { $0.index < $1.index }) {
         guard spans.indices.contains(index), cursor <= spans[index].tag.lowerBound else { return nil }
@@ -1488,28 +2245,21 @@
     }
 
     /// Each image as a complete XML document, preserving front/body/back
-    /// matter and containers crossing the page boundary. The leading page
-    /// break is omitted, as the quotes service's page anchors require.
+    /// matter, containers crossing the page boundary, and ONLY the `<surface>`
+    /// element(s) referenced by that page (never duplicating the entire book's
+    /// facsimile across every page). The leading page break is omitted, as the
+    /// quotes service's page anchors require.
     public static func pageDocuments(in xml: String) -> [(facsimileURL: String, xml: String)] {
-      guard let textInfo = TEIMarkup.elementContentWithContext(named: "text", in: xml, teiOnly: true),
-        !textInfo.isSelfClosing, textInfo.range.lowerBound < textInfo.range.upperBound
-      else { return [] }
-      let text = String(xml[textInfo.range])
-      let breaks = pageBreaks(in: text[...], initialNamespaces: textInfo.namespaces)
-      let rootInfo = XMLFormatter.openingElement("TEI", in: xml)
-      let openingInfo = XMLFormatter.openingElement("text", in: xml)
-      let root = rootInfo?.tag ?? #"<TEI xmlns="http://www.tei-c.org/ns/1.0">"#
-      let rootClose = "</\(rootInfo?.rawName ?? "TEI")>"
-      let opening = openingInfo?.tag ?? "<text>"
-      let textClose = "</\(openingInfo?.rawName ?? "text")>"
-      let ranges = breaks.enumerated().map { index, page in
-        page.tag.upperBound..<(index + 1 < breaks.count ? breaks[index + 1].tag.lowerBound : text.endIndex)
+      let index = buildPageRangeIndex(in: xml)
+      guard index.hasText, !index.ranges.isEmpty else { return [] }
+      var result: [(facsimileURL: String, xml: String)] = []
+      result.reserveCapacity(index.ranges.count)
+      for i in index.ranges.indices {
+        if let doc = pageDocument(at: i, in: xml, index: index) {
+          result.append((index.ranges[i].facsimileURL, doc))
+        }
       }
-      let fragments = XMLFormatter.balancedSlices(of: text, ranges: ranges)
-      let facsimile = TEIFacsimile.blocks(in: xml)
-      return zip(breaks, fragments).map { page, fragment in
-        (page.facsimileURL, root + facsimile + opening + fragment + textClose + rootClose)
-      }
+      return result
     }
 
     /// The document's containers, whose bare open and close tags after a
@@ -1671,9 +2421,10 @@
             renditions: settings, textBlock: textBlock))
       }
       let projection = TEIProjection(root)
+      let highlightMap = HighlightMap(highlights)
       return dropped(
         rendering(
-          from: root, highlights: highlights, words: marksWords ? Words(projection.units, root: root) : nil,
+          from: root, highlights: highlightMap, words: marksWords ? Words(projection.units, root: root) : nil,
           zones: zones, inheritedLanguage: rootLanguage, rootLanguage: rootLanguage,
           renditions: settings, textBlock: textBlock))
     }
@@ -1771,68 +2522,106 @@
       element.isTEI && element.name == "note" && element.attribute("type") == "provenance"
     }
 
-    /// Each copy-evidence element (`isCopyEvidence`) on `page` with its
-    /// index in `elements(of:)` and its bounding zone in the surface's
-    /// 0–1000 space, resolved from its own `@facs`, its descendants'
-    /// `@facs`, or the `<lb facs="#…"/>` immediately preceding it.
-    public static func elementZones(of page: TEIPage) -> [(element: Int, zone: TEIZone)] {
+    /// Non-word glossable elements eligible for direct `@facs` element-zone
+    /// targeting (excluding structural breaks and lexical tokens).
+    private static let anchoredGlossableElements: Set<String> = [
+      "note", "fw", "signed", "gap", "date", "num", "measure", "stamp", "seal", "add", "del",
+    ]
+
+    private static func isElementZoneCandidate(_ element: TEIMarkup.Element) -> Bool {
+      guard element.isTEI else { return false }
+      if isCopyEvidence(element) || element.name == "figure" { return true }
+      return anchoredGlossableElements.contains(element.name) && !element.attribute("facs").isEmpty
+    }
+
+    /// Each physically anchored glossable element on `page` (copy evidence,
+    /// `<figure>` with `@facs` or descendant `<graphic>`/`<zone>` `@facs`, and
+    /// directly `@facs`-anchored non-word glossable elements) with its
+    /// document-order index in `elements(of:)` and its independent normalized
+    /// `[0, 1]` surface polygons (never unioned across disjoint zones).
+    public static func elementZones(of page: TEIPage) -> [TEIElementZone] {
       page.structure.elementZones.value { readElementZones(of: page) }
     }
 
-    private static func readElementZones(of page: TEIPage) -> [(element: Int, zone: TEIZone)] {
+    private static func readElementZones(of page: TEIPage) -> [TEIElementZone] {
       let root = page.parsedRoot()
       guard !root.exceededNestingLimit else { return [] }
       let all = elements(of: root)
-      guard all.contains(where: { isCopyEvidence($0.element) }) else { return [] }
+      guard all.contains(where: { isElementZoneCandidate($0.element) }) else { return [] }
       func pointers(in facs: String) -> [String] {
         facs.split(whereSeparator: \.isWhitespace).compactMap {
-          $0.hasPrefix("#") ? String($0.dropFirst()) : nil
+          $0.hasPrefix("#") && $0.count > 1 ? String($0.dropFirst()) : nil
         }
       }
       var precedingLB: [ObjectIdentifier: TEIMarkup.Element] = [:]
-      var pending: [(element: TEIMarkup.Element, depth: Int)] = [(root, 0)]
-      while let (parent, depth) = pending.popLast() {
-        guard !parent.exceededNestingLimit, depth <= maxNestingDepth else { continue }
-        let children = parent.elements
-        for index in children.indices {
-          if index > 0, children[index - 1].isTEI, children[index - 1].name == "lb" {
-            precedingLB[ObjectIdentifier(children[index])] = children[index - 1]
+      if all.contains(where: { isCopyEvidence($0.element) }) {
+        var pending: [(element: TEIMarkup.Element, depth: Int)] = [(root, 0)]
+        while let (parent, depth) = pending.popLast() {
+          guard !parent.exceededNestingLimit, depth <= maxNestingDepth else { continue }
+          let children = parent.elements
+          for index in children.indices {
+            if index > 0, children[index - 1].isTEI, children[index - 1].name == "lb" {
+              precedingLB[ObjectIdentifier(children[index])] = children[index - 1]
+            }
+            pending.append((children[index], depth + 1))
           }
-          pending.append((children[index], depth + 1))
         }
       }
-      var layoutByID: [String: TEIZone] = [:]
-      for zone in TEIFacsimile.layout(of: page) where !zone.id.isEmpty && zone.fractions.count >= 2 {
-        let xs = stride(from: 0, to: zone.fractions.count, by: 2).map { zone.fractions[$0] * 1000 }
-        let ys = stride(from: 1, to: zone.fractions.count, by: 2).map { zone.fractions[$0] * 1000 }
-        if let ulx = xs.min(), let uly = ys.min(), let lrx = xs.max(), let lry = ys.max(), lrx > ulx, lry > uly {
-          layoutByID[zone.id] = TEIZone(id: zone.id, ulx: ulx, uly: uly, lrx: lrx, lry: lry)
+      var layoutByID: [String: [Double]] = [:]
+      for zone in TEIFacsimile.layout(of: page)
+      where !zone.id.isEmpty && zone.fractions.count >= 6 && zone.fractions.count % 2 == 0
+        && zone.fractions.allSatisfy(\.isFinite)
+      {
+        let xs = stride(from: 0, to: zone.fractions.count, by: 2).map { zone.fractions[$0] }
+        let ys = stride(from: 1, to: zone.fractions.count, by: 2).map { zone.fractions[$0] }
+        if let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max(),
+          maxX > minX, maxY > minY, layoutByID[zone.id] == nil
+        {
+          layoutByID[zone.id] = zone.fractions
         }
       }
-      func resolveZone(_ id: String) -> TEIZone? {
-        if let zone = page.zones[id] {
-          let box = zone.percent
-          return TEIZone(
-            id: id, ulx: box.x * 10, uly: box.y * 10, lrx: (box.x + box.width) * 10, lry: (box.y + box.height) * 10)
-        }
-        return layoutByID[id]
+      func resolvePolygon(_ id: String) -> [Double]? {
+        if let polygon = layoutByID[id] { return polygon }
+        return page.zones[id]?.normalizedPolygon
       }
-      return all.enumerated().compactMap { index, entry -> (element: Int, zone: TEIZone)? in
+      return all.enumerated().compactMap { index, entry -> TEIElementZone? in
         let element = entry.element
-        guard isCopyEvidence(element) else { return nil }
-        let own = pointers(in: element.attribute("facs"))
-        // Without its own, its descendants' (`elements(of:)` holds them
-        // alone, never the element itself), else the line it begins on.
-        let descendants = own.isEmpty ? elements(of: element).flatMap { pointers(in: $0.element.attribute("facs")) } : []
-        let ids = !own.isEmpty
-          ? own : !descendants.isEmpty
-            ? descendants : precedingLB[ObjectIdentifier(element)].map { pointers(in: $0.attribute("facs")) } ?? []
-        let resolved = ids.compactMap(resolveZone)
-        guard let first = resolved.first,
-          let ulx = resolved.map(\.ulx).min(), let uly = resolved.map(\.uly).min(),
-          let lrx = resolved.map(\.lrx).max(), let lry = resolved.map(\.lry).max()
-        else { return nil }
-        return (index, TEIZone(id: first.id, ulx: ulx, uly: uly, lrx: lrx, lry: lry))
+        guard isElementZoneCandidate(element) else { return nil }
+        let ids: [String]
+        if isCopyEvidence(element) {
+          let own = pointers(in: element.attribute("facs"))
+          // Without its own, its descendants' (`elements(of:)` holds them
+          // alone, never the element itself), else the line it begins on.
+          let descendants =
+            own.isEmpty ? elements(of: element).flatMap { pointers(in: $0.element.attribute("facs")) } : []
+          ids = !own.isEmpty
+            ? own
+            : !descendants.isEmpty
+              ? descendants : precedingLB[ObjectIdentifier(element)].map { pointers(in: $0.attribute("facs")) } ?? []
+        } else if element.name == "figure" {
+          let own = pointers(in: element.attribute("facs"))
+          if !own.isEmpty {
+            ids = own
+          } else {
+            ids = elements(of: element).flatMap { child -> [String] in
+              guard child.element.isTEI, child.element.name == "graphic" || child.element.name == "zone" else {
+                return []
+              }
+              return pointers(in: child.element.attribute("facs"))
+            }
+          }
+        } else {
+          ids = pointers(in: element.attribute("facs"))
+        }
+        var seen: Set<String> = []
+        var polygons: [[Double]] = []
+        for id in ids where seen.insert(id).inserted {
+          if let polygon = resolvePolygon(id) {
+            polygons.append(polygon)
+          }
+        }
+        guard !polygons.isEmpty else { return nil }
+        return TEIElementZone(element: index, polygons: polygons)
       }
     }
 
@@ -1843,8 +2632,8 @@
       /// Each word's parts, by the word's index in `places`.
       let ranges: [[Range<Int>]]
       /// Flat sorted intervals for O(log W) binary-search lookup when parts are disjoint.
-      private let flatIntervals: [(range: Range<Int>, placeIndex: Int)]
-      private let isDisjoint: Bool
+      let flatIntervals: [(range: Range<Int>, placeIndex: Int)]
+      let isDisjoint: Bool
       /// Each element of the page by its place in document order
       /// (`TEIRenderer.elements(of:)`): what a line or a run that is no word
       /// is opened by.
@@ -1929,52 +2718,261 @@
       }
     }
 
-    /// The highlight a point of the projection falls in, the word's before
-    /// the sentence's.
-    private static func highlight(at offset: Int, in highlights: [TEIHighlight]) -> TEIHighlight.Kind? {
-      let holding = highlights.filter { $0.range.contains(offset) }
-      return holding.contains { $0.kind == .title } ? .title : holding.first?.kind
+    /// Precomputed sorted disjoint highlight spans built via an `O(H log H)`
+    /// endpoint sweep preserving `.title` precedence over `.sentence` (`F09`).
+    /// Maintains both half-open point membership (`spans`) and strict-interior
+    /// membership (`interiorSpans`, using `(lowerBound + 1)..<upperBound` so
+    /// uncounted elements such as `<supplied>` bordering adjacent highlights
+    /// preserve exact strict-containment semantics).
+    struct HighlightMap: Sendable {
+      let spans: [(range: Range<Int>, kind: TEIHighlight.Kind)]
+      let interiorSpans: [(range: Range<Int>, kind: TEIHighlight.Kind)]
+
+      static let empty = HighlightMap([])
+
+      var isEmpty: Bool { spans.isEmpty }
+
+      init(_ highlights: [TEIHighlight]) {
+        guard !highlights.isEmpty else {
+          self.spans = []
+          self.interiorSpans = []
+          return
+        }
+        self.spans = Self.sweep(highlights.compactMap { h in
+          h.range.isEmpty ? nil : (h.range, h.kind)
+        })
+        self.interiorSpans = Self.sweep(highlights.compactMap { h in
+          let innerStart = h.range.lowerBound < Int.max ? h.range.lowerBound + 1 : h.range.lowerBound
+          return innerStart < h.range.upperBound ? (innerStart..<h.range.upperBound, h.kind) : nil
+        })
+      }
+
+      private static func sweep(
+        _ raw: [(range: Range<Int>, kind: TEIHighlight.Kind)]
+      ) -> [(range: Range<Int>, kind: TEIHighlight.Kind)] {
+        guard !raw.isEmpty else { return [] }
+        struct Event {
+          let offset: Int
+          let delta: Int
+          let isTitle: Bool
+        }
+        var events: [Event] = []
+        events.reserveCapacity(raw.count * 2)
+        for item in raw {
+          let isTitle = item.kind == .title
+          events.append(Event(offset: item.range.lowerBound, delta: 1, isTitle: isTitle))
+          events.append(Event(offset: item.range.upperBound, delta: -1, isTitle: isTitle))
+        }
+        events.sort { $0.offset < $1.offset }
+
+        var out: [(range: Range<Int>, kind: TEIHighlight.Kind)] = []
+        out.reserveCapacity(raw.count)
+        var titleCount = 0
+        var sentenceCount = 0
+        var i = 0
+        var prevX = events[0].offset
+        while i < events.count {
+          let x = events[i].offset
+          if x > prevX, (titleCount > 0 || sentenceCount > 0) {
+            let activeKind: TEIHighlight.Kind = titleCount > 0 ? .title : .sentence
+            if let last = out.last, last.range.upperBound == prevX, last.kind == activeKind {
+              out[out.count - 1].range = last.range.lowerBound..<x
+            } else {
+              out.append((prevX..<x, activeKind))
+            }
+          }
+          while i < events.count && events[i].offset == x {
+            if events[i].isTitle {
+              titleCount += events[i].delta
+            } else {
+              sentenceCount += events[i].delta
+            }
+            i += 1
+          }
+          prevX = x
+        }
+        return out
+      }
+
+      /// Index of the first span in `list` with `range.upperBound > offset`.
+      static func firstIndex(in list: [(range: Range<Int>, kind: TEIHighlight.Kind)], after offset: Int) -> Int {
+        var lo = 0
+        var hi = list.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if list[mid].range.upperBound <= offset {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        return lo
+      }
+
+      func at(_ offset: Int) -> TEIHighlight.Kind? {
+        guard !spans.isEmpty else { return nil }
+        let idx = Self.firstIndex(in: spans, after: offset)
+        guard idx < spans.count, spans[idx].range.lowerBound <= offset else { return nil }
+        return spans[idx].kind
+      }
+
+      func inside(_ offset: Int) -> TEIHighlight.Kind? {
+        guard !interiorSpans.isEmpty else { return nil }
+        let idx = Self.firstIndex(in: interiorSpans, after: offset)
+        guard idx < interiorSpans.count, interiorSpans[idx].range.lowerBound <= offset else { return nil }
+        return interiorSpans[idx].kind
+      }
     }
 
-    /// A text node cut where a highlight or a word begins or ends. A text
-    /// the projection leaves out (what an editor supplies) takes the
-    /// highlight and the word it stands inside, not one it only borders.
+    /// Exposes the swept disjoint highlight spans for direct verification tests.
+    static func highlightSpans(for highlights: [TEIHighlight]) -> [(range: Range<Int>, kind: TEIHighlight.Kind)] {
+      HighlightMap(highlights).spans
+    }
+
+    /// A text node cut where a highlight or a word begins or ends, resolved via
+    /// sorted disjoint intervals in `O(log H + log W + len)` instead of per-scalar
+    /// highlight filtering. A text the projection leaves out (what an editor
+    /// supplies) takes the highlight and the word it stands inside, not one it
+    /// only borders.
     private static func pieces(
-      of text: String, at position: TEIProjection.Position?, in highlights: [TEIHighlight], words: Words? = nil
+      of text: String, at position: TEIProjection.Position?, in highlights: HighlightMap, words: Words? = nil
     ) -> [(text: String, highlight: TEIHighlight.Kind?, word: TEIWordPlace?)] {
       guard let position, !highlights.isEmpty || words != nil else { return [(text, nil, nil)] }
       guard position.counted else {
-        let inside = highlights.filter {
-          $0.range.lowerBound < position.start && position.start < $0.range.upperBound
-        }
-        return [
-          (
-            text, inside.contains { $0.kind == .title } ? .title : inside.first?.kind,
-            words?.inside(position.start)
-          )
-        ]
+        return [(text, highlights.inside(position.start), words?.inside(position.start))]
       }
-      var pieces: [(text: String, highlight: TEIHighlight.Kind?, word: TEIWordPlace?)] = []
-      var current = String.UnicodeScalarView()
-      var currentKind: TEIHighlight.Kind?
-      var currentWord: TEIWordPlace?
-      for (offset, scalar) in text.unicodeScalars.enumerated() {
-        let kind = highlight(at: position.start + offset, in: highlights)
-        let word = words?.at(position.start + offset)
-        if kind != currentKind || word != currentWord, !current.isEmpty {
-          pieces.append((String(current), currentKind, currentWord))
-          current = String.UnicodeScalarView()
+      let scalars = text.unicodeScalars
+      let scalarCount = scalars.count
+      guard scalarCount > 0 else { return [] }
+      let start = position.start
+      let end = start + scalarCount
+      let hSpans = highlights.spans
+
+      if let words, !words.isDisjoint {
+        var hIdx = HighlightMap.firstIndex(in: hSpans, after: start)
+        var out: [(text: String, highlight: TEIHighlight.Kind?, word: TEIWordPlace?)] = []
+        var pendingStart = scalars.startIndex
+        var pendingKind: TEIHighlight.Kind? = nil
+        var pendingWord: TEIWordPlace? = nil
+        var hasPending = false
+        var scalarIndex = scalars.startIndex
+        var pos = start
+        while scalarIndex < scalars.endIndex {
+          while hIdx < hSpans.count && hSpans[hIdx].range.upperBound <= pos { hIdx += 1 }
+          let kind = (hIdx < hSpans.count && hSpans[hIdx].range.lowerBound <= pos) ? hSpans[hIdx].kind : nil
+          let word = words.at(pos)
+          if hasPending, kind != pendingKind || word != pendingWord {
+            out.append((String(scalars[pendingStart..<scalarIndex]), pendingKind, pendingWord))
+            pendingStart = scalarIndex
+          }
+          pendingKind = kind
+          pendingWord = word
+          hasPending = true
+          scalarIndex = scalars.index(after: scalarIndex)
+          pos += 1
         }
-        currentKind = kind
-        currentWord = word
-        current.append(scalar)
+        if hasPending {
+          out.append((String(scalars[pendingStart..<scalars.endIndex]), pendingKind, pendingWord))
+        }
+        return out
       }
-      if !current.isEmpty { pieces.append((String(current), currentKind, currentWord)) }
-      return pieces
+
+      var hIdx = HighlightMap.firstIndex(in: hSpans, after: start)
+      let wIntervals = words?.flatIntervals ?? []
+      var wIdx: Int
+      if wIntervals.isEmpty {
+        wIdx = 0
+      } else {
+        var lo = 0
+        var hi = wIntervals.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if wIntervals[mid].range.upperBound <= start { lo = mid + 1 } else { hi = mid }
+        }
+        wIdx = lo
+      }
+
+      // Fast path: uniform highlight and uniform word across the whole text node.
+      let hCrosses =
+        hIdx < hSpans.count
+        && ((hSpans[hIdx].range.lowerBound > start && hSpans[hIdx].range.lowerBound < end)
+          || (hSpans[hIdx].range.lowerBound <= start && hSpans[hIdx].range.upperBound < end))
+      let wCrosses =
+        wIdx < wIntervals.count
+        && ((wIntervals[wIdx].range.lowerBound > start && wIntervals[wIdx].range.lowerBound < end)
+          || (wIntervals[wIdx].range.lowerBound <= start && wIntervals[wIdx].range.upperBound < end))
+      if !hCrosses && !wCrosses {
+        let kind = (hIdx < hSpans.count && hSpans[hIdx].range.lowerBound <= start) ? hSpans[hIdx].kind : nil
+        let word: TEIWordPlace? =
+          (wIdx < wIntervals.count && wIntervals[wIdx].range.lowerBound <= start)
+          ? words?.places[wIntervals[wIdx].placeIndex] : nil
+        return [(text, kind, word)]
+      }
+
+      var out: [(text: String, highlight: TEIHighlight.Kind?, word: TEIWordPlace?)] = []
+      var curOffset = start
+      var scalarCursor = scalars.startIndex
+      var pendingStart = scalars.startIndex
+      var pendingKind: TEIHighlight.Kind? = nil
+      var pendingWord: TEIWordPlace? = nil
+      var hasPending = false
+
+      while curOffset < end {
+        while hIdx < hSpans.count && hSpans[hIdx].range.upperBound <= curOffset { hIdx += 1 }
+        while wIdx < wIntervals.count && wIntervals[wIdx].range.upperBound <= curOffset { wIdx += 1 }
+
+        let kind: TEIHighlight.Kind?
+        let hNext: Int
+        if hIdx < hSpans.count {
+          let r = hSpans[hIdx].range
+          if r.lowerBound <= curOffset {
+            kind = hSpans[hIdx].kind
+            hNext = r.upperBound
+          } else {
+            kind = nil
+            hNext = r.lowerBound
+          }
+        } else {
+          kind = nil
+          hNext = end
+        }
+
+        let word: TEIWordPlace?
+        let wNext: Int
+        if wIdx < wIntervals.count {
+          let r = wIntervals[wIdx].range
+          if r.lowerBound <= curOffset {
+            word = words?.places[wIntervals[wIdx].placeIndex]
+            wNext = r.upperBound
+          } else {
+            word = nil
+            wNext = r.lowerBound
+          }
+        } else {
+          word = nil
+          wNext = end
+        }
+
+        let segEnd = min(end, min(hNext, wNext))
+        let step = segEnd - curOffset
+        if hasPending, kind != pendingKind || word != pendingWord {
+          out.append((String(scalars[pendingStart..<scalarCursor]), pendingKind, pendingWord))
+          pendingStart = scalarCursor
+        }
+        pendingKind = kind
+        pendingWord = word
+        hasPending = true
+        scalarCursor = scalars.index(scalarCursor, offsetBy: step)
+        curOffset = segEnd
+      }
+      if hasPending {
+        out.append((String(scalars[pendingStart..<scalars.endIndex]), pendingKind, pendingWord))
+      }
+      return out
     }
 
     private static func rendering(
-      from owner: TEIMarkup.Element, highlights: [TEIHighlight] = [], words: Words? = nil,
+      from owner: TEIMarkup.Element, highlights: HighlightMap = .empty, words: Words? = nil,
       zones: [String: TEIZone] = [:], inheritedPreservation: Bool = false,
       inheritedLanguage: String = "", rootLanguage: String = "",
       renditions: [String: String] = [:],
@@ -2548,7 +3546,7 @@
               runs.append(
                 .init(
                   text: " ", rend: joined("space"), kind: .space(quantity: quantity, unit: unit.isEmpty ? "chars" : unit),
-                  highlight: element.projectedStart.flatMap { highlight(at: $0, in: highlights) },
+                  highlight: element.projectedStart.flatMap { highlights.at($0) },
                   element: gloss, preserved: true, language: spaceLanguage))
             }
           case "cb":
@@ -3235,7 +4233,7 @@
     /// A `<formula>`'s MathML as a view draws it, and the symbols it prints
     /// run together (the run's text).
     private static func math(
-      _ formula: TEIMarkup.Element, highlights: [TEIHighlight], words: Words?,
+      _ formula: TEIMarkup.Element, highlights: HighlightMap, words: Words?,
       language: String = "", rootLanguage: String = ""
     ) -> (math: TEIMath, text: String) {
       math(
@@ -3250,11 +4248,11 @@
       guard !root.exceededNestingLimit,
         let element = root.elements.first(where: { $0.isMathML && $0.name == "math" })
       else { return nil }
-      return math(of: element, highlights: [], words: nil).math
+      return math(of: element, highlights: .empty, words: nil).math
     }
 
     private static func math(
-      of math: TEIMarkup.Element?, highlights: [TEIHighlight], words: Words?,
+      of math: TEIMarkup.Element?, highlights: HighlightMap, words: Words?,
       language: String = "", rootLanguage: String = ""
     ) -> (math: TEIMath, text: String) {
       var text = ""
@@ -3282,6 +4280,64 @@
             _ = node(annotation, depth: depth + 1, language: nextLanguage)
           }
           return element.elements.first.flatMap { node($0, depth: depth + 1, language: nextLanguage) }
+        case "mfenced":
+          let open = (element.attributes["open"] ?? "(").trimmingCharacters(in: .whitespacesAndNewlines)
+          let close = (element.attributes["close"] ?? ")").trimmingCharacters(in: .whitespacesAndNewlines)
+          let separatorsAttr = element.attributes["separators"] ?? ","
+          let separators = separatorsAttr.filter { !$0.isWhitespace }.map(String.init)
+          var lowered: [TEIMath.Node] = []
+          if !open.isEmpty {
+            text += open
+            lowered.append(
+              .token(
+                name: "mo",
+                attributes: [(name: "fence", value: "true"), (name: "stretchy", value: "true")],
+                runs: [.init(text: open, language: nextLanguage)]))
+          }
+          var emittedChildren = 0
+          for childElement in element.elements {
+            let textInsertIndex = text.endIndex
+            guard let rendered = node(childElement, depth: depth + 1, language: nextLanguage) else { continue }
+            if emittedChildren > 0 && !separators.isEmpty {
+              let sep = separators[min(emittedChildren - 1, separators.count - 1)]
+              text.insert(contentsOf: sep, at: textInsertIndex)
+              lowered.append(
+                .token(
+                  name: "mo",
+                  attributes: [(name: "separator", value: "true")],
+                  runs: [.init(text: sep, language: nextLanguage)]))
+            }
+            lowered.append(rendered)
+            emittedChildren += 1
+          }
+          if !close.isEmpty {
+            text += close
+            lowered.append(
+              .token(
+                name: "mo",
+                attributes: [(name: "fence", value: "true"), (name: "stretchy", value: "true")],
+                runs: [.init(text: close, language: nextLanguage)]))
+          }
+          return .element(name: "mrow", attributes: attributes, children: lowered)
+        case "menclose":
+          let rawNotations = (element.attributes["notation"] ?? "longdiv")
+            .split(whereSeparator: \.isWhitespace)
+            .map { $0.lowercased() }
+          var notations: [String] = []
+          for token in rawNotations where !notations.contains(token) {
+            notations.append(token)
+          }
+          if notations.isEmpty { notations = ["longdiv"] }
+          let renderedChildren = element.elements.compactMap { node($0, depth: depth + 1, language: nextLanguage) }
+          if notations == ["radical"] {
+            return .element(name: "msqrt", attributes: attributes, children: renderedChildren)
+          }
+          if notations.contains("radical") {
+            let remaining = notations.filter { $0 != "radical" }
+            let radicalNode = TEIMath.Node.element(name: "msqrt", attributes: [], children: renderedChildren)
+            return .enclose(notations: remaining, attributes: attributes, children: [radicalNode])
+          }
+          return .enclose(notations: notations, attributes: attributes, children: renderedChildren)
         case let name where TEIMath.tokens.contains(name):
           var runs: [TEILine.Run] = []
           for (index, child) in element.children.enumerated() {

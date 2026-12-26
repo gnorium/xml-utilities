@@ -1491,9 +1491,15 @@ final class TEIRendererTests: XCTestCase {
     XCTAssertEqual(page.lines.map(\.text), ["BOUND BY MACDONALD", "HAMLET", "SECOND ISSUE"])
     XCTAssertNil(page.ink, "a page that names no ink is in the theme's")
     let zones = TEIRenderer.elementZones(of: page)
-    XCTAssertEqual(zones.count, 2)
-    XCTAssertEqual(zones[0].zone, TEIZone(id: "z-L1", ulx: 100, uly: 120, lrx: 400, lry: 160))
-    XCTAssertEqual(zones[1].zone, TEIZone(id: "z-L2", ulx: 150, uly: 200, lrx: 550, lry: 300))
+    XCTAssertEqual(zones.count, 3)
+    XCTAssertEqual(zones[0].polygons, [[0.1, 0.12, 0.4, 0.12, 0.4, 0.16, 0.1, 0.16]])
+    XCTAssertEqual(
+      zones[1].polygons,
+      [
+        [0.15, 0.2, 0.55, 0.2, 0.55, 0.25, 0.15, 0.25],
+        [0.16, 0.26, 0.52, 0.26, 0.52, 0.3, 0.16, 0.3],
+      ])
+    XCTAssertEqual(zones[2].polygons, [[0.2, 0.8, 0.6, 0.8, 0.6, 0.84, 0.2, 0.84]])
   }
 
   /// A page's own ink, its <pb>'s color(NAME), is drawn as encoded (a

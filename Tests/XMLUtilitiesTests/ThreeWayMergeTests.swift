@@ -14,19 +14,21 @@ final class ThreeWayMergeTests: XCTestCase {
   }
 
   /// Lines with an unchanged line between them merge; neighboring lines
-  /// conflict, as in diff3 and Git.
+  /// conflict, as in diff3 and Git. Leading indentation is preserved verbatim (`F06`).
   func testOnlyLinesApartMerge() {
     let one = Self.base.replacingOccurrences(of: "One", with: "Uno")
     XCTAssertEqual(
       merged(one, Self.base.replacingOccurrences(of: "Three", with: "Tres")),
-      "<div>\n<p>Uno</p>\n<p>Two</p>\n<p>Tres</p>\n</div>")
+      "<div>\n  <p>Uno</p>\n  <p>Two</p>\n  <p>Tres</p>\n</div>")
     XCTAssertNil(merged(one, Self.base.replacingOccurrences(of: "Two", with: "Dos")))
   }
 
   func testALineAddedBesideALineChangedMerges() {
     let ours = Self.base.replacingOccurrences(of: "<p>One</p>", with: "<p>Uno</p>")
     let theirs = Self.base.replacingOccurrences(of: "  <p>Three</p>", with: "  <p>Two and a half</p>\n  <p>Three</p>")
-    XCTAssertEqual(merged(ours, theirs), "<div>\n<p>Uno</p>\n<p>Two</p>\n<p>Two and a half</p>\n<p>Three</p>\n</div>")
+    XCTAssertEqual(
+      merged(ours, theirs),
+      "<div>\n  <p>Uno</p>\n  <p>Two</p>\n  <p>Two and a half</p>\n  <p>Three</p>\n</div>")
   }
 
   func testTheSameLineChangedTwoWaysConflicts() {

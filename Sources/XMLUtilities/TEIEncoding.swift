@@ -35,13 +35,20 @@
     public let relation: Relation
     /// The element it is directly in: a `<choice>` names its readings'.
     public let parent: String
+    /// Document-order index of the nearest enclosing `<choice>` element
+    /// from `TEIRenderer.elements(of:)`, or `nil` outside any `<choice>`.
+    public let choiceID: Int?
 
-    public init(element: String, attributes: [TEIAttribute], text: String, relation: Relation, parent: String) {
+    public init(
+      element: String, attributes: [TEIAttribute], text: String, relation: Relation, parent: String,
+      choiceID: Int? = nil
+    ) {
       self.element = element
       self.attributes = attributes
       self.text = text
       self.relation = relation
       self.parent = parent
+      self.choiceID = choiceID
     }
 
     public func attribute(_ name: String) -> String {
@@ -210,8 +217,15 @@
     ) -> [TEIEncoding] {
       var relations = relations
       var inRelatedChoice = Array(repeating: false, count: all.count)
+      var owningChoiceID = Array<Int?>(repeating: nil, count: all.count)
       for index in all.indices {
         let entry = all[index]
+        let el = entry.element
+        if el.isTEI && el.name == "choice" {
+          owningChoiceID[index] = index
+        } else {
+          owningChoiceID[index] = entry.parentIndex.flatMap { owningChoiceID[$0] }
+        }
         let parentInChoice = entry.parentIndex.map { inRelatedChoice[$0] } ?? false
         if relations[index] == nil, let parent = entry.parentIndex, let parentRelation = relations[parent] {
           let parentEl = all[parent].element
@@ -219,7 +233,6 @@
             relations[index] = parentRelation == .own ? .within : parentRelation
           }
         }
-        let el = entry.element
         inRelatedChoice[index] = parentInChoice || (el.isTEI && el.name == "choice" && relations[index] != nil)
       }
       return all.indices.compactMap { index in
@@ -237,7 +250,7 @@
         return TEIEncoding(
           element: element.name,
           attributes: element.attributes.keys.sorted().map { TEIAttribute(name: $0, value: element.attributes[$0] ?? "") },
-          text: text, relation: relation, parent: parentElement?.name ?? "")
+          text: text, relation: relation, parent: parentElement?.name ?? "", choiceID: owningChoiceID[index])
       }
     }
 
