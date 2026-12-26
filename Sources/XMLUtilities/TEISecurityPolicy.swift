@@ -15,6 +15,8 @@
     public enum Context: Sendable, Equatable {
       /// Page fragment or headed `<TEI>` page (wrapped in `<page>` when a fragment).
       case page
+      /// Standalone `<teiHeader>` subtree.
+      case header
       /// Lexicographic `<sense>` element.
       case sense
       /// Lexicographic `<def xml:lang="...">` element.
@@ -83,6 +85,7 @@
     private static let allowedTEIElements: Set<String> = [
       // Root & header
       "TEI", "teiHeader", "fileDesc", "titleStmt", "title", "author", "editor",
+      "sponsor", "funder", "principal",
       "respStmt", "resp", "persName", "orgName", "name", "editionStmt", "edition",
       "extent", "measure", "publicationStmt", "publisher", "distributor", "authority",
       "pubPlace", "address", "addrLine", "date", "availability", "licence", "idno",
@@ -141,6 +144,59 @@
       "stress", "rhyme", "gramGrp", "gram", "pos", "gen", "number", "case", "mood",
       "tns", "per", "subc", "colloc", "iType", "sense", "def", "usg", "xr", "lbl",
       "etym", "lang", "mentioned", "gloss", "re", "oRef", "pRef", "hom",
+    ]
+
+    /// Explicit TEI P5 header element allowlist for `Context.header` (`F18`).
+    /// Strict subset of `allowedTEIElements` covering TEI header metadata,
+    /// bibliographic/manuscript descriptions, encoding/profile/revision
+    /// declarations, and legitimate inline/prose elements within header blocks,
+    /// while excluding `<TEI>`, `<text>`, `<body>`, `<facsimile>`, `<formula>`,
+    /// `<entry>`, `<sense>`, and any HTML/SVG active elements.
+    private static let allowedHeaderTEIElements: Set<String> = [
+      // Header root & metadata sections
+      "teiHeader", "fileDesc", "titleStmt", "title", "author", "editor",
+      "sponsor", "funder", "principal", "respStmt", "resp", "persName",
+      "orgName", "name", "editionStmt", "edition", "extent", "measure",
+      "publicationStmt", "publisher", "distributor", "authority", "pubPlace",
+      "address", "addrLine", "date", "availability", "licence", "idno",
+      "seriesStmt", "notesStmt", "sourceDesc", "bibl", "biblFull", "biblStruct",
+      "biblScope", "citedRange", "monogr", "imprint", "analytic", "series",
+      "listBibl", "relatedItem", "msDesc", "msIdentifier", "altIdentifier",
+      "msName", "msPart", "msContents", "msItem", "msItemStruct", "colophon",
+      "rubric", "incipit", "explicit", "textLang", "country", "region",
+      "settlement", "district", "geogName", "geogFeat", "bloc", "repository",
+      "institution", "physDesc", "objectDesc", "supportDesc", "support",
+      "foliation", "collation", "condition", "layoutDesc", "layout", "handDesc",
+      "handNote", "scriptDesc", "scriptNote", "typeDesc", "typeNote",
+      "decoDesc", "decoNote", "additions", "bindingDesc", "binding", "sealDesc",
+      "seal", "accMat", "history", "origin", "origDate", "origPlace",
+      "provenance", "acquisition", "encodingDesc", "projectDesc",
+      "samplingDecl", "editorialDecl", "correction", "normalization",
+      "quotation", "hyphenation", "segmentation", "stdVals", "interpretation",
+      "punctuation", "tagsDecl", "namespace", "tagUsage", "rendition",
+      "listPrefixDef", "prefixDef", "classDecl", "taxonomy", "category",
+      "catDesc", "appInfo", "application", "charDecl", "char", "glyph",
+      "charName", "glyphName", "charProp", "localProp", "unicodeProp",
+      "mapping", "profileDesc", "creation", "langUsage", "language",
+      "textClass", "keywords", "classCode", "catRef", "calendarDesc",
+      "calendar", "correspDesc", "correspAction", "correspContext",
+      "particDesc", "settingDesc", "setting", "listPerson", "person",
+      "personGrp", "listPlace", "place", "placeName", "listOrg", "org",
+      "listEvent", "event", "listRelation", "relation", "listWit", "witness",
+      "forename", "surname", "addName", "roleName", "genName", "nameLink",
+      "birth", "death", "floruit", "occupation", "affiliation", "education",
+      "faith", "nationality", "residence", "sex", "state", "trait", "abstract",
+      "textDesc", "revisionDesc", "change", "listChange", "standOff",
+      "interpGrp", "interp", "spanGrp", "span", "timeline", "when",
+      // Prose, inline, list, citation & editorial markup inside header blocks
+      "p", "ab", "div", "head", "list", "item", "label", "hi", "emph",
+      "foreign", "term", "distinct", "soCalled", "q", "quote", "said", "cit",
+      "ref", "ptr", "note", "seg", "s", "phr", "w", "m", "pc", "c", "g", "rs",
+      "num", "time", "lb", "pb", "cb", "gap", "space", "anchor", "choice",
+      "orig", "reg", "sic", "corr", "abbr", "expan", "am", "ex", "supplied",
+      "unclear", "del", "add", "subst", "gloss", "mentioned", "lang", "desc",
+      "figDesc", "table", "row", "cell", "lg", "l", "byline", "docTitle",
+      "docAuthor", "docImprint", "docDate", "docEdition",
     ]
 
     /// Safe Presentation MathML elements permitted strictly inside `<formula>`
@@ -602,6 +658,11 @@
               fail(parser, "TEI document must have a <TEI> root element.")
               return
             }
+          case .header:
+            guard isTEINS && elementName == "teiHeader" else {
+              fail(parser, "TEI header must have a <teiHeader> root element.")
+              return
+            }
           case .sense:
             guard isTEINS && elementName == "sense" else {
               fail(parser, "Sense markup must have a <sense> root element.")
@@ -632,6 +693,15 @@
           } else if mathDepth > 0 {
             fail(parser, "Disallowed TEI element <\(TEISecurityPolicy.safeToken(elementName))> inside MathML.")
             return
+          } else if context == .header {
+            if depth > 1 && elementName == "teiHeader" {
+              fail(parser, "Nested <teiHeader> element is not allowed.")
+              return
+            }
+            guard TEISecurityPolicy.allowedHeaderTEIElements.contains(elementName) else {
+              fail(parser, "Disallowed TEI header element: <\(TEISecurityPolicy.safeToken(elementName))>.")
+              return
+            }
           } else {
             guard TEISecurityPolicy.allowedTEIElements.contains(elementName) else {
               fail(parser, "Disallowed TEI element: <\(TEISecurityPolicy.safeToken(elementName))>.")
@@ -639,7 +709,8 @@
             }
           }
           isFormula = (elementName == "formula")
-          isCSSRendition = (elementName == "rendition") && (attributeDict["scheme"]?.lowercased() == "css")
+          isCSSRendition = (elementName == "rendition")
+            && (attributeDict["scheme"] == nil || attributeDict["scheme"]?.lowercased() == "css")
         } else if ns == TEISecurityPolicy.mathMLNamespace {
           guard formulaDepth > 0 else {
             fail(parser, "MathML element <\(TEISecurityPolicy.safeToken(elementName))> is only allowed inside <formula>.")
