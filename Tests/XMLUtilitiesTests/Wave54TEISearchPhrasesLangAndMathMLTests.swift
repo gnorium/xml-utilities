@@ -1,0 +1,215 @@
+import XCTest
+import XMLUtilities
+
+/// Wave 54 `WP-54B` unit tests for `XMLUtilities`:
+/// - `F03` / `F16`: Shared WASI-safe `TEIRenderer` / `TEISearchNormalization` folding,
+///   NFC canonicalization (Latin, Greek monotonic/polytonic capitals, Cyrillic),
+///   ligature expansion, long `ſ`, apostrophe folding, and non-overlapping match counts.
+/// - `F15`: `TEIRenderer.searchablePageText(of:)` built on `TEIMarkup.document`
+///   (`>` in quoted attributes, `<choice>` original readings, named + numeric entities,
+///   spaced `break = "no"`, `</p>` vs `</pc>`, MathML tokens, header/facsimile exclusion).
+/// - `F19`: Unique `pageIndex` ordinals preserved separately from IIIF `serviceID`
+///   when multiple `<pb>` elements share one IIIF image service.
+/// - `F29`: Nested `<phr>` expressions retain outer phrases, `occurrenceIndex`,
+///   and collision-free `stableKey`.
+/// - `F58`: `TEIRenderer.documentLanguage(of:fallback:)` and `TEIRenderer.language(in:)`
+///   inherit `<TEI xml:lang>`, honor explicit `xml:lang=""` reset, and ignore body
+///   `<langUsage>`.
+/// - `F87`: `TEIMath.attributes` preserves root (`dir`, `displaystyle`, `mathcolor`,
+///   `mathbackground`, `mathsize`, `xml:lang`) and descendant presentation attributes.
+final class Wave54TEISearchPhrasesLangAndMathMLTests: XCTestCase {
+
+  // MARK: - F03 & F16: Unified Search Folding & Non-Overlapping Counts
+
+  func testF03AndF16UnifiedSearchFoldingCoversNFCGreekCapitalsLigaturesAndLongS() {
+    // NFC vs NFD Latin & ligature followed by combining acute mark.
+    let nfcLatin = "Café \u{FB01}ne \u{017F}weet\u{2019}s"
+    let nfdLatin = "Cafe\u{0301} fi\u{0301}ne sweet's"
+    XCTAssertEqual(TEIRenderer.foldSearchText(nfcLatin), "café fine sweet's")
+    XCTAssertEqual(TEIRenderer.foldSearchText("Cafe\u{0301} \u{FB01}\u{0301}ne \u{017F}weet\u{2019}s"), "café fíne sweet's")
+    XCTAssertEqual(
+      TEIRenderer.normalizeSearchUnits(Array(nfdLatin.utf16)),
+      Array("café fíne sweet's".utf16))
+    XCTAssertEqual(TEIRenderer.foldSearchText("CA\u{0046}E\u{0301}"), "café")
+
+    // Reordered combining marks canonicalize identically (CCC 220 dot-below before CCC 230 acute).
+    XCTAssertEqual(
+      TEIRenderer.foldSearchText("e\u{0301}\u{0323}"),
+      TEIRenderer.foldSearchText("e\u{0323}\u{0301}"))
+
+    // Accented Greek monotonic & polytonic capitals, dialytika, oxia, and NFD forms.
+    XCTAssertEqual(TEIRenderer.fold(0x0386), 0x03AC)  // Ά -> ά
+    XCTAssertEqual(TEIRenderer.fold(0x0388), 0x03AD)  // Έ -> έ
+    XCTAssertEqual(TEIRenderer.fold(0x0389), 0x03AE)  // Ή -> ή
+    XCTAssertEqual(TEIRenderer.fold(0x038A), 0x03AF)  // Ί -> ί
+    XCTAssertEqual(TEIRenderer.fold(0x038C), 0x03CC)  // Ό -> ό
+    XCTAssertEqual(TEIRenderer.fold(0x038E), 0x03CD)  // Ύ -> ύ
+    XCTAssertEqual(TEIRenderer.fold(0x038F), 0x03CE)  // Ώ -> ώ
+    XCTAssertEqual(TEIRenderer.fold(0x03AA), 0x03CA)  // Ϊ -> ϊ
+    XCTAssertEqual(TEIRenderer.fold(0x03AB), 0x03CB)  // Ϋ -> ϋ
+    XCTAssertEqual(TEIRenderer.foldSearchText("ΆΕΉΊΌΎΏ"), "άεήίόύώ")
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{0391}\u{0301}\u{0395}\u{0301}"), "άέ")
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{03B9}\u{0308}\u{0301}"), "\u{0390}")  // ΐ
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{1F08}"), "\u{1F00}")  // Ἀ -> ἀ
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{1FBB}"), "\u{03AC}")  // Ά (oxia) -> ά (tonos)
+
+    // Cyrillic NFD & precomposed equivalence.
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{0415}\u{0308}"), "\u{0451}")  // Е + ̈ -> ё
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{0401}"), "\u{0451}")  // Ё -> ё
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{0418}\u{0306}"), "\u{0439}")  // И + ̆ -> й
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{0419}"), "\u{0439}")  // Й -> й
+
+    // Ligature copy round-trip with `TEISearchNormalization`.
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{FB01}ne"), TEISearchNormalization.foldSearchText("fine"))
+    XCTAssertEqual(TEIRenderer.foldSearchText("\u{FB00} \u{FB02} \u{FB03} \u{FB04} \u{FB05} \u{FB06}"), "ff fl ffi ffl st st")
+  }
+
+  func testF16CountNonOverlappingMatchesCountsConsistently() {
+    let aaa = TEIRenderer.normalizeSearchUnits(Array("aaaa".utf16))
+    let aa = TEIRenderer.normalizeSearchUnits(Array("aa".utf16))
+    XCTAssertEqual(TEIRenderer.countNonOverlappingMatches(needleFolded: aa, inFolded: aaa), 2)
+
+    let five = TEIRenderer.normalizeSearchUnits(Array("aaaaa".utf16))
+    XCTAssertEqual(TEIRenderer.countNonOverlappingMatches(needleFolded: aa, inFolded: five), 2)
+
+    let hay = TEIRenderer.normalizeSearchUnits(Array("Άνθρωπος \u{0391}\u{0301}νθρωπος".utf16))
+    let needle = TEIRenderer.normalizeSearchUnits(Array("άνθρωπος".utf16))
+    XCTAssertEqual(TEIRenderer.countNonOverlappingMatches(needleFolded: needle, inFolded: hay), 2)
+
+    XCTAssertEqual(TEIRenderer.countNonOverlappingMatches(needleFolded: [], inFolded: hay), 0)
+    XCTAssertEqual(TEIRenderer.countNonOverlappingMatches(needleFolded: hay + [0x61], inFolded: hay), 0)
+  }
+
+  // MARK: - F15: Tokenizer-Backed searchablePageText(of:)
+
+  func testF15SearchablePageTextHandlesAttributesChoiceEntitiesBreaksAndPC() {
+    let fragment = #"""
+      <teiHeader><title>Ignored Header</title></teiHeader>
+      <facsimile><surface><desc>Ignored Surface</desc></surface></facsimile>
+      <p><note resp="a>b">Quoted</note> <choice><orig>colour</orig><reg>color</reg></choice>
+      <choice><abbr>Dr.</abbr><expan>Doctor</expan></choice>
+      <w>caf&#x00E9;</w> &#233; &amp; &lt;ok&gt;
+      <w>hel</w><pc>,</pc> <w>auto</w>-<lb break = "no"/><w>matic</w>
+      <w>co</w>&#x00AD;<lb break = 'no'/><w>op</w></p>
+      <p><w>&#xFB01;ne</w> <formula><math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mi>x</mi><mo>+</mo><mn>1</mn><annotation encoding="application/x-tex">x+1</annotation></mrow></math></formula></p>
+      """#
+    let text = TEIRenderer.searchablePageText(of: fragment)
+    XCTAssertFalse(text.contains("Ignored Header"), text)
+    XCTAssertFalse(text.contains("Ignored Surface"), text)
+    XCTAssertTrue(text.contains("Quoted colour Dr. café é & <ok> hel, automatic coop"), text)
+    XCTAssertFalse(text.contains("hel ,"), "</pc> must not insert a space before punctuation: \(text)")
+    XCTAssertFalse(text.contains("color"), "Regularized <reg> reading must not leak: \(text)")
+    XCTAssertFalse(text.contains("Doctor"), "Expanded <expan> reading must not leak: \(text)")
+    XCTAssertTrue(text.contains("fine x + 1"), text)
+  }
+
+  // MARK: - F19: Distinct Page Ordinals Sharing One IIIF Service
+
+  func testF19PagesSharingOneIIIFServiceRetainDistinctOrdinals() {
+    let service = "https://example.org/iiif/opening1"
+    let xml = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <text><body>
+          <pb n="1r" facs="\#(service)/0,0,500,800/full/0/default.jpg"/>
+          <p>First region</p>
+          <pb n="1v" facs="\#(service)/500,0,500,800/full/0/default.jpg"/>
+          <p>Second region</p>
+        </body></text>
+      </TEI>
+      """#
+    let pages = TEIRenderer.pages(in: xml)
+    XCTAssertEqual(pages.count, 2)
+    XCTAssertEqual(pages[0].pageIndex, 0)
+    XCTAssertEqual(pages[1].pageIndex, 1)
+    XCTAssertEqual(pages[0].serviceID, service)
+    XCTAssertEqual(pages[1].serviceID, service)
+    XCTAssertNotEqual(pages[0].pageIndex, pages[1].pageIndex)
+  }
+
+  // MARK: - F29: Nested Phrases Retain Outer Phrase & Stable Key
+
+  func testF29NestedPhrasesPreserveOuterExpressionAndAssignStableKeys() {
+    let page = TEIPage(
+      label: "", facsimileURL: "", lines: [],
+      markup: #"""
+        <p xml:lang="eng">
+          <phr lemma="A B C"><phr lemma="A B"><w>A</w> <w>B</w></phr> <w>C</w></phr>
+          <phr xml:id="phr-explicit" lemma="D"><w>D</w></phr>
+          <phr lemma="same"><phr lemma="same-inner"><w>E</w> <w>F</w></phr></phr>
+        </p>
+        """#)
+    let phrases = TEIRenderer.phrases(of: page)
+    XCTAssertEqual(phrases.count, 5)
+    XCTAssertEqual(phrases.map(\.lemma), ["A B C", "A B", "D", "same", "same-inner"])
+    XCTAssertEqual(phrases[0].stableKey, "1:1-1:3#0")
+    XCTAssertEqual(phrases[1].stableKey, "1:1-1:2#0")
+    XCTAssertEqual(phrases[2].stableKey, "phr-explicit")
+    XCTAssertEqual(phrases[3].occurrenceIndex, 0)
+    XCTAssertEqual(phrases[4].occurrenceIndex, 1)
+    XCTAssertEqual(phrases[3].stableKey, "1:5-1:6#0")
+    XCTAssertEqual(phrases[4].stableKey, "1:5-1:6#1")
+    XCTAssertEqual(Set(phrases.map(\.stableKey)).count, 5)
+  }
+
+  // MARK: - F58: Root xml:lang Inheritance, Explicit Reset & Header-Only langUsage
+
+  func testF58DocumentLanguageInheritsRootResetsExplicitlyAndIgnoresBodyLangUsage() {
+    let rootInherited = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0" xml:lang="he">
+        <text><body><p>שלום</p></body></text>
+      </TEI>
+      """#
+    XCTAssertEqual(TEIRenderer.language(in: rootInherited), "he")
+    XCTAssertEqual(TEIRenderer.documentLanguage(of: rootInherited, fallback: "en"), "he")
+
+    let explicitReset = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0" xml:lang="he">
+        <teiHeader><profileDesc><langUsage><language ident="ar"/></langUsage></profileDesc></teiHeader>
+        <text xml:lang=""><body><p>neutral</p></body></text>
+      </TEI>
+      """#
+    XCTAssertNil(TEIRenderer.language(in: explicitReset))
+    XCTAssertEqual(TEIRenderer.documentLanguage(of: explicitReset, fallback: "en"), "en")
+
+    let bodyLangUsageIgnored = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <teiHeader><profileDesc/></teiHeader>
+        <text><body><langUsage><language ident="fra"/></langUsage></body></text>
+      </TEI>
+      """#
+    XCTAssertNil(TEIRenderer.language(in: bodyLangUsageIgnored))
+    XCTAssertEqual(TEIRenderer.documentLanguage(of: bodyLangUsageIgnored, fallback: "eng"), "eng")
+  }
+
+  // MARK: - F87: MathML Root & Descendant Presentation Attributes
+
+  func testF87MathMLPreservesRootAndDescendantPresentationAttributes() throws {
+    let xml = #"""
+      <p><formula notation="mathml">
+        <math xmlns="http://www.w3.org/1998/Math/MathML" display="block" dir="rtl" displaystyle="false" mathcolor="#112233" mathbackground="#fefefe" mathsize="1.2em" xml:lang="ara">
+          <mi mathcolor="#0055aa" mathsize="0.9em" xml:lang="lat">x</mi>
+        </math>
+      </formula></p>
+      """#
+    let lines = TEIRenderer.lines(in: xml)
+    guard case .math(let formula) = try XCTUnwrap(lines.first?.runs.first).kind else {
+      return XCTFail("Expected .math run")
+    }
+    XCTAssertTrue(formula.display)
+    XCTAssertEqual(formula.attributes["dir"], "rtl")
+    XCTAssertEqual(formula.attributes["displaystyle"], "false")
+    XCTAssertEqual(formula.attributes["mathcolor"], "#112233")
+    XCTAssertEqual(formula.attributes["mathbackground"], "#fefefe")
+    XCTAssertEqual(formula.attributes["mathsize"], "1.2em")
+    XCTAssertEqual(formula.attributes["xml:lang"], "ara")
+    XCTAssertNil(formula.attributes["display"])
+
+    XCTAssertTrue(formula.markup.contains(#"dir="rtl""#), formula.markup)
+    XCTAssertTrue(formula.markup.contains(#"displaystyle="false""#), formula.markup)
+    XCTAssertTrue(formula.markup.contains(#"mathcolor="#112233""#), formula.markup)
+    XCTAssertTrue(formula.markup.contains(#"xml:lang="ara""#), formula.markup)
+
+    let roundTripped = try XCTUnwrap(TEIRenderer.math(markup: formula.markup))
+    XCTAssertEqual(roundTripped, formula)
+  }
+}

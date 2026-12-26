@@ -19,11 +19,26 @@
     /// Its `xml:id`: what its sentiment assignment names it by; "" where it
     /// has none.
     public let id: String
+    /// 0-based ordinal among phrases on the page sharing the exact same word span.
+    public let occurrenceIndex: Int
+
+    /// Stable unique identity for this phrase: its non-empty `xml:id`, or its
+    /// full member range plus occurrence ordinal (`firstLine:firstWord-lastLine:lastWord#ordinal`).
+    /// Prevents nested expressions `(A B) C` sharing a first word from colliding (`F29`).
+    public var stableKey: String {
+      if !id.isEmpty { return id }
+      guard let first = words.first, let last = words.last else {
+        return "empty#\(occurrenceIndex)"
+      }
+      return "\(first.line):\(first.word)-\(last.line):\(last.word)#\(occurrenceIndex)"
+    }
 
     public init(
-      words: [TEIWordPlace], wordClass: String, lemma: String, surface: String, language: String, id: String = ""
+      words: [TEIWordPlace], wordClass: String, lemma: String, surface: String, language: String,
+      id: String = "", occurrenceIndex: Int = 0
     ) {
       self.id = id
+      self.occurrenceIndex = occurrenceIndex
       self.words = words
       self.wordClass = wordClass
       self.lemma = lemma
@@ -42,6 +57,7 @@
       let root = page.parsedRoot()
       let units = TEIProjection(root).units
       var found: [TEIPhrase] = []
+      var spanCounts: [String: Int] = [:]
       func starts(under element: TEIMarkup.Element) -> [Int] {
         element.elements.flatMap { child -> [Int] in
           if child.name == "w" || child.name == "m", let start = child.projectedStart { return [start] }
@@ -54,13 +70,16 @@
         if !element.isSynthetic, element.name == "phr" {
           let starts = Set(starts(under: element))
           let members = units.filter { starts.contains($0.ranges[0].lowerBound) }
-          if !members.isEmpty {
+          if !members.isEmpty, let first = members.first, let last = members.last {
+            let spanKey = "\(first.line):\(first.number)-\(last.line):\(last.number)"
+            let occurrenceIndex = spanCounts[spanKey, default: 0]
+            spanCounts[spanKey] = occurrenceIndex + 1
             found.append(
               TEIPhrase(
                 words: members.map { .init(line: $0.line, word: $0.number) },
                 wordClass: element.attribute("class"), lemma: element.attribute("lemma"),
                 surface: members.map(\.surface).joined(separator: " "), language: languages.last ?? "",
-                id: element.attribute("xml:id")))
+                id: element.attribute("xml:id"), occurrenceIndex: occurrenceIndex))
           }
         }
         for child in element.elements { visit(child, languages: languages) }

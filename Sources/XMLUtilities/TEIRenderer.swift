@@ -91,30 +91,508 @@ public enum TEISearchNormalization {
     }
   }
 
-  /// Folds a single BMP UTF-16 code unit for search comparison: Latin (ASCII &
-  /// Latin-1), Greek, and Cyrillic capitals to lowercase; long s (`U+017F` `ſ`)
-  /// to `s`; curly apostrophe (`U+2019` `’`) to straight apostrophe (`'`).
+  /// Folds a single BMP UTF-16 code unit for search comparison: Latin (ASCII,
+  /// Latin-1, and Latin Extended-A), Greek (monotonic, dialytika, and polytonic
+  /// capitals plus NFC oxia equivalences), and Cyrillic capitals to lowercase;
+  /// long s (`U+017F` `ſ`) to `s`; curly apostrophe (`U+2019` `’`) to straight
+  /// apostrophe (`'`).
   public static func fold(_ unit: UInt16) -> UInt16 {
     switch unit {
-    case 0x41...0x5A: return unit + 0x20
-    case 0xC0...0xDE where unit != 0xD7: return unit + 0x20
-    case 0x17F: return 0x73
-    case 0x2019: return 0x27
-    case 0x391...0x3A9 where unit != 0x3A2: return unit + 0x20
-    case 0x400...0x40F: return unit + 0x50
-    case 0x410...0x42F: return unit + 0x20
+    case 0x0041...0x005A: return unit + 0x20
+    case 0x00C0...0x00DE where unit != 0x00D7: return unit + 0x20
+    case 0x0100...0x012E where (unit & 1) == 0: return unit + 1
+    case 0x0132...0x0136 where (unit & 1) == 0: return unit + 1
+    case 0x0139...0x0147 where (unit & 1) == 1: return unit + 1
+    case 0x014A...0x0176 where (unit & 1) == 0: return unit + 1
+    case 0x0178: return 0x00FF
+    case 0x0179...0x017D where (unit & 1) == 1: return unit + 1
+    case 0x017F: return 0x0073
+    case 0x2019: return 0x0027
+    case 0x0386: return 0x03AC
+    case 0x0388: return 0x03AD
+    case 0x0389: return 0x03AE
+    case 0x038A: return 0x03AF
+    case 0x038C: return 0x03CC
+    case 0x038E: return 0x03CD
+    case 0x038F: return 0x03CE
+    case 0x0391...0x03A9 where unit != 0x03A2: return unit + 0x20
+    case 0x03AA: return 0x03CA
+    case 0x03AB: return 0x03CB
+    case 0x0400...0x040F: return unit + 0x50
+    case 0x0410...0x042F: return unit + 0x20
+    case 0x1F08...0x1F0F: return unit - 8
+    case 0x1F18...0x1F1D: return unit - 8
+    case 0x1F28...0x1F2F: return unit - 8
+    case 0x1F38...0x1F3F: return unit - 8
+    case 0x1F48...0x1F4D: return unit - 8
+    case 0x1F59: return 0x1F51
+    case 0x1F5B: return 0x1F53
+    case 0x1F5D: return 0x1F55
+    case 0x1F5F: return 0x1F57
+    case 0x1F68...0x1F6F: return unit - 8
+    case 0x1F71: return 0x03AC
+    case 0x1F73: return 0x03AD
+    case 0x1F75: return 0x03AE
+    case 0x1F77: return 0x03AF
+    case 0x1F79: return 0x03CC
+    case 0x1F7B: return 0x03CD
+    case 0x1F7D: return 0x03CE
+    case 0x1F88...0x1F8F: return unit - 8
+    case 0x1F98...0x1F9F: return unit - 8
+    case 0x1FA8...0x1FAF: return unit - 8
+    case 0x1FB8...0x1FB9: return unit - 8
+    case 0x1FBA: return 0x1F70
+    case 0x1FBB: return 0x03AC
+    case 0x1FBC: return 0x1FB3
+    case 0x1FC8: return 0x1F72
+    case 0x1FC9: return 0x03AD
+    case 0x1FCA: return 0x1F74
+    case 0x1FCB: return 0x03AE
+    case 0x1FCC: return 0x1FC3
+    case 0x1FD3: return 0x0390
+    case 0x1FD8...0x1FD9: return unit - 8
+    case 0x1FDA: return 0x1F76
+    case 0x1FDB: return 0x03AF
+    case 0x1FE3: return 0x03B0
+    case 0x1FE8...0x1FE9: return unit - 8
+    case 0x1FEA: return 0x1F7A
+    case 0x1FEB: return 0x03CD
+    case 0x1FEC: return 0x1FE5
+    case 0x1FF8: return 0x1F78
+    case 0x1FF9: return 0x03CC
+    case 0x1FFA: return 0x1F7C
+    case 0x1FFB: return 0x03CE
+    case 0x1FFC: return 0x1FF3
     default: return unit
+    }
+  }
+
+  /// Canonical combining class for common Latin, Greek, and Cyrillic marks.
+  /// Returns `0` for starters and unrecognized code units.
+  private static func combiningClass(_ unit: UInt16) -> UInt8 {
+    switch unit {
+    case 0x0327, 0x0328: return 202
+    case 0x0323: return 220
+    case 0x0300...0x0304, 0x0306...0x030C, 0x0313, 0x0314, 0x0340...0x0344: return 230
+    case 0x0345: return 240
+    default: return 0
+    }
+  }
+
+  /// Expands Greek canonical combining singletons/equivalences before NFC composition.
+  private static func appendExpandedMark(_ mark: UInt16, to out: inout [UInt16]) {
+    switch mark {
+    case 0x0340: out.append(0x0300)
+    case 0x0341: out.append(0x0301)
+    case 0x0343: out.append(0x0313)
+    case 0x0344:
+      out.append(0x0308)
+      out.append(0x0301)
+    default:
+      out.append(mark)
+    }
+  }
+
+  /// Pure WASI-safe NFC canonical composition for common folded lowercase
+  /// Latin, Greek (monotonic, dialytika, polytonic), and Cyrillic starter + mark pairs.
+  private static func composeFoldedPair(_ base: UInt16, _ mark: UInt16) -> UInt16? {
+    switch base {
+    // Latin vowels & consonants
+    case 0x0061:  // a
+      switch mark {
+      case 0x0300: return 0x00E0
+      case 0x0301: return 0x00E1
+      case 0x0302: return 0x00E2
+      case 0x0303: return 0x00E3
+      case 0x0304: return 0x0101
+      case 0x0306: return 0x0103
+      case 0x0308: return 0x00E4
+      case 0x030A: return 0x00E5
+      case 0x0328: return 0x0105
+      default: return nil
+      }
+    case 0x0063:  // c
+      switch mark {
+      case 0x0301: return 0x0107
+      case 0x0302: return 0x0109
+      case 0x0307: return 0x010B
+      case 0x030C: return 0x010D
+      case 0x0327: return 0x00E7
+      default: return nil
+      }
+    case 0x0064:  // d
+      switch mark {
+      case 0x030C: return 0x010F
+      case 0x0323: return 0x1E0D
+      default: return nil
+      }
+    case 0x0065:  // e
+      switch mark {
+      case 0x0300: return 0x00E8
+      case 0x0301: return 0x00E9
+      case 0x0302: return 0x00EA
+      case 0x0303: return 0x1EBD
+      case 0x0304: return 0x0113
+      case 0x0306: return 0x0115
+      case 0x0307: return 0x0117
+      case 0x0308: return 0x00EB
+      case 0x030C: return 0x011B
+      case 0x0328: return 0x0119
+      default: return nil
+      }
+    case 0x0067:  // g
+      switch mark {
+      case 0x0302: return 0x011D
+      case 0x0306: return 0x011F
+      case 0x0307: return 0x0121
+      case 0x0327: return 0x0123
+      default: return nil
+      }
+    case 0x0068:  // h
+      switch mark {
+      case 0x0302: return 0x0125
+      case 0x0323: return 0x1E25
+      default: return nil
+      }
+    case 0x0069:  // i
+      switch mark {
+      case 0x0300: return 0x00EC
+      case 0x0301: return 0x00ED
+      case 0x0302: return 0x00EE
+      case 0x0303: return 0x0129
+      case 0x0304: return 0x012B
+      case 0x0306: return 0x012D
+      case 0x0308: return 0x00EF
+      case 0x0328: return 0x012F
+      default: return nil
+      }
+    case 0x006A:  // j
+      return mark == 0x0302 ? 0x0135 : nil
+    case 0x006B:  // k
+      return mark == 0x0327 ? 0x0137 : nil
+    case 0x006C:  // l
+      switch mark {
+      case 0x0301: return 0x013A
+      case 0x030C: return 0x013E
+      case 0x0323: return 0x1E37
+      case 0x0327: return 0x013C
+      default: return nil
+      }
+    case 0x006D:  // m
+      return mark == 0x0323 ? 0x1E43 : nil
+    case 0x006E:  // n
+      switch mark {
+      case 0x0301: return 0x0144
+      case 0x0303: return 0x00F1
+      case 0x030C: return 0x0148
+      case 0x0323: return 0x1E47
+      case 0x0327: return 0x0146
+      default: return nil
+      }
+    case 0x006F:  // o
+      switch mark {
+      case 0x0300: return 0x00F2
+      case 0x0301: return 0x00F3
+      case 0x0302: return 0x00F4
+      case 0x0303: return 0x00F5
+      case 0x0304: return 0x014D
+      case 0x0306: return 0x014F
+      case 0x0308: return 0x00F6
+      case 0x030B: return 0x0151
+      case 0x0328: return 0x01EB
+      default: return nil
+      }
+    case 0x0072:  // r
+      switch mark {
+      case 0x0301: return 0x0155
+      case 0x030C: return 0x0159
+      case 0x0323: return 0x1E5B
+      case 0x0327: return 0x0157
+      default: return nil
+      }
+    case 0x0073:  // s
+      switch mark {
+      case 0x0301: return 0x015B
+      case 0x0302: return 0x015D
+      case 0x030C: return 0x0161
+      case 0x0323: return 0x1E63
+      case 0x0327: return 0x015F
+      default: return nil
+      }
+    case 0x0074:  // t
+      switch mark {
+      case 0x030C: return 0x0165
+      case 0x0323: return 0x1E6D
+      case 0x0327: return 0x0163
+      default: return nil
+      }
+    case 0x0075:  // u
+      switch mark {
+      case 0x0300: return 0x00F9
+      case 0x0301: return 0x00FA
+      case 0x0302: return 0x00FB
+      case 0x0303: return 0x0169
+      case 0x0304: return 0x016B
+      case 0x0306: return 0x016D
+      case 0x0308: return 0x00FC
+      case 0x030A: return 0x016F
+      case 0x030B: return 0x0171
+      case 0x0328: return 0x0173
+      default: return nil
+      }
+    case 0x0077:  // w
+      return mark == 0x0302 ? 0x0175 : nil
+    case 0x0079:  // y
+      switch mark {
+      case 0x0301: return 0x00FD
+      case 0x0302: return 0x0177
+      case 0x0308: return 0x00FF
+      default: return nil
+      }
+    case 0x007A:  // z
+      switch mark {
+      case 0x0301: return 0x017A
+      case 0x0307: return 0x017C
+      case 0x030C: return 0x017E
+      case 0x0323: return 0x1E93
+      default: return nil
+      }
+    // Greek monotonic, dialytika & polytonic
+    case 0x03B1:  // α
+      switch mark {
+      case 0x0300: return 0x1F70
+      case 0x0301: return 0x03AC
+      case 0x0304: return 0x1FB1
+      case 0x0306: return 0x1FB0
+      case 0x0313: return 0x1F00
+      case 0x0314: return 0x1F01
+      case 0x0342: return 0x1FB6
+      case 0x0345: return 0x1FB3
+      default: return nil
+      }
+    case 0x03B5:  // ε
+      switch mark {
+      case 0x0300: return 0x1F72
+      case 0x0301: return 0x03AD
+      case 0x0313: return 0x1F10
+      case 0x0314: return 0x1F11
+      default: return nil
+      }
+    case 0x03B7:  // η
+      switch mark {
+      case 0x0300: return 0x1F74
+      case 0x0301: return 0x03AE
+      case 0x0313: return 0x1F20
+      case 0x0314: return 0x1F21
+      case 0x0342: return 0x1FC6
+      case 0x0345: return 0x1FC3
+      default: return nil
+      }
+    case 0x03B9:  // ι
+      switch mark {
+      case 0x0300: return 0x1F76
+      case 0x0301: return 0x03AF
+      case 0x0304: return 0x1FD1
+      case 0x0306: return 0x1FD0
+      case 0x0308: return 0x03CA
+      case 0x0313: return 0x1F30
+      case 0x0314: return 0x1F31
+      case 0x0342: return 0x1FD6
+      default: return nil
+      }
+    case 0x03BF:  // ο
+      switch mark {
+      case 0x0300: return 0x1F78
+      case 0x0301: return 0x03CC
+      case 0x0313: return 0x1F40
+      case 0x0314: return 0x1F41
+      default: return nil
+      }
+    case 0x03C1:  // ρ
+      switch mark {
+      case 0x0313: return 0x1FE4
+      case 0x0314: return 0x1FE5
+      default: return nil
+      }
+    case 0x03C5:  // υ
+      switch mark {
+      case 0x0300: return 0x1F7A
+      case 0x0301: return 0x03CD
+      case 0x0304: return 0x1FE1
+      case 0x0306: return 0x1FE0
+      case 0x0308: return 0x03CB
+      case 0x0313: return 0x1F50
+      case 0x0314: return 0x1F51
+      case 0x0342: return 0x1FE6
+      default: return nil
+      }
+    case 0x03C9:  // ω
+      switch mark {
+      case 0x0300: return 0x1F7C
+      case 0x0301: return 0x03CE
+      case 0x0313: return 0x1F60
+      case 0x0314: return 0x1F61
+      case 0x0342: return 0x1FF6
+      case 0x0345: return 0x1FF3
+      default: return nil
+      }
+    case 0x03CA:  // ϊ
+      switch mark {
+      case 0x0300: return 0x1FD2
+      case 0x0301: return 0x0390
+      case 0x0342: return 0x1FD7
+      default: return nil
+      }
+    case 0x03CB:  // ϋ
+      switch mark {
+      case 0x0300: return 0x1FE2
+      case 0x0301: return 0x03B0
+      case 0x0342: return 0x1FE7
+      default: return nil
+      }
+    case 0x03AC: return mark == 0x0345 ? 0x1FB4 : nil
+    case 0x03AE: return mark == 0x0345 ? 0x1FC4 : nil
+    case 0x03CE: return mark == 0x0345 ? 0x1FF4 : nil
+    case 0x1F70: return mark == 0x0345 ? 0x1FB2 : nil
+    case 0x1F74: return mark == 0x0345 ? 0x1FC2 : nil
+    case 0x1F7C: return mark == 0x0345 ? 0x1FF2 : nil
+    case 0x1FB6: return mark == 0x0345 ? 0x1FB7 : nil
+    case 0x1FC6: return mark == 0x0345 ? 0x1FC7 : nil
+    case 0x1FF6: return mark == 0x0345 ? 0x1FF7 : nil
+    case 0x1F00...0x1F01, 0x1F20...0x1F21, 0x1F30...0x1F31, 0x1F60...0x1F61:
+      switch mark {
+      case 0x0300: return base + 2
+      case 0x0301: return base + 4
+      case 0x0342: return base + 6
+      case 0x0345: return base + 0x80
+      default: return nil
+      }
+    case 0x1F02...0x1F07, 0x1F22...0x1F27, 0x1F62...0x1F67:
+      return mark == 0x0345 ? base + 0x80 : nil
+    case 0x1F10...0x1F11, 0x1F40...0x1F41:
+      switch mark {
+      case 0x0300: return base + 2
+      case 0x0301: return base + 4
+      default: return nil
+      }
+    case 0x1F50:
+      switch mark {
+      case 0x0300: return 0x1F52
+      case 0x0301: return 0x1F54
+      case 0x0342: return 0x1F56
+      default: return nil
+      }
+    case 0x1F51:
+      switch mark {
+      case 0x0300: return 0x1F53
+      case 0x0301: return 0x1F55
+      case 0x0342: return 0x1F57
+      default: return nil
+      }
+    // Cyrillic
+    case 0x0433: return mark == 0x0301 ? 0x0453 : nil  // г -> ѓ
+    case 0x0435:  // е
+      switch mark {
+      case 0x0300: return 0x0450
+      case 0x0308: return 0x0451
+      default: return nil
+      }
+    case 0x0438:  // и
+      switch mark {
+      case 0x0300: return 0x045D
+      case 0x0306: return 0x0439
+      default: return nil
+      }
+    case 0x043A: return mark == 0x0301 ? 0x045C : nil  // к -> ќ
+    case 0x0443: return mark == 0x0306 ? 0x045E : nil  // у -> ў
+    case 0x0456: return mark == 0x0308 ? 0x0457 : nil  // і -> ї
+    default: return nil
+    }
+  }
+
+  /// Applies canonical combining-class ordering and NFC composition in place on
+  /// a sequence of folded BMP UTF-16 code units.
+  private static func composeInPlace(_ out: inout [UInt16]) {
+    var i = 0
+    var write = 0
+    let count = out.count
+    while i < count {
+      let starter = out[i]
+      if combiningClass(starter) != 0 {
+        out[write] = starter
+        write += 1
+        i += 1
+        continue
+      }
+      var markStart = i + 1
+      var markEnd = markStart
+      while markEnd < count && combiningClass(out[markEnd]) != 0 {
+        markEnd += 1
+      }
+      if markEnd == markStart {
+        out[write] = starter
+        write += 1
+        i += 1
+        continue
+      }
+      // Stable insertion sort of contiguous combining marks by CCC.
+      var marks: [UInt16] = []
+      marks.reserveCapacity(markEnd - markStart)
+      while markStart < markEnd {
+        let m = out[markStart]
+        let mc = combiningClass(m)
+        var pos = marks.count
+        while pos > 0 && combiningClass(marks[pos - 1]) > mc {
+          pos -= 1
+        }
+        marks.insert(m, at: pos)
+        markStart += 1
+      }
+      var currentStarter = starter
+      var lastCCC: UInt8 = 0
+      var keptMarks: [UInt16] = []
+      for mark in marks {
+        let mc = combiningClass(mark)
+        if lastCCC < mc, let composed = composeFoldedPair(currentStarter, mark) {
+          currentStarter = composed
+        } else {
+          keptMarks.append(mark)
+          lastCCC = mc
+        }
+      }
+      out[write] = currentStarter
+      write += 1
+      for mark in keptMarks {
+        out[write] = mark
+        write += 1
+      }
+      i = markEnd
+    }
+    if write < count {
+      out.removeSubrange(write..<count)
     }
   }
 
   /// Normalizes UTF-16 code units for search matching (collapsing runs of
   /// `isSearchSpace` to a single ASCII space `0x20`, trimming leading/trailing
-  /// spaces, expanding `U+FB00...U+FB06` ligatures, and folding case, long s,
-  /// and curly apostrophes).
+  /// spaces, expanding `U+FB00...U+FB06` ligatures, folding case, long s, and
+  /// curly apostrophes, and applying NFC composition for common combining marks).
   public static func normalizeSearchUnits(_ units: [UInt16]) -> [UInt16] {
     var out: [UInt16] = []
     out.reserveCapacity(units.count)
-    for unit in units {
+    var index = 0
+    while index < units.count {
+      let unit = units[index]
+      // Preserve UTF-16 surrogate pairs without treating halves as BMP units.
+      if unit >= 0xD800 && unit <= 0xDBFF, index + 1 < units.count {
+        let low = units[index + 1]
+        if low >= 0xDC00 && low <= 0xDFFF {
+          out.append(unit)
+          out.append(low)
+          index += 2
+          continue
+        }
+      }
       if isSearchSpace(unit) {
         if let last = out.last, last != 0x20 {
           out.append(0x20)
@@ -124,23 +602,64 @@ public enum TEISearchNormalization {
           out.append(letter)
         }
       } else {
-        out.append(fold(unit))
+        let folded = fold(unit)
+        appendExpandedMark(folded, to: &out)
       }
+      index += 1
     }
     if let last = out.last, last == 0x20 {
       out.removeLast()
     }
+    composeInPlace(&out)
     return out
   }
 
+  /// Counts non-overlapping occurrences of `needleFolded` inside `haystack`.
+  /// Returns `0` when `needleFolded` is empty or longer than `haystack`.
+  public static func countNonOverlappingMatches(needleFolded: [UInt16], inFolded haystack: [UInt16]) -> Int {
+    let needleCount = needleFolded.count
+    let hayCount = haystack.count
+    guard needleCount > 0, needleCount <= hayCount else { return 0 }
+    let limit = hayCount - needleCount
+    let first = needleFolded[0]
+    var count = 0
+    var i = 0
+    while i <= limit {
+      if haystack[i] == first {
+        var matched = true
+        var j = 1
+        while j < needleCount {
+          if haystack[i + j] != needleFolded[j] {
+            matched = false
+            break
+          }
+          j += 1
+        }
+        if matched {
+          count += 1
+          i += needleCount
+          continue
+        }
+      }
+      i += 1
+    }
+    return count
+  }
+
   /// Expands ligature presentation forms (`U+FB00...U+FB06`), folds case, long s
-  /// (`ſ` -> `s`), and curly apostrophe (`’` -> `'`), and collapses runs of
-  /// `isSearchSpace` to a single ASCII space (`0x20`) via pure UTF-8 decoding.
+  /// (`ſ` -> `s`), and curly apostrophe (`’` -> `'`), applies NFC composition for
+  /// common combining marks, and collapses runs of `isSearchSpace` to a single
+  /// ASCII space (`0x20`) via pure UTF-8 decoding.
   public static func foldSearchText(_ text: String) -> String {
     let utf8 = Array(text.utf8)
     let count = utf8.count
-    var out: [UInt8] = []
-    out.reserveCapacity(count)
+    var rawOut: [UInt8] = []
+    rawOut.reserveCapacity(count)
+    // Decode UTF-8 into UTF-16 code units, preserving invalid bytes directly via
+    // a parallel marker pass only when malformed bytes occur.
+    var hasMalformed = false
+    var units: [UInt16] = []
+    units.reserveCapacity(count)
     var i = 0
     while i < count {
       let b0 = utf8[i]
@@ -163,41 +682,100 @@ public enum TEISearchNormalization {
       } else if (b0 & 0xF8) == 0xF0, i + 3 < count,
         (utf8[i + 1] & 0xC0) == 0x80, (utf8[i + 2] & 0xC0) == 0x80, (utf8[i + 3] & 0xC0) == 0x80
       {
-        out.append(b0)
-        out.append(utf8[i + 1])
-        out.append(utf8[i + 2])
-        out.append(utf8[i + 3])
-        i += 4
-        continue
+        scalar =
+          (UInt32(b0 & 0x07) << 18)
+          | (UInt32(utf8[i + 1] & 0x3F) << 12)
+          | (UInt32(utf8[i + 2] & 0x3F) << 6)
+          | UInt32(utf8[i + 3] & 0x3F)
+        step = 4
       } else {
-        out.append(b0)
+        hasMalformed = true
+        rawOut.append(b0)
         i += 1
         continue
       }
       i += step
       if scalar <= 0xFFFF {
-        let unit = UInt16(scalar)
-        if isSearchSpace(unit) {
-          if let last = out.last, last != 0x20 {
-            out.append(0x20)
-          }
-          continue
-        }
-        if let letters = ligatureLetters(unit) {
-          for letter in letters {
-            out.append(UInt8(letter))
-          }
-          continue
-        }
-        appendUTF8(UInt32(fold(unit)), to: &out)
+        units.append(UInt16(scalar))
       } else {
-        appendUTF8(scalar, to: &out)
+        let adjusted = scalar - 0x10000
+        units.append(UInt16(0xD800 + (adjusted >> 10)))
+        units.append(UInt16(0xDC00 + (adjusted & 0x3FF)))
       }
     }
-    if let last = out.last, last == 0x20 {
-      out.removeLast()
+    if hasMalformed {
+      // Fallback streaming path that preserves malformed raw bytes untouched.
+      var out: [UInt8] = []
+      out.reserveCapacity(count)
+      var idx = 0
+      while idx < count {
+        let b0 = utf8[idx]
+        let scalar: UInt32
+        let step: Int
+        if b0 < 0x80 {
+          scalar = UInt32(b0)
+          step = 1
+        } else if (b0 & 0xE0) == 0xC0, idx + 1 < count, (utf8[idx + 1] & 0xC0) == 0x80 {
+          scalar = (UInt32(b0 & 0x1F) << 6) | UInt32(utf8[idx + 1] & 0x3F)
+          step = 2
+        } else if (b0 & 0xF0) == 0xE0, idx + 2 < count,
+          (utf8[idx + 1] & 0xC0) == 0x80, (utf8[idx + 2] & 0xC0) == 0x80
+        {
+          scalar =
+            (UInt32(b0 & 0x0F) << 12)
+            | (UInt32(utf8[idx + 1] & 0x3F) << 6)
+            | UInt32(utf8[idx + 2] & 0x3F)
+          step = 3
+        } else if (b0 & 0xF8) == 0xF0, idx + 3 < count,
+          (utf8[idx + 1] & 0xC0) == 0x80, (utf8[idx + 2] & 0xC0) == 0x80, (utf8[idx + 3] & 0xC0) == 0x80
+        {
+          out.append(b0)
+          out.append(utf8[idx + 1])
+          out.append(utf8[idx + 2])
+          out.append(utf8[idx + 3])
+          idx += 4
+          continue
+        } else {
+          out.append(b0)
+          idx += 1
+          continue
+        }
+        idx += step
+        if scalar <= 0xFFFF {
+          let unit = UInt16(scalar)
+          if isSearchSpace(unit) {
+            if let last = out.last, last != 0x20 { out.append(0x20) }
+          } else if let letters = ligatureLetters(unit) {
+            for letter in letters { out.append(UInt8(letter)) }
+          } else {
+            appendUTF8(UInt32(fold(unit)), to: &out)
+          }
+        } else {
+          appendUTF8(scalar, to: &out)
+        }
+      }
+      if let last = out.last, last == 0x20 { out.removeLast() }
+      return String(decoding: out, as: UTF8.self)
     }
-    return String(decoding: out, as: UTF8.self)
+
+    let normalized = normalizeSearchUnits(units)
+    rawOut.removeAll(keepingCapacity: true)
+    var n = 0
+    while n < normalized.count {
+      let unit = normalized[n]
+      if unit >= 0xD800 && unit <= 0xDBFF, n + 1 < normalized.count {
+        let low = normalized[n + 1]
+        if low >= 0xDC00 && low <= 0xDFFF {
+          let scalar = 0x10000 + ((UInt32(unit - 0xD800) << 10) | UInt32(low - 0xDC00))
+          appendUTF8(scalar, to: &rawOut)
+          n += 2
+          continue
+        }
+      }
+      appendUTF8(UInt32(unit), to: &rawOut)
+      n += 1
+    }
+    return String(decoding: rawOut, as: UTF8.self)
   }
 
   private static func appendUTF8(_ scalar: UInt32, to bytes: inout [UInt8]) {
@@ -216,6 +794,33 @@ public enum TEISearchNormalization {
       bytes.append(UInt8(0x80 | ((scalar >> 6) & 0x3F)))
       bytes.append(UInt8(0x80 | (scalar & 0x3F)))
     }
+  }
+}
+
+/// Reads a TEI document as a document—pages, and the lines on them—rather
+/// than as a tree. The search-folding helpers below are unguarded so the
+/// server indexer and Embedded Swift browser Find share one exact definition.
+public enum TEIRenderer {
+  /// Folds a single BMP UTF-16 code unit using the canonical search-folding table.
+  public static func fold(_ unit: UInt16) -> UInt16 {
+    TEISearchNormalization.fold(unit)
+  }
+
+  /// Normalizes UTF-16 code units for search matching (spaces, ligatures, case,
+  /// long s, curly apostrophes, and NFC composition for common combining marks).
+  public static func normalizeSearchUnits(_ units: [UInt16]) -> [UInt16] {
+    TEISearchNormalization.normalizeSearchUnits(units)
+  }
+
+  /// Normalizes UTF-8 text for search matching using the same rules as
+  /// `normalizeSearchUnits(_:)`.
+  public static func foldSearchText(_ text: String) -> String {
+    TEISearchNormalization.foldSearchText(text)
+  }
+
+  /// Counts non-overlapping occurrences of `needleFolded` inside `haystack`.
+  public static func countNonOverlappingMatches(needleFolded: [UInt16], inFolded haystack: [UInt16]) -> Int {
+    TEISearchNormalization.countNonOverlappingMatches(needleFolded: needleFolded, inFolded: haystack)
   }
 }
 
@@ -287,7 +892,12 @@ public enum TEISearchNormalization {
     let ancestors: [TEIMarkup.Ancestor]
     let effectiveMarkup: String
     let documentContext: DocumentContext?
-    let pageIndex: Int?
+    /// Absolute 0-based page ordinal within the parsed document, independent of
+    /// IIIF service locator (`serviceID`).
+    public let pageIndex: Int?
+    /// Normalized IIIF service locator for this page's facsimile URL, kept
+    /// separate from the page's unique ordinal `pageIndex` (`F19`).
+    public var serviceID: String { TEIRenderer.serviceID(ofFacsimile: facsimileURL) }
     /// Zone IDs belonging to this page's own `<surface>` (plus any referenced
     /// in its markup) when parsed from a multi-page document; `nil` when all
     /// entries in `zones` belong to this page.
@@ -1022,7 +1632,7 @@ public enum TEISearchNormalization {
   public struct TEIMath: Sendable, Equatable {
     public enum Node: Sendable, Equatable {
       /// A MathML element, its presentation attributes as written
-      /// (`TEIMath.attributes`), and its children. An element outside
+      /// (`TEIMath.allowedAttributes`), and its children. An element outside
       /// MathML Core is read as an `mrow`.
       case element(name: String, attributes: [(name: String, value: String)], children: [Node])
       /// A token element (`mi`, `mn`, `mo`, `ms`, `mtext`), its text as runs,
@@ -1097,14 +1707,20 @@ public enum TEISearchNormalization {
     /// reads it back). Two formulas that draw alike compare alike, however
     /// their TeX was written.
     public var markup: String {
-      #"<math xmlns="http://www.w3.org/1998/Math/MathML" display=""# + (display ? "block" : "inline") + #"">"#
-        + content.map(\.markup).joined() + "</math>"
+      let extraAttrs = attributes.keys.sorted().filter { $0 != "display" }
+        .compactMap { key -> String? in
+          guard let value = attributes[key] else { return nil }
+          return " \(key)=\"\(XMLFormatter.escapingAttribute(value))\""
+        }.joined()
+      return #"<math xmlns="http://www.w3.org/1998/Math/MathML" display=""# + (display ? "block" : "inline")
+        + #"""# + extraAttrs + ">" + content.map(\.markup).joined() + "</math>"
     }
 
-    public init(display: Bool, content: [Node], source: String = "") {
+    public init(display: Bool, content: [Node], source: String = "", attributes: [String: String] = [:]) {
       self.display = display
       self.content = content
       self.source = source
+      self.attributes = attributes
     }
 
     /// Its tokens' runs, in reading order: the words it prints.
@@ -1112,6 +1728,10 @@ public enum TEISearchNormalization {
 
     /// Set on its own line (`display="block"`), not in the text's line.
     public let display: Bool
+    /// Preserved root `<math>` presentation attributes (`dir`, `displaystyle`,
+    /// `mathcolor`, `mathbackground`, `mathsize`, `xml:lang`, etc.), excluding
+    /// `display` which is represented by `display: Bool`.
+    public let attributes: [String: String]
     /// What the `<math>` draws: its `<semantics>`' first child, never its
     /// annotations.
     public let content: [Node]
@@ -1127,10 +1747,11 @@ public enum TEISearchNormalization {
     ]
     static let tokens: Set<String> = ["mi", "mn", "mo", "ms", "mtext"]
     /// The presentation attributes MathML Core reads; no other is kept.
-    static let attributes: Set<String> = [
-      "dir", "displaystyle", "scriptlevel", "mathvariant", "stretchy", "symmetric", "largeop", "movablelimits",
-      "fence", "separator", "form", "lspace", "rspace", "minsize", "maxsize", "accent", "accentunder",
-      "linethickness", "width", "height", "depth", "voffset", "columnspan", "rowspan",
+    static let allowedAttributes: Set<String> = [
+      "dir", "displaystyle", "scriptlevel", "mathvariant", "mathcolor", "mathbackground", "mathsize", "xml:lang",
+      "stretchy", "symmetric", "largeop", "movablelimits", "fence", "separator", "form", "lspace", "rspace",
+      "minsize", "maxsize", "accent", "accentunder", "linethickness", "width", "height", "depth", "voffset",
+      "columnspan", "rowspan",
     ]
   }
 
@@ -1151,14 +1772,7 @@ public enum TEISearchNormalization {
     public let type: String
   }
 
-  /// Reads a TEI document as a document—pages, and the lines on them—rather
-  /// than as a tree.
-  ///
-  /// The counterpart of `MarkdownRenderer`: where that one turns a source
-  /// format into HTML, this one turns it into the pages a view draws, because
-  /// a facsimile edition is read one opening at a time and no HTML fragment
-  /// can carry that structure.
-  public enum TEIRenderer {
+  extension TEIRenderer {
     /// What names its words and never breaks a line or adds a block's space
     /// on a measured page (`rendering`): a speech, a speaker, a stage
     /// direction, a verse line, a stanza, a head. Its renditions place the
@@ -4265,7 +4879,7 @@ public enum TEISearchNormalization {
       func node(_ element: TEIMarkup.Element, depth: Int, language currentLanguage: String) -> TEIMath.Node? {
         guard !element.exceededNestingLimit, depth <= maxNestingDepth, element.isMathML else { return nil }
         let nextLanguage = effectiveLanguage(of: element, inheriting: currentLanguage)
-        let attributes = element.attributes.filter { TEIMath.attributes.contains($0.key) }
+        let attributes = element.attributes.filter { TEIMath.allowedAttributes.contains($0.key) }
           .sorted { $0.key < $1.key }.map { (name: $0.key, value: $0.value) }
         switch element.name {
         case "annotation", "annotation-xml":
@@ -4356,9 +4970,18 @@ public enum TEISearchNormalization {
         }
       }
       let mathLanguage = math.map { effectiveLanguage(of: $0, inheriting: language) } ?? language
+      var rootAttributes: [String: String] = [:]
+      if let math {
+        for (key, value) in math.attributes where key != "display" && TEIMath.allowedAttributes.contains(key) {
+          rootAttributes[key] = value
+        }
+      }
       let content = math?.elements.compactMap { node($0, depth: 1, language: mathLanguage) } ?? []
       return (
-        TEIMath(display: math?.attribute("display") == "block", content: content, source: source), text
+        TEIMath(
+          display: math?.attribute("display") == "block", content: content, source: source,
+          attributes: rootAttributes),
+        text
       )
     }
 
@@ -4471,16 +5094,163 @@ public enum TEISearchNormalization {
       return "pct:\(horizontal.origin),\(vertical.origin),\(horizontal.extent),\(vertical.extent)"
     }
 
-    /// The language a document says its text is in: its `<text>`'s
-    /// `xml:lang`, else the first `<language ident>` of its header's
-    /// `<langUsage>` (gnorium-python `tei_header`, the work's language). A
-    /// tag as TEI writes it ("heb", "san-Latn"); nil where it says none.
+    /// Builds canonical searchable plain text for a TEI page fragment using the
+    /// shared TEI XML tokenizer (`TEIMarkup.document`) and original-reading
+    /// `<choice>` selection logic (`orig`/`sic`/`abbr`, else first TEI child),
+    /// decoding named and numeric character references, respecting spaced
+    /// `break = "no"` attributes, stripping at most one trailing line-break
+    /// hyphen before joining, and distinguishing `</p>` from `</pc>` (`F15`).
+    public static func searchablePageText(of teiFragment: String) -> String {
+      let root = TEIMarkup.document(teiFragment)
+      guard !root.exceededNestingLimit else { return "" }
+      var out: [UInt8] = []
+      out.reserveCapacity(teiFragment.utf8.count / 2)
+      let space = UInt8(ascii: " ")
+      let ignoredElements: Set<String> = [
+        "facsimile", "teiHeader", "tagsDecl", "rendition", "standOff", "figDesc", "desc",
+      ]
+      let blockBoundaryElements: Set<String> = [
+        "p", "l", "head", "div", "ab", "sp", "speaker", "stage", "item", "note", "fw",
+        "cell", "row", "table", "figure", "entry", "titlePart", "byline", "docImprint",
+        "epigraph", "argument", "imprimatur",
+      ]
+      func putSpace() {
+        if let last = out.last, last != space { out.append(space) }
+      }
+      func appendText(_ raw: String) {
+        guard !raw.isEmpty else { return }
+        let bytes = Array(raw.utf8)
+        var i = 0
+        while i < bytes.count {
+          let spaceLen = TEISearchNormalization.searchSpaceUTF8Length(in: bytes, at: i)
+          if spaceLen > 0 {
+            putSpace()
+            i += spaceLen
+          } else {
+            out.append(bytes[i])
+            i += 1
+          }
+        }
+      }
+      func visitMath(_ element: TEIMarkup.Element, depth: Int) {
+        guard depth <= maxNestingDepth, !element.exceededNestingLimit else { return }
+        if element.isMathML && (element.name == "annotation" || element.name == "annotation-xml") {
+          return
+        }
+        if element.isMathML && element.name == "semantics" && TEIProjection.isMathGap(element) {
+          return
+        }
+        if element.isMathML && TEIMath.tokens.contains(element.name) {
+          putSpace()
+          for child in element.children {
+            if case .text(let value) = child { appendText(value) }
+          }
+          putSpace()
+          return
+        }
+        for child in element.elements { visitMath(child, depth: depth + 1) }
+      }
+      func visit(_ element: TEIMarkup.Element, depth: Int) {
+        guard depth <= maxNestingDepth, !element.exceededNestingLimit else { return }
+        if element.isTEI && ignoredElements.contains(element.name) { return }
+        if element.isTEI {
+          switch element.name {
+          case "lb":
+            let brk = element.attribute("break").trimmingCharacters(in: .whitespacesAndNewlines)
+            if brk == "no" {
+              while let last = out.last, last == space { out.removeLast() }
+              TEISearchNormalization.stripTrailingLineBreakHyphen(from: &out)
+            } else {
+              putSpace()
+            }
+            return
+          case "pb", "cb":
+            let brk = element.attribute("break").trimmingCharacters(in: .whitespacesAndNewlines)
+            if brk == "no" {
+              while let last = out.last, last == space { out.removeLast() }
+              TEISearchNormalization.stripTrailingLineBreakHyphen(from: &out)
+            } else {
+              putSpace()
+            }
+            return
+          case "space":
+            putSpace()
+            return
+          case "choice":
+            let teiChildren = element.elements.filter(\.isTEI)
+            let chosen =
+              ["orig", "sic", "abbr"].lazy.compactMap { name in teiChildren.first { $0.name == name } }.first
+              ?? teiChildren.first
+            if let chosen {
+              visit(chosen, depth: depth + 1)
+            } else {
+              for child in element.children {
+                if case .text(let value) = child { appendText(value) }
+              }
+            }
+            return
+          case "formula":
+            if let math = element.elements.first(where: { $0.isMathML && $0.name == "math" }) {
+              visitMath(math, depth: depth + 1)
+            }
+            return
+          default:
+            break
+          }
+        }
+        let isBlock = element.isTEI && blockBoundaryElements.contains(element.name)
+        if isBlock { putSpace() }
+        for node in element.children {
+          switch node {
+          case .text(let value):
+            appendText(value)
+          case .element(let child):
+            visit(child, depth: depth + 1)
+          }
+        }
+        if isBlock { putSpace() }
+      }
+      visit(root, depth: 0)
+      while let last = out.last, last == space { out.removeLast() }
+      return unligatured(String(decoding: out, as: UTF8.self))
+    }
+
+    /// Resolves a TEI document's effective baseline BCP 47 language tag,
+    /// tracking inherited `xml:lang` from `<TEI>` through `<text>` (including
+    /// explicit `xml:lang=""` resets) and restricting `<langUsage>` fallback
+    /// strictly to `<teiHeader>`. Returns `fallback` (trimmed, if non-empty)
+    /// when the document declares no effective language (`F58`).
+    public static func documentLanguage(of teiXML: String, fallback: String? = nil) -> String? {
+      if let found = language(in: teiXML) { return found }
+      guard let fallback else { return nil }
+      let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// The language a document says its text is in: its `<text>`'s effective
+    /// `xml:lang` (inheriting from `<TEI>` / enclosing ancestors and honoring
+    /// explicit `xml:lang=""` resets), else the first `<language ident>` of
+    /// its `<teiHeader>`'s `<langUsage>` (gnorium-python `tei_header`, the
+    /// work's language). Never matches `<langUsage>` outside `<teiHeader>`.
+    /// A tag as TEI writes it ("heb", "san-Latn"); nil where it says none.
     public static func language(in xml: String) -> String? {
       PageIndex.read(\.language, in: xml) {
         var ns = TEIMarkup.NamespaceStack()
+        var headerFrameIndices: [Int] = []
         var langUsageFrameIndices: [Int] = []
         var headerLanguage: String?
+        var rootInheritedLanguage: String?
         var seenText = false
+
+        func inheritedLanguage() -> (present: Bool, value: String?) {
+          for frame in ns.frames.reversed() {
+            if let raw = frame.language {
+              let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+              return (true, trimmed.isEmpty ? nil : trimmed)
+            }
+          }
+          return (false, nil)
+        }
 
         for range in TEIMarkup.tagRanges(in: xml) {
           let token = xml[range]
@@ -4490,28 +5260,51 @@ public enum TEISearchNormalization {
             while let last = langUsageFrameIndices.last, last >= ns.frames.count {
               langUsageFrameIndices.removeLast()
             }
+            while let last = headerFrameIndices.last, last >= ns.frames.count {
+              headerFrameIndices.removeLast()
+            }
             continue
           }
 
           let needsAttrs =
             TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
-            || (headerLanguage == nil && !langUsageFrameIndices.isEmpty && info.name == "language")
+            || (headerLanguage == nil && !headerFrameIndices.isEmpty && !langUsageFrameIndices.isEmpty && info.name == "language")
           let parsedAttrs = needsAttrs ? TEIMarkup.attributes(in: token) : nil
           let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
           let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
 
+          if !seenText && info.name == "TEI" && isTEI, rootInheritedLanguage == nil,
+            let raw = parsedAttrs?["xml:lang"]
+          {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { rootInheritedLanguage = trimmed }
+          }
+
           if !seenText && info.name == "text" && isTEI {
             seenText = true
-            let lang = (parsedAttrs?["xml:lang"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !lang.isEmpty { return lang }
-            if let headerLanguage { return headerLanguage }
-          } else if headerLanguage == nil && !langUsageFrameIndices.isEmpty && info.name == "language" && isTEI {
+            let ancestor = inheritedLanguage()
+            if let raw = parsedAttrs?["xml:lang"] {
+              let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+              if !trimmed.isEmpty { return trimmed }
+              // Explicit `xml:lang=""` resets an inherited ancestor language (`F58`).
+              if ancestor.value != nil { return nil }
+              return headerLanguage
+            }
+            if ancestor.present {
+              return ancestor.value
+            }
+            return headerLanguage
+          } else if !seenText && headerLanguage == nil && !headerFrameIndices.isEmpty
+            && !langUsageFrameIndices.isEmpty && info.name == "language" && isTEI
+          {
             let ident = (parsedAttrs?["ident"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !ident.isEmpty { headerLanguage = ident }
           }
 
           if !info.isSelfClosing && !TEIMarkup.emptyElements.contains(info.name) {
-            if info.name == "langUsage" && isTEI {
+            if !seenText && info.name == "teiHeader" && isTEI {
+              headerFrameIndices.append(ns.frames.count)
+            } else if !seenText && !headerFrameIndices.isEmpty && info.name == "langUsage" && isTEI {
               langUsageFrameIndices.append(ns.frames.count)
             }
             ns.push(
@@ -4519,7 +5312,7 @@ public enum TEISearchNormalization {
               parsedAttributes: parsedAttrs)
           }
         }
-        return headerLanguage
+        return headerLanguage ?? rootInheritedLanguage
       }
     }
 
