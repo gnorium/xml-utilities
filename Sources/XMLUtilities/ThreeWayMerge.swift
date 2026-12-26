@@ -17,12 +17,30 @@
   /// and a person decides, because a merge of two transcriptions is a third
   /// transcription that nobody made and nobody reviewed.
   public enum ThreeWayMerge {
-    public enum Outcome: Sendable {
+    public enum Outcome: Sendable, Equatable {
       /// The two changes touch different lines; this is both of them.
       case merged(String)
       /// They disagree about the same line. The lines in question are named so
       /// the page can say where.
       case conflict(lines: [String])
+    }
+
+    /// Detailed outcome of a three-way merge including exact UTF-8 byte-level
+    /// mutation indicators so overlapping identical edits (`A` and `B` both
+    /// `X -> Y`) record empty deltas instead of falsely reversing `A` when `B`
+    /// is reverted (`F56`).
+    public struct DetailedOutcome: Sendable, Equatable {
+      public let outcome: Outcome
+      /// `true` iff merged UTF-8 bytes differ from normalized `ours`.
+      public let didMutateOurs: Bool
+      /// `true` iff merged UTF-8 bytes differ from normalized `base`.
+      public let didMutateBase: Bool
+
+      public init(outcome: Outcome, didMutateOurs: Bool, didMutateBase: Bool) {
+        self.outcome = outcome
+        self.didMutateOurs = didMutateOurs
+        self.didMutateBase = didMutateBase
+      }
     }
 
     /// Normalizes CRLF (`\r\n`) and bare CR (`\r`) to LF (`\n`) at the UTF-8
@@ -76,6 +94,32 @@
     /// so NFC/NFD edits are preserved rather than silently dropped (`F07`).
     public static func merge(base: String, ours: String, theirs: String, exact: Bool = true) -> Outcome {
       merge(base: base, ours: ours, theirs: theirs, exact: exact, workBudget: maxWorkUnits)
+    }
+
+    public static func mergeDetailed(
+      base: String, ours: String, theirs: String, exact: Bool = true
+    ) -> DetailedOutcome {
+      mergeDetailed(base: base, ours: ours, theirs: theirs, exact: exact, workBudget: maxWorkUnits)
+    }
+
+    static func mergeDetailed(
+      base: String, ours: String, theirs: String, exact: Bool = true, workBudget: Int
+    ) -> DetailedOutcome {
+      let normalizedBase = normalizeNewlines(base)
+      let normalizedOurs = normalizeNewlines(ours)
+      let normalizedTheirs = normalizeNewlines(theirs)
+      let outcome = merge(
+        base: normalizedBase, ours: normalizedOurs, theirs: normalizedTheirs,
+        exact: exact, workBudget: workBudget)
+      switch outcome {
+      case .merged(let merged):
+        return DetailedOutcome(
+          outcome: outcome,
+          didMutateOurs: !merged.utf8.elementsEqual(normalizedOurs.utf8),
+          didMutateBase: !merged.utf8.elementsEqual(normalizedBase.utf8))
+      case .conflict:
+        return DetailedOutcome(outcome: outcome, didMutateOurs: false, didMutateBase: false)
+      }
     }
 
     static func merge(

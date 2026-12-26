@@ -688,6 +688,12 @@
           out.append("segment \(segment.key) (\(segment.element)) is missing")
           continue
         }
+        if !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+          out.append("segment \(segment.key) (\(segment.element)) translation is empty")
+          continue
+        }
         let tokens = tokenizePlaceholders(in: text)
         tokensByKey[segment.key] = tokens
         if tokens.contains(where: { !$0.validBoundary }) {
@@ -713,6 +719,160 @@
     /// source's, all of them, in order. Empty when it keeps the structure.
     public static func violations(of texts: [String: String], for segments: [Segment]) -> [String] {
       validate(texts: texts, for: segments).violations
+    }
+
+    /// Strictly validates an ordered list of segment translations against
+    /// `segments` (`F41`): rejects empty lists when the source page carries
+    /// segments, duplicate keys, missing/extra keys, empty translations for
+    /// non-empty source segments, and placeholder mismatches.
+    public static func strictPageSegments(
+      entries: [(key: String, text: String)],
+      for segments: [Segment]
+    ) throws -> [String: String] {
+      if !segments.isEmpty && entries.isEmpty {
+        throw Broken(violations: ["translation page has no segments where \(segments.count) expected"])
+      }
+      var texts: [String: String] = [:]
+      texts.reserveCapacity(entries.count)
+      var duplicates: [String] = []
+      for (key, text) in entries {
+        if texts[key] != nil {
+          if !duplicates.contains(key) { duplicates.append(key) }
+        }
+        texts[key] = text
+      }
+      var problems = duplicates.sorted().map { "segment \($0) is answered more than once" }
+      problems += validate(texts: texts, for: segments).violations
+      guard problems.isEmpty else { throw Broken(violations: problems) }
+      return texts
+    }
+
+    /// Reads a translated page's segments together with each block element's
+    /// `@corresp` attribute in document order (`F68`).
+    public static func translatedPageSegments(
+      ofPage markup: String,
+      label: String,
+      facsimileURL: String
+    ) -> [(segment: Segment, corresp: String)] {
+      let wrapped: String
+      if markup.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<TEI") {
+        wrapped = markup
+      } else {
+        wrapped =
+          "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><text><body>"
+          + "<pb n=\"\(XMLFormatter.escapingAttribute(label))\" facs=\"\(XMLFormatter.escapingAttribute(facsimileURL))\"/>"
+          + "\(markup)</body></text></TEI>"
+      }
+      let parallel = TEIParallel(source: wrapped)
+      return parallel.pages.flatMap { page in
+        page.segments.map { segment in
+          let corresp = segment.opening.map { XMLFormatter.attribute("corresp", in: parallel.tokens[$0].raw) } ?? ""
+          return (segment: segment, corresp: corresp)
+        }
+      }
+    }
+
+    /// Verifies that proposed translated segments preserve exact count, key,
+    /// element name, order, `@corresp` pointer, and placeholder sequence
+    /// against `standing` (and optionally `source`) (`F68`).
+    public static func segmentParityViolations(
+      proposed: [(segment: Segment, corresp: String)],
+      standing: [(segment: Segment, corresp: String)],
+      source: [Segment]? = nil
+    ) -> [String] {
+      var out: [String] = []
+      if proposed.count != standing.count {
+        out.append("segment count changed from \(standing.count) to \(proposed.count)")
+      }
+      for idx in 0..<min(proposed.count, standing.count) {
+        let p = proposed[idx]
+        let s = standing[idx]
+        if p.segment.key != s.segment.key {
+          out.append("segment \(idx + 1) key changed from \(s.segment.key) to \(p.segment.key)")
+        }
+        if p.segment.element != s.segment.element {
+          out.append("segment \(s.segment.key) element changed from <\(s.segment.element)> to <\(p.segment.element)>")
+        }
+        if p.corresp != s.corresp {
+          out.append("segment \(s.segment.key) @corresp changed from '\(s.corresp)' to '\(p.corresp)'")
+        }
+        let pPlaceholders = placeholders(in: p.segment.text)
+        let sPlaceholders = placeholders(in: s.segment.text)
+        if pPlaceholders != sPlaceholders {
+          out.append(
+            "segment \(s.segment.key) placeholders \(pPlaceholders.map { "⟦\($0)⟧" }.joined()) "
+              + "do not match standing \(sPlaceholders.map { "⟦\($0)⟧" }.joined())")
+        }
+      }
+      if let source {
+        if proposed.count != source.count {
+          out.append("translated segment count \(proposed.count) does not match source segment count \(source.count)")
+        }
+        for idx in 0..<min(proposed.count, source.count) {
+          let p = proposed[idx]
+          let src = source[idx]
+          if p.segment.element != src.element {
+            out.append("segment \(src.key) element <\(p.segment.element)> does not match source <\(src.element)>")
+          }
+          if !src.pointer.isEmpty, p.corresp != src.pointer {
+            out.append("segment \(src.key) @corresp '\(p.corresp)' does not match source '\(src.pointer)'")
+          }
+          let pPlaceholders = placeholders(in: p.segment.text)
+          let expected = Array(1...max(src.placeholders, 1)).prefix(src.placeholders)
+          if pPlaceholders != Array(expected) {
+            out.append(
+              "segment \(src.key) placeholders \(pPlaceholders.map { "⟦\($0)⟧" }.joined()) "
+                + "do not match source \(expected.map { "⟦\($0)⟧" }.joined())")
+          }
+        }
+      }
+      return out
+    }
+
+    /// Validates well-formedness and segment/pointer/placeholder parity of an
+    /// edited translated page against its standing translated segments and
+    /// optional source page segments (`F68`).
+    public static func validateTranslatedPageParity(
+      proposedMarkup: String,
+      label: String,
+      facsimileURL: String,
+      standingSegments: [Segment],
+      sourceSegments: [Segment]? = nil
+    ) -> [String] {
+      let wrapped =
+        proposedMarkup.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<TEI")
+        ? proposedMarkup
+        : "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><text><body>"
+          + "<pb n=\"\(XMLFormatter.escapingAttribute(label))\" facs=\"\(XMLFormatter.escapingAttribute(facsimileURL))\"/>"
+          + "\(proposedMarkup)</body></text></TEI>"
+      let xmlFaults = validateWellFormedXML(wrapped)
+      guard xmlFaults.isEmpty else { return xmlFaults }
+      let proposed = translatedPageSegments(ofPage: proposedMarkup, label: label, facsimileURL: facsimileURL)
+      let standing = standingSegments.map { (segment: $0, corresp: $0.pointer) }
+      return segmentParityViolations(proposed: proposed, standing: standing, source: sourceSegments)
+    }
+
+    /// Validates well-formedness and segment/pointer/placeholder parity of an
+    /// edited translated page against its standing translated markup and
+    /// optional source page segments (`F68`).
+    public static func validateTranslatedPageParity(
+      proposedMarkup: String,
+      label: String,
+      facsimileURL: String,
+      standingMarkup: String,
+      sourceSegments: [Segment]? = nil
+    ) -> [String] {
+      let wrapped =
+        proposedMarkup.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<TEI")
+        ? proposedMarkup
+        : "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><text><body>"
+          + "<pb n=\"\(XMLFormatter.escapingAttribute(label))\" facs=\"\(XMLFormatter.escapingAttribute(facsimileURL))\"/>"
+          + "\(proposedMarkup)</body></text></TEI>"
+      let xmlFaults = validateWellFormedXML(wrapped)
+      guard xmlFaults.isEmpty else { return xmlFaults }
+      let proposed = translatedPageSegments(ofPage: proposedMarkup, label: label, facsimileURL: facsimileURL)
+      let standing = translatedPageSegments(ofPage: standingMarkup, label: label, facsimileURL: facsimileURL)
+      return segmentParityViolations(proposed: proposed, standing: standing, source: sourceSegments)
     }
 
     // MARK: - Writing the translation

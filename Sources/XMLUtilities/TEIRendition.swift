@@ -661,6 +661,217 @@ public enum TEIRendition {
     id.range(of: #"^(size|leading|indent|gap)-[1-9][0-9]*$"#, options: .regularExpression) != nil
   }
 
+  /// Whether `id` is owned by measured scale/type-area operations (`text-block`
+  /// or `size-N` / `leading-N` / `indent-N` / `gap-N`) rather than independent
+  /// declarations such as `#emphasis` (`F66`).
+  public static func isScaleOrTypeAreaID(_ id: String) -> Bool {
+    id == typeAreaID || isStep(id)
+  }
+
+  /// A single `<rendition xml:id="...">` declaration extracted from `<tagsDecl>`.
+  public struct Declaration: Sendable, Equatable {
+    public let id: String
+    public let raw: String
+    public let normalized: String
+
+    public init(id: String, raw: String, normalized: String) {
+      self.id = id
+      self.raw = raw
+      self.normalized = normalized
+    }
+  }
+
+  /// Reversible byte-exact delta for one `<rendition xml:id="...">` declaration (`F65`, `F66`).
+  public struct DeclarationDelta: Codable, Sendable, Equatable {
+    public let id: String
+    public let before: String?
+    public let after: String?
+
+    public init(id: String, before: String?, after: String?) {
+      self.id = id
+      self.before = before
+      self.after = after
+    }
+
+    public var isNoOp: Bool {
+      switch (before, after) {
+      case (nil, nil): return true
+      case (let a?, let b?): return a.utf8.elementsEqual(b.utf8)
+      default: return false
+      }
+    }
+  }
+
+  /// Result of merging per-ID `<rendition>` deltas into a standing `<tagsDecl>` (`F65`, `F66`).
+  public enum MergeResult: Sendable, Equatable {
+    case merged(String, applied: [DeclarationDelta])
+    case conflict(ids: [String])
+  }
+
+  /// Ordered `<rendition>` declarations with an `xml:id`, keeping the first
+  /// declaration per ID (matching `joined` / `kept`).
+  public static func orderedDeclarations(of renditions: String) -> [Declaration] {
+    var seen: Set<String> = []
+    var out: [Declaration] = []
+    for written in renditionElements(in: renditions) {
+      let id = identifier(of: written)
+      guard !id.isEmpty, seen.insert(id).inserted else { continue }
+      out.append(Declaration(id: id, raw: written, normalized: declaration(of: written)))
+    }
+    return out
+  }
+
+  /// Map of `xml:id` to its `<rendition>` declaration (`F65`, `F66`).
+  public static func declarationMap(of renditions: String) -> [String: Declaration] {
+    var out: [String: Declaration] = [:]
+    for decl in orderedDeclarations(of: renditions) where out[decl.id] == nil {
+      out[decl.id] = decl
+    }
+    return out
+  }
+
+  /// Computes exact per-ID deltas between `before` and `after`, optionally
+  /// restricting comparisons to `ownedIDs` so unrelated declarations (such as
+  /// `#emphasis`) are never touched (`F65`, `F66`).
+  public static func diffDeclarations(
+    from before: String,
+    to after: String,
+    ownedIDs: Set<String>? = nil
+  ) -> [DeclarationDelta] {
+    let beforeMap = declarationMap(of: before)
+    let afterMap = declarationMap(of: after)
+    let ids = Set(beforeMap.keys).union(afterMap.keys).sorted()
+    var out: [DeclarationDelta] = []
+    for id in ids {
+      if let ownedIDs, !ownedIDs.contains(id) { continue }
+      let prev = beforeMap[id]?.raw
+      let next = afterMap[id]?.raw
+      let delta = DeclarationDelta(id: id, before: prev, after: next)
+      if !delta.isNoOp {
+        out.append(delta)
+      }
+    }
+    return out
+  }
+
+  /// Applies per-ID deltas (forwards or backwards) onto `standing`, preserving
+  /// every untouched declaration in place and reporting conflicts when an ID
+  /// diverged from its expected preimage or carries conflicting intra-revision
+  /// edits (`F65`, `F66`). No-op deltas already matching the target state are
+  /// omitted from `applied`.
+  public static func mergeDeclarations(
+    deltas: [DeclarationDelta],
+    into standing: String,
+    forwards: Bool = true
+  ) -> MergeResult {
+    func rawEquals(_ lhs: String?, _ rhs: String?) -> Bool {
+      switch (lhs, rhs) {
+      case (nil, nil): return true
+      case (let a?, let b?): return a.utf8.elementsEqual(b.utf8)
+      default: return false
+      }
+    }
+
+    let orderedDeltas = forwards ? deltas : Array(deltas.reversed())
+    var targetByID: [String: String?] = [:]
+    var conflicts: Set<String> = []
+    for delta in orderedDeltas {
+      let target = forwards ? delta.after : delta.before
+      if let existing = targetByID[delta.id] {
+        if !rawEquals(existing, target) {
+          conflicts.insert(delta.id)
+        }
+      } else {
+        targetByID[delta.id] = target
+      }
+    }
+    if !conflicts.isEmpty {
+      return .conflict(ids: conflicts.sorted())
+    }
+
+    var entries = orderedDeclarations(of: standing)
+    var indexByID: [String: Int] = [:]
+    for (idx, entry) in entries.enumerated() {
+      indexByID[entry.id] = idx
+    }
+    var removedIDs: Set<String> = []
+    var applied: [DeclarationDelta] = []
+
+    for delta in orderedDeltas {
+      if delta.isNoOp { continue }
+      let expected = forwards ? delta.before : delta.after
+      let target = forwards ? delta.after : delta.before
+      let current: String?
+      if let idx = indexByID[delta.id], !removedIDs.contains(delta.id) {
+        current = entries[idx].raw
+      } else {
+        current = nil
+      }
+      if rawEquals(current, target) {
+        // Already at target (e.g., overlapping identical edit): omit from applied.
+        continue
+      }
+      guard rawEquals(current, expected) else {
+        conflicts.insert(delta.id)
+        continue
+      }
+      if let target {
+        let replacement = Declaration(id: delta.id, raw: target, normalized: declaration(of: target))
+        if let idx = indexByID[delta.id] {
+          entries[idx] = replacement
+          removedIDs.remove(delta.id)
+        } else {
+          indexByID[delta.id] = entries.count
+          entries.append(replacement)
+        }
+      } else if indexByID[delta.id] != nil {
+        removedIDs.insert(delta.id)
+      }
+      applied.append(DeclarationDelta(id: delta.id, before: current, after: target))
+    }
+
+    if !conflicts.isEmpty {
+      return .conflict(ids: conflicts.sorted())
+    }
+    let merged = entries.filter { !removedIDs.contains($0.id) }.map(\.raw).joined()
+    return .merged(merged, applied: applied)
+  }
+
+  /// Three-way per-ID merge of `base -> theirs` into `ours` (`F65`, `F66`).
+  public static func mergeDeclarations(
+    base: String,
+    ours: String,
+    theirs: String,
+    ownedIDs: Set<String>? = nil
+  ) -> MergeResult {
+    let deltas = diffDeclarations(from: base, to: theirs, ownedIDs: ownedIDs)
+    return mergeDeclarations(deltas: deltas, into: ours, forwards: true)
+  }
+
+  /// Returns sorted unique rendition IDs (without leading `#`) referenced by
+  /// `rendition="..."` attributes in `markup` that are absent from `declared` (`F66`).
+  public static func unresolvedReferences(in markup: String, declared renditions: String) -> [String] {
+    let known = Set(declarationMap(of: renditions).keys)
+    var missing: Set<String> = []
+    for tagRange in TEIMarkup.tagRanges(in: markup) {
+      let slice = markup[tagRange]
+      guard slice.hasPrefix("<"), !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?") else {
+        continue
+      }
+      let tag = String(slice)
+      for range in TEIMarkup.attributeValueRanges(named: "rendition", in: tag) {
+        let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+        for token in decoded.split(whereSeparator: \.isWhitespace) where token.hasPrefix("#") {
+          let id = String(token.dropFirst())
+          if !id.isEmpty, !known.contains(id) {
+            missing.insert(id)
+          }
+        }
+      }
+    }
+    return missing.sorted()
+  }
+
   /// A written `<rendition>`'s `xml:id` and its text: its opening tag's
   /// attributes and the text it holds, read without parsing it as a
   /// document where it holds no markup and no character reference (laying
