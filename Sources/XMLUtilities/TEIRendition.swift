@@ -279,6 +279,16 @@ public enum TEIRendition {
   /// box it is drawn in; the ink measures (artifact-core `InkExtent`,
   /// gnorium-python `layout_preview`) read glyphs, never the space after.
   public static func css(from rend: String, only: Set<String>? = nil, excluding: Set<String> = []) -> String {
+    renderedCSS(from: rend, only: only, excluding: excluding, applyingCompensation: true)
+  }
+
+  /// Renders validated CSS declarations from `rend`; set `applyingCompensation`
+  /// to `false` when serializing source headers so letter-spacing compensation
+  /// is applied strictly once during final rendering (`F72`).
+  public static func renderedCSS(
+    from rend: String, only: Set<String>? = nil, excluding: Set<String> = [],
+    applyingCompensation: Bool = true
+  ) -> String {
     var declarations: [(name: String, value: String)] = []
     for token in rend.split(whereSeparator: \.isWhitespace) {
       guard token.hasPrefix("css:") else { continue }
@@ -289,7 +299,7 @@ public enum TEIRendition {
       declarations.append((name, String(pair[1])))
     }
     let end = "margin-inline-end"
-    if only?.contains(end) ?? true, !excluding.contains(end),
+    if applyingCompensation, only?.contains(end) ?? true, !excluding.contains(end),
       let spacing = declarations.last(where: { $0.name == "letter-spacing" }).flatMap({ Length($0.value) }),
       spacing.value != 0
     {
@@ -377,14 +387,25 @@ public enum TEIRendition {
     }.joined(separator: " ")
   }
 
-  public static func header(_ definitions: [String: String]) -> String {
+  /// Serializes validated original (uncompensated) rendition declarations as
+  /// a `<teiHeader><encodingDesc><tagsDecl>...</tagsDecl></encodingDesc></teiHeader>`
+  /// block (`F72`). Final rendering applies letter-spacing compensation once via
+  /// `renderedCSS(from:applyingCompensation: true)` / `css(from:)`.
+  public static func serializeHeader(_ definitions: [String: String]) -> String {
     guard !definitions.isEmpty else { return "" }
-    let entries = definitions.keys.sorted().map { id in
+    let entries = definitions.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }.map { id in
       let selector = id == typeAreaID ? " selector=\"text\"" : ""
-      let declared = id == typeAreaID ? typeArea(in: definitions).map(typeAreaDeclarations) ?? "" : css(from: definitions[id] ?? "")
+      let declared =
+        id == typeAreaID
+        ? typeArea(in: definitions).map(typeAreaDeclarations) ?? ""
+        : renderedCSS(from: definitions[id] ?? "", applyingCompensation: false)
       return "<rendition xml:id=\"\(XMLFormatter.escapingAttribute(id))\" scheme=\"css\"\(selector)>\(XMLFormatter.escapingText(declared))</rendition>"
     }.joined()
     return XMLFormatter.prettified("<teiHeader><encodingDesc><tagsDecl>" + entries + "</tagsDecl></encodingDesc></teiHeader>")
+  }
+
+  public static func header(_ definitions: [String: String]) -> String {
+    serializeHeader(definitions)
   }
 
   /// The work's type area's declarations as its rendition writes them.
@@ -431,10 +452,76 @@ public enum TEIRendition {
     return renditionElements(in: String(tei[declared.full]), initialBindings: declared.outerBindings).joined()
   }
 
-  /// Each `<rendition>` element in `markup`, as written.
+  /// Each `<rendition>` element in `markup`, as written, carrying any
+  /// inherited namespace prefix declarations needed for it to remain valid
+  /// standalone (`F73`).
   static func renditionElements(in markup: String, initialBindings: [String: String] = [:]) -> [String] {
     TEIMarkup.elementSpans(named: "rendition", in: markup, teiOnly: true, initialBindings: initialBindings)
-      .map { String(markup[$0.full]) }
+      .map { preservingBindings(String(markup[$0.full]), openTag: String(markup[$0.openTag]), bindings: $0.outerBindings) }
+  }
+
+  /// Injects missing `xmlns:<prefix>="..."` declarations onto `element`'s
+  /// opening tag for every non-`"xml"` prefix referenced within `element` that
+  /// was inherited from `bindings` (`F73`).
+  private static func preservingBindings(
+    _ element: String, openTag: String, bindings: [String: String]
+  ) -> String {
+    guard !bindings.isEmpty else { return element }
+    let ownAttrs = TEIMarkup.attributes(in: openTag)
+    let ownBindings = TEIMarkup.NamespaceStack.namespaceBindings(in: ownAttrs)
+    var referencedPrefixes: Set<String> = []
+    for tagRange in TEIMarkup.tagRanges(in: element) {
+      guard let info = TEIMarkup.tagInfo(of: element[tagRange]),
+        let prefix = info.prefix, !prefix.isEmpty, prefix != "xml"
+      else { continue }
+      referencedPrefixes.insert(prefix)
+    }
+    guard !referencedPrefixes.isEmpty else { return element }
+    var missing: [String] = []
+    for prefix in referencedPrefixes.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+      guard ownBindings[prefix] == nil, let uri = bindings[prefix], !uri.isEmpty else { continue }
+      missing.append(" xmlns:\(prefix)=\"\(XMLFormatter.escapingAttribute(uri))\"")
+    }
+    guard !missing.isEmpty, let openRange = element.range(of: openTag) else { return element }
+    var updatedOpen = openTag
+    if updatedOpen.hasSuffix("/>") {
+      updatedOpen.insert(contentsOf: missing.joined(), at: updatedOpen.index(updatedOpen.endIndex, offsetBy: -2))
+    } else if updatedOpen.hasSuffix(">") {
+      updatedOpen.insert(contentsOf: missing.joined(), at: updatedOpen.index(before: updatedOpen.endIndex))
+    } else {
+      return element
+    }
+    var out = element
+    out.replaceSubrange(openRange, with: updatedOpen)
+    return out
+  }
+
+  /// Ensures each unprefixed `<rendition>` inserted under a non-TEI default
+  /// namespace `inScope` declares `xmlns="http://www.tei-c.org/ns/1.0"` so it
+  /// remains in the TEI namespace (`F73`).
+  private static func adaptingBindings(_ renditions: String, to inScope: [String: String]) -> String {
+    let spans = TEIMarkup.elementSpans(
+      named: "rendition", in: renditions, teiOnly: true, initialBindings: inScope)
+    guard !spans.isEmpty else { return renditions }
+    var text = renditions
+    for span in spans.reversed() {
+      var open = String(text[span.openTag])
+      guard let info = TEIMarkup.tagInfo(of: open[...]) else { continue }
+      let ownAttrs = TEIMarkup.attributes(in: open)
+      let ownBindings = TEIMarkup.NamespaceStack.namespaceBindings(in: ownAttrs)
+      if info.prefix == nil, let defaultURI = inScope[""], defaultURI != TEIMarkup.teiNamespace,
+        ownBindings[""] == nil
+      {
+        let attr = " xmlns=\"\(TEIMarkup.teiNamespace)\""
+        if open.hasSuffix("/>") {
+          open.insert(contentsOf: attr, at: open.index(open.endIndex, offsetBy: -2))
+        } else if open.hasSuffix(">") {
+          open.insert(contentsOf: attr, at: open.index(before: open.endIndex))
+        }
+        text.replaceSubrange(span.openTag, with: open)
+      }
+    }
+    return text
   }
 
   /// The witness's renditions over several declarations (each
@@ -571,41 +658,150 @@ public enum TEIRendition {
       return nil
     }
 
-    var text = document
-    for span in TEIMarkup.elementSpans(named: "tagsDecl", in: text, teiOnly: true).reversed() {
-      text.removeSubrange(expandingLeadingWhitespace(span.full, in: text))
-    }
-    if let empty = TEIMarkup.elementSpans(named: "encodingDesc", in: text, teiOnly: true).first(where: {
-      isEmptyElement($0, in: text)
-    }) {
-      text.removeSubrange(expandingLeadingWhitespace(empty.full, in: text))
-    }
-    guard !renditions.isEmpty else { return text }
-    func lineIndent(at index: String.Index) -> String? {
-      let start = text[..<index].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
-      let lead = text[start..<index]
+    func lineIndent(at index: String.Index, in source: String) -> String? {
+      let start = source[..<index].lastIndex(of: "\n").map { source.index(after: $0) } ?? source.startIndex
+      let lead = source[start..<index]
       return lead.allSatisfy({ $0 == " " }) ? String(lead) : nil
     }
     func formatted(_ markup: String, indent: String) -> String {
       XMLFormatter.prettified(markup).replacingOccurrences(of: "\n", with: "\n" + indent)
     }
+    func innerBindings(of span: TEIMarkup.ElementSpan, in source: String) -> [String: String] {
+      var merged = span.outerBindings
+      let own = TEIMarkup.NamespaceStack.namespaceBindings(in: TEIMarkup.attributes(in: source[span.openTag]))
+      for (k, v) in own { merged[k] = v }
+      return merged
+    }
+    func rebuildingContent(
+      of span: TEIMarkup.ElementSpan, in source: String, inserting rendered: String,
+      wrapperIndent: String, childIndent: String
+    ) -> String {
+      guard let contentRange = span.content else { return "" }
+      var content = String(source[contentRange])
+      let bindings = innerBindings(of: span, in: source)
+      for local in TEIMarkup.elementSpans(
+        named: "rendition", in: content, teiOnly: true, initialBindings: bindings
+      ).reversed() {
+        content.removeSubrange(expandingLeadingWhitespace(local.full, in: content))
+      }
+      if !rendered.isEmpty {
+        if content.allSatisfy(\.isWhitespace) {
+          content = "\n" + childIndent + rendered + "\n" + wrapperIndent
+        } else {
+          while let last = content.last, last.isWhitespace {
+            content.removeLast()
+          }
+          content += "\n" + childIndent + rendered + "\n" + wrapperIndent
+        }
+      }
+      return content
+    }
+    func shouldPreserveTagsDecl(_ span: TEIMarkup.ElementSpan, in source: String) -> Bool {
+      if !TEIMarkup.attributes(in: source[span.openTag]).isEmpty { return true }
+      guard let contentRange = span.content else { return false }
+      var remaining = String(source[contentRange])
+      let bindings = innerBindings(of: span, in: source)
+      for rSpan in TEIMarkup.elementSpans(named: "rendition", in: remaining, teiOnly: true, initialBindings: bindings)
+        .reversed()
+      {
+        remaining.removeSubrange(rSpan.full)
+      }
+      return !remaining.allSatisfy(\.isWhitespace)
+    }
+    func expandSelfClosing(_ openTag: Substring, with body: String) -> String {
+      guard let info = TEIMarkup.tagInfo(of: openTag), openTag.hasSuffix("/>") else {
+        return String(openTag) + body
+      }
+      let open = String(openTag.dropLast(2)) + ">"
+      return open + body + "</\(info.rawName)>"
+    }
+
+    var text = document
+    let tagsDeclSpans = TEIMarkup.elementSpans(named: "tagsDecl", in: text, teiOnly: true)
+    let preservedIndices = tagsDeclSpans.indices.filter { shouldPreserveTagsDecl(tagsDeclSpans[$0], in: text) }
+    if let targetIdx = preservedIndices.first {
+      // Preserve wrapper attributes and non-rendition children, replacing only
+      // `<rendition>` elements (`F73`).
+      for i in tagsDeclSpans.indices.reversed() {
+        let span = tagsDeclSpans[i]
+        if preservedIndices.contains(i) {
+          let bindings = innerBindings(of: span, in: text)
+          let wrapperIndent = lineIndent(at: span.full.lowerBound, in: text) ?? ""
+          let childIndent = wrapperIndent + "  "
+          let rendered: String
+          if i == targetIdx, !renditions.isEmpty {
+            rendered = formatted(adaptingBindings(renditions, to: bindings), indent: childIndent)
+          } else {
+            rendered = ""
+          }
+          if let contentRange = span.content {
+            let rebuilt = rebuildingContent(
+              of: span, in: text, inserting: rendered,
+              wrapperIndent: wrapperIndent, childIndent: childIndent)
+            text.replaceSubrange(contentRange, with: rebuilt)
+          } else if !rendered.isEmpty {
+            text.replaceSubrange(
+              span.full,
+              with: expandSelfClosing(text[span.openTag], with: "\n" + childIndent + rendered + "\n" + wrapperIndent))
+          }
+        } else {
+          text.removeSubrange(expandingLeadingWhitespace(span.full, in: text))
+        }
+      }
+      return text
+    }
+
+    for span in tagsDeclSpans.reversed() {
+      text.removeSubrange(expandingLeadingWhitespace(span.full, in: text))
+    }
+    if let empty = TEIMarkup.elementSpans(named: "encodingDesc", in: text, teiOnly: true).first(where: {
+      isEmptyElement($0, in: text) && TEIMarkup.attributes(in: text[$0.openTag]).isEmpty
+    }) {
+      text.removeSubrange(expandingLeadingWhitespace(empty.full, in: text))
+    }
+    guard !renditions.isEmpty else { return text }
     let headerSpan = TEIMarkup.elementSpans(named: "teiHeader", in: text, teiOnly: true).first
-    let headerIndent = headerSpan.flatMap { lineIndent(at: $0.full.lowerBound) } ?? ""
-    let tags = "<tagsDecl>" + renditions + "</tagsDecl>"
+    let headerIndent = headerSpan.flatMap { lineIndent(at: $0.full.lowerBound, in: text) } ?? ""
     if let emptyHeader = headerSpan, isEmptyElement(emptyHeader, in: text) {
-      let indent = lineIndent(at: emptyHeader.full.lowerBound) ?? ""
-      text.replaceSubrange(
-        emptyHeader.full, with: formatted("<teiHeader><encodingDesc>" + tags + "</encodingDesc></teiHeader>", indent: indent))
-    } else if let encoding = firstOpeningTag(named: "encodingDesc", in: text) {
-      let indent = (lineIndent(at: encoding.lowerBound) ?? headerIndent + "  ") + "  "
-      text.insert(contentsOf: "\n" + indent + formatted(tags, indent: indent), at: encoding.upperBound)
+      let indent = lineIndent(at: emptyHeader.full.lowerBound, in: text) ?? ""
+      let bindings = innerBindings(of: emptyHeader, in: text)
+      let tags = "<tagsDecl>" + adaptingBindings(renditions, to: bindings) + "</tagsDecl>"
+      if TEIMarkup.attributes(in: text[emptyHeader.openTag]).isEmpty {
+        text.replaceSubrange(
+          emptyHeader.full,
+          with: formatted("<teiHeader><encodingDesc>" + tags + "</encodingDesc></teiHeader>", indent: indent))
+      } else {
+        let inner = "\n" + indent + "  " + formatted("<encodingDesc>" + tags + "</encodingDesc>", indent: indent + "  ") + "\n" + indent
+        if emptyHeader.closeTag == nil {
+          text.replaceSubrange(emptyHeader.full, with: expandSelfClosing(text[emptyHeader.openTag], with: inner))
+        } else {
+          text.replaceSubrange(emptyHeader.content!, with: inner)
+        }
+      }
+    } else if let encodingSpan = TEIMarkup.elementSpans(named: "encodingDesc", in: text, teiOnly: true).first {
+      let indent = (lineIndent(at: encodingSpan.full.lowerBound, in: text) ?? headerIndent + "  ") + "  "
+      let bindings = innerBindings(of: encodingSpan, in: text)
+      let tags = "<tagsDecl>" + adaptingBindings(renditions, to: bindings) + "</tagsDecl>"
+      if encodingSpan.closeTag == nil {
+        let wrapperIndent = lineIndent(at: encodingSpan.full.lowerBound, in: text) ?? headerIndent + "  "
+        text.replaceSubrange(
+          encodingSpan.full,
+          with: expandSelfClosing(
+            text[encodingSpan.openTag], with: "\n" + indent + formatted(tags, indent: indent) + "\n" + wrapperIndent))
+      } else {
+        text.insert(contentsOf: "\n" + indent + formatted(tags, indent: indent), at: encodingSpan.openTag.upperBound)
+      }
     } else if let anchor = firstClosingTag(named: "fileDesc", in: text) ?? firstOpeningTag(named: "teiHeader", in: text) {
       let indent = headerIndent + "  "
+      let bindings = headerSpan.map { innerBindings(of: $0, in: text) } ?? [:]
+      let tags = "<tagsDecl>" + adaptingBindings(renditions, to: bindings) + "</tagsDecl>"
       text.insert(
         contentsOf: "\n" + indent + formatted("<encodingDesc>" + tags + "</encodingDesc>", indent: indent),
         at: anchor.upperBound)
     } else if let opening = firstOpeningTag(named: "TEI", in: text) {
       let prefix = text[opening.upperBound...].hasPrefix("\n") ? "\n" : ""
+      let bindings = TEIMarkup.NamespaceStack.namespaceBindings(in: TEIMarkup.attributes(in: text[opening]))
+      let tags = "<tagsDecl>" + adaptingBindings(renditions, to: bindings) + "</tagsDecl>"
       text.insert(
         contentsOf: prefix + formatted("<teiHeader><encodingDesc>" + tags + "</encodingDesc></teiHeader>", indent: ""),
         at: opening.upperBound)
@@ -1073,7 +1269,7 @@ public enum TEIRendition {
   public static func bodyLeading(in declarations: [String: String], markup: String = "") -> Double? {
     if let declared = declaredBodyLeading(in: declarations) { return declared }
     if !markup.isEmpty {
-      var best: (leading: Double, distance: Double)?
+      var best: (leading: Double, distance: Double, id: String)?
       for tagRange in TEIMarkup.tagRanges(in: markup) {
         let slice = markup[tagRange]
         guard slice.hasPrefix("<"), !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?") else {
@@ -1093,7 +1289,9 @@ public enum TEIRendition {
             let leading = Setting(leadingTokens).length("line-height"), leading.unit == "rem", leading.value > 0
           else { continue }
           let distance = abs(log(size.value))
-          if best.map({ distance < $0.distance }) ?? true { best = (leading.value, distance) }
+          if best.map({ isBetterSizeCandidate((distance, sizeID), than: ($0.distance, $0.id)) }) ?? true {
+            best = (leading.value, distance, sizeID)
+          }
         }
       }
       if let best { return best.leading }
@@ -1101,17 +1299,37 @@ public enum TEIRendition {
     return nil
   }
 
+  /// Deterministic tie-breaker for `bodyLeading`: `(distance, numericSuffix, utf8Key)` (`F77`).
+  private static func isBetterSizeCandidate(
+    _ lhs: (distance: Double, id: String), than rhs: (distance: Double, id: String)
+  ) -> Bool {
+    if lhs.distance != rhs.distance { return lhs.distance < rhs.distance }
+    func numericSuffix(_ id: String) -> Int? {
+      let suffix = id.dropFirst("size-".count)
+      guard !suffix.isEmpty, suffix.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+      return Int(suffix)
+    }
+    switch (numericSuffix(lhs.id), numericSuffix(rhs.id)) {
+    case (let a?, let b?) where a != b: return a < b
+    case (_?, nil): return true
+    case (nil, _?): return false
+    default: return lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8)
+    }
+  }
+
   /// The leading of the declared size step nearest 1rem (`bodyLeading`).
   private static func declaredBodyLeading(in declarations: [String: String]) -> Double? {
     // Of the sizes with a leading, the nearest 1rem (gnorium-python `type_scale._body_size`).
-    var nearest: (leading: Double, distance: Double)?
+    var nearest: (leading: Double, distance: Double, id: String)?
     for (id, tokens) in declarations where id.hasPrefix("size-") {
       guard let size = Setting(tokens).length("font-size"), size.unit == "rem", size.value > 0,
         let led = declarations["leading-" + id.dropFirst("size-".count)],
         let leading = Setting(led).length("line-height"), leading.unit == "rem"
       else { continue }
       let distance = abs(log(size.value))
-      if nearest.map({ distance < $0.distance }) ?? true { nearest = (leading.value, distance) }
+      if nearest.map({ isBetterSizeCandidate((distance, id), than: ($0.distance, $0.id)) }) ?? true {
+        nearest = (leading.value, distance, id)
+      }
     }
     return nearest?.leading
   }
@@ -1180,18 +1398,58 @@ public enum TEIRendition {
       if a.unit == b.unit { return Length(value: operation(a.value, b.value), unit: a.unit) }
       if a.value == 0 { return Length(value: operation(0, b.value), unit: b.unit) }
       if b.value == 0 { return Length(value: operation(a.value, 0), unit: a.unit) }
+      if let ax = absolutePixels(a), let bx = absolutePixels(b) {
+        return Length(value: operation(ax, bx), unit: "px")
+      }
       return nil
+    }
+
+    private static func absolutePixels(_ length: Length) -> Double? {
+      switch length.unit {
+      case "px": return length.value
+      case "pt": return length.value * (96.0 / 72.0)
+      case "pc": return length.value * 16.0
+      case "in": return length.value * 96.0
+      case "cm": return length.value * (96.0 / 2.54)
+      case "mm": return length.value * (96.0 / 25.4)
+      default: return nil
+      }
+    }
+
+    /// CSS2 §8.3.1 margin collapsing across an adjoining margin chain (`F74`):
+    /// tracks the largest positive margin and most negative margin separately
+    /// after unit conversion, returning their sum.
+    static func collapseMargins(_ margins: [Length]) -> Length? {
+      guard let first = margins.first else { return nil }
+      var maxPositive = Length(value: max(first.value, 0), unit: first.unit)
+      var minNegative = Length(value: min(first.value, 0), unit: first.unit)
+      for margin in margins.dropFirst() {
+        let pos = Length(value: max(margin.value, 0), unit: margin.unit)
+        let neg = Length(value: min(margin.value, 0), unit: margin.unit)
+        guard let nextPos = combine(maxPositive, pos, max),
+          let nextNeg = combine(minNegative, neg, min)
+        else { return nil }
+        maxPositive = nextPos
+        minNegative = nextNeg
+      }
+      return combine(maxPositive, minNegative, +)
+    }
+
+    static func collapseMargin(_ a: Length, _ b: Length) -> Length? {
+      collapseMargins([a, b])
     }
   }
 
   /// A rend read as its tokens, each keyed by what it sets: a later token
-  /// of the same key sets it again.
+  /// of the same key sets it again. Margin overrides move after competing
+  /// logical/physical declarations in the same side group so source precedence
+  /// stays deterministic (`F76`).
   struct Setting {
     var entries: [(key: String, token: String)] = []
 
     init(_ rend: String) {
       for token in rend.split(whereSeparator: \.isWhitespace).map(String.init) {
-        set(Self.key(of: token), token)
+        setMarginPreservingOrder(Self.key(of: token), token)
       }
     }
 
@@ -1201,6 +1459,15 @@ public enum TEIRendition {
       if TEIRenderer.typefaces.contains(token) { return "typeface" }
       if token == "larger" || token == "smaller" { return "size" }
       return token
+    }
+
+    private static func marginGroup(of key: String) -> Set<String>? {
+      guard key.hasPrefix("css:") else { return nil }
+      let property = String(key.dropFirst(4))
+      if TEIRendition.startMargins.contains(property) { return TEIRendition.startMargins }
+      if TEIRendition.endMargins.contains(property) { return TEIRendition.endMargins }
+      if TEIRendition.inlineMargins.contains(property) { return TEIRendition.inlineMargins }
+      return nil
     }
 
     var rend: String { entries.map(\.token).joined(separator: " ") }
@@ -1214,6 +1481,23 @@ public enum TEIRendition {
     mutating func set(_ key: String, _ token: String) {
       if let index = entries.firstIndex(where: { $0.key == key }) {
         entries[index].token = token
+      } else {
+        entries.append((key, token))
+      }
+    }
+
+    mutating func setMarginPreservingOrder(_ key: String, _ token: String) {
+      if let index = entries.firstIndex(where: { $0.key == key }) {
+        if let group = Self.marginGroup(of: key),
+          entries[(index + 1)...].contains(where: {
+            $0.key.hasPrefix("css:") && group.contains(String($0.key.dropFirst(4)))
+          })
+        {
+          entries.remove(at: index)
+          entries.append((key, token))
+        } else {
+          entries[index].token = token
+        }
       } else {
         entries.append((key, token))
       }
@@ -1315,15 +1599,69 @@ public enum TEIRendition {
       if !(bodyEm(of: computed).map(fontSizes.contains) ?? false) { own.remove(["font-size"]) }
     }
     let factor = own.relativeFont
+    let parentEm = fontSize(of: parent)
+    let effectiveFactor: Double
+    if let factor, factor.isFinite, factor > 0 {
+      effectiveFactor = factor
+    } else if let ownSize = own.length("font-size"), let ownEm = bodyEm(of: ownSize),
+      let parentEm, parentEm.isFinite, parentEm > 0, ownEm.isFinite, ownEm > 0
+    {
+      effectiveFactor = ownEm / parentEm
+    } else {
+      effectiveFactor = 1
+    }
+    func inheritLineHeight(_ length: Length) -> Length {
+      // Preserve unitless multipliers as multipliers; resolve percentages and
+      // relative lengths in the parent's coordinate system before inheritance (`F75`).
+      if length.unit == "" { return length }
+      let resolved = length.unit == "%" ? Length(value: length.value / 100, unit: "em") : length
+      if resolved.unit == "em", effectiveFactor.isFinite, effectiveFactor > 0 {
+        let scaled = resolved.value / effectiveFactor
+        if scaled.isFinite {
+          if (0.75...3).contains(scaled) {
+            return Length(value: scaled, unit: "em")
+          }
+          if let parentEm, parentEm.isFinite, parentEm > 0 {
+            let inRem = resolved.value * parentEm
+            if inRem.isFinite, (0.75 * fontSizes.lowerBound...3 * fontSizes.upperBound).contains(inRem) {
+              return Length(value: inRem, unit: "rem")
+            }
+          }
+          return Length(value: scaled, unit: "em")
+        }
+      }
+      return resolved
+    }
     if case .block(let first) = placement {
       // The parent's own box: its box properties, its margin after it, and its
       // margin before it unless this is its first block.
       result.remove(boxProperties.union(endMargins).union(["column-gap"]))
       if !first { result.remove(startMargins) }
-      // An inherited length is inherited as computed: in the child's em.
-      if let factor, factor != 1 {
-        for property in inherited.union(inlineMargins).union(startMargins) where property != "font-size" {
-          if let length = result.length(property) { result.set(property, length.within(factor: factor)) }
+      // Walk in source order so logical/physical margin order never shifts (`F76`).
+      for entry in result.entries where entry.key.hasPrefix("css:") {
+        let property = String(entry.key.dropFirst(4))
+        guard property != "font-size",
+          inherited.contains(property) || inlineMargins.contains(property) || startMargins.contains(property),
+          let length = result.length(property)
+        else { continue }
+        if property == "line-height" {
+          result.set(property, inheritLineHeight(length))
+        } else if effectiveFactor != 1 {
+          result.set(property, length.within(factor: effectiveFactor))
+        }
+      }
+    } else {
+      for entry in result.entries where entry.key.hasPrefix("css:") {
+        let property = String(entry.key.dropFirst(4))
+        guard property != "font-size", inherited.contains(property), let length = result.length(property) else {
+          continue
+        }
+        if property == "line-height" {
+          if length.unit == "%" || effectiveFactor != 1 {
+            result.set(property, inheritLineHeight(length))
+          }
+        } else if effectiveFactor != 1 {
+          result.set(property, length.within(factor: effectiveFactor))
         }
       }
     }
@@ -1340,18 +1678,20 @@ public enum TEIRendition {
         if let mine = own.length(property), let theirs = result.length(property),
           let sum = Length.combine(theirs, mine, +)
         {
-          result.set(property, sum)
+          result.setMarginPreservingOrder(entry.key, "css:\(property)=\(sum.text)")
         } else {
-          result.set(entry.key, entry.token)
+          result.setMarginPreservingOrder(entry.key, entry.token)
         }
       case _ where startMargins.contains(property) && placement.isBlock:
         if let mine = own.length(property), let theirs = result.length(property),
-          let larger = Length.combine(theirs, mine, max)
+          let collapsed = Length.collapseMargin(theirs, mine)
         {
-          result.set(property, larger)
+          result.setMarginPreservingOrder(entry.key, "css:\(property)=\(collapsed.text)")
         } else {
-          result.set(entry.key, entry.token)
+          result.setMarginPreservingOrder(entry.key, entry.token)
         }
+      case _ where endMargins.contains(property):
+        result.setMarginPreservingOrder(entry.key, entry.token)
       default:
         result.set(entry.key, entry.token)
       }
@@ -1393,21 +1733,46 @@ public enum TEIRendition {
   }
 
   /// A block's rend at the end of `parent`, the last of its blocks: the
-  /// parent's margin after it collapses with the block's own, counted in
-  /// the block's font.
+  /// parent's margin after it collapses with the block's own (CSS2 §8.3.1,
+  /// `F74`), counted in the block's font. Declaration order is preserved from
+  /// `parent` followed by `inner`'s overrides (`F76`).
   public static func closing(_ rend: String, within parent: String) -> String {
     let outer = Setting(parent)
-    var inner = Setting(rend)
+    let inner = Setting(rend)
     guard let factor = font(of: inner, within: outer) else { return rend }
-    for property in endMargins {
-      guard let theirs = outer.length(property)?.within(factor: factor) else { continue }
+    var inheritedEndMargins: [(key: String, token: String)] = []
+    var collapsedByProperty: [String: Length] = [:]
+    for entry in outer.entries where entry.key.hasPrefix("css:") {
+      let property = String(entry.key.dropFirst(4))
+      guard endMargins.contains(property),
+        let theirs = outer.length(property)?.within(factor: factor)
+      else { continue }
       if let mine = inner.length(property) {
-        if let larger = Length.combine(theirs, mine, max) { inner.set(property, larger) }
+        if let collapsed = Length.collapseMargin(theirs, mine) {
+          collapsedByProperty[property] = collapsed
+        }
       } else {
-        inner.set(property, theirs)
+        inheritedEndMargins.append((entry.key, "css:\(property)=\(theirs.text)"))
       }
     }
-    return inner.rend
+    var result = Setting("")
+    var insertedInherited = false
+    for entry in inner.entries {
+      let property = entry.key.hasPrefix("css:") ? String(entry.key.dropFirst(4)) : ""
+      if endMargins.contains(property) && !insertedInherited {
+        result.entries.append(contentsOf: inheritedEndMargins)
+        insertedInherited = true
+      }
+      if let collapsed = collapsedByProperty[property] {
+        result.entries.append((entry.key, "css:\(property)=\(collapsed.text)"))
+      } else {
+        result.entries.append(entry)
+      }
+    }
+    if !insertedInherited {
+      result.entries.append(contentsOf: inheritedEndMargins)
+    }
+    return result.rend
   }
 
   /// How many times `outer`'s font a cascaded `inner`'s is: nil where

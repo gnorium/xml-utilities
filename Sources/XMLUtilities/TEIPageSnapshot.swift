@@ -6,28 +6,72 @@
   /// to the exact page generation shown in the DOM without external crypto
   /// dependencies.
   public enum TEIPageSnapshot {
-    private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
-    /// Deterministic, immutable page snapshot token (`"v1:<32-hex-sha256>"`)
-    /// covering the page's canonical image service ID, effective page markup
-    /// UTF-8 bytes, normalized surface geometry (`zones` + `textBlock`), and
-    /// sorted effective `renditions` (plus optional document header categories).
+    /// Deterministic, immutable page snapshot token (`"v2:<32-hex-sha256>"`)
+    /// covering:
+    /// 1. Canonical image service ID
+    /// 2. Effective page markup UTF-8 bytes (and stored page markup UTF-8 bytes)
+    /// 3. Effective document language and page-level inherited `xml:lang`
+    /// 4. Inherited `xml:space` state at page start and end
+    /// 5. Sorted canonical in-scope namespace bindings `(prefix, uri)`
+    /// 6. Ordered ancestor rendering context stack (names + inherited attributes)
+    /// 7. Exact finite IEEE-754 zone/text-block coordinates (normalized zero,
+    ///    hex `bitPattern`) and page ink
+    /// 8. Sorted effective renditions and ordered header context
+    ///    (`profileDesc`, `langUsage`, `taxonomy`, `tagsDecl`).
     public static func token(of page: TEIPage, header: String? = nil) -> String {
       var hasher = SHA256()
 
       // 1. Canonical image service ID
       feed(TEIRenderer.serviceID(ofFacsimile: page.facsimileURL), into: &hasher)
 
-      // 2. Exact page markup UTF-8 bytes
+      // 2. Exact effective page markup and stored markup UTF-8 bytes
+      feed(page.effectiveMarkup, into: &hasher)
       feed(page.markup, into: &hasher)
 
-      // 3. Sorted page-scoped zones entries
+      // 3. Document language and inherited page-level xml:lang
+      feed(page.documentLanguage, into: &hasher)
+      feedOptional(page.inheritedLang, into: &hasher)
+
+      // 4. Inherited xml:space state at page start and end
+      feedOptional(page.inheritedSpace, into: &hasher)
+      feed(page.leadingSpacePreserved ? "1" : "0", into: &hasher)
+      feed(page.trailingSpacePreserved ? "1" : "0", into: &hasher)
+
+      // 5. Sorted canonical in-scope namespace bindings (prefix, uri)
+      let sortedBindings = page.namespaceBindings.sorted { lhs, rhs in
+        if lhs.prefix != rhs.prefix {
+          return lhs.prefix.utf8.lexicographicallyPrecedes(rhs.prefix.utf8)
+        }
+        return lhs.uri.utf8.lexicographicallyPrecedes(rhs.uri.utf8)
+      }
+      var bindingsField = ""
+      for binding in sortedBindings {
+        bindingsField += "\(binding.prefix.utf8.count):\(binding.prefix)=\(binding.uri.utf8.count):\(binding.uri)\n"
+      }
+      feed(bindingsField, into: &hasher)
+
+      // 6. Ordered ancestor rendering context stack
+      var ancestorsField = "\(page.ancestorContext.count)\n"
+      for entry in page.ancestorContext {
+        ancestorsField += "\(entry.utf8.count):\(entry)\n"
+      }
+      feed(ancestorsField, into: &hasher)
+
+      // Page-level ink
+      feedOptional(page.ink, into: &hasher)
+
+      // 7. Sorted page-scoped zones entries with exact hex bitPattern coordinates
       let effectiveZoneKeys: [String]
       if let ownZoneIDs = page.ownZoneIDs {
-        effectiveZoneKeys = page.zones.keys.filter { ownZoneIDs.contains($0) }.sorted()
+        effectiveZoneKeys = page.zones.keys.filter { ownZoneIDs.contains($0) }.sorted {
+          $0.utf8.lexicographicallyPrecedes($1.utf8)
+        }
       } else {
-        effectiveZoneKeys = page.zones.keys.sorted()
+        effectiveZoneKeys = page.zones.keys.sorted {
+          $0.utf8.lexicographicallyPrecedes($1.utf8)
+        }
       }
       var zonesField = ""
       for id in effectiveZoneKeys {
@@ -36,37 +80,46 @@
         zonesField += "\(formatCoordinate(zone.ulx)),\(formatCoordinate(zone.uly)),"
         zonesField += "\(formatCoordinate(zone.lrx)),\(formatCoordinate(zone.lry))|"
         zonesField += "\(formatCoordinate(zone.surfaceULX)),\(formatCoordinate(zone.surfaceULY)),"
-        zonesField += "\(formatCoordinate(zone.surfaceLRX)),\(formatCoordinate(zone.surfaceLRY))\n"
+        zonesField += "\(formatCoordinate(zone.surfaceLRX)),\(formatCoordinate(zone.surfaceLRY))|"
+        zonesField += "\(zone.type.utf8.count):\(zone.type)|"
+        zonesField += "\(zone.rendition.utf8.count):\(zone.rendition)|"
+        zonesField += "\(zone.surfaceRendition.utf8.count):\(zone.surfaceRendition)\n"
       }
       feed(zonesField, into: &hasher)
 
-      // 4. Text block geometry, layout, and surface bounds
+      // Text block geometry, layout, pixel dimensions, body, and surface bounds
       let textBlockField: String
       if let block = page.textBlock {
+        let pointsText = block.points.map(formatCoordinate).joined(separator: ",")
         let fractionsText = block.fractions.map(formatCoordinate).joined(separator: ",")
         let boundsText = [block.surfaceULX, block.surfaceULY, block.surfaceLRX, block.surfaceLRY]
           .map(formatCoordinate)
           .joined(separator: ",")
+        let metricsText = [block.frameWidth, block.frameHeight, block.body]
+          .map(formatCoordinate)
+          .joined(separator: ",")
         textBlockField =
-          "1|\(block.derived ? "1" : "0")|\(fractionsText)|\(block.layout.utf8.count):\(block.layout)|\(boundsText)"
+          "1|\(block.derived ? "1" : "0")|\(pointsText)|\(fractionsText)|\(metricsText)|"
+          + "\(block.layout.utf8.count):\(block.layout)|\(boundsText)|"
+          + "\(block.surfaceRendition.utf8.count):\(block.surfaceRendition)"
       } else {
         textBlockField = "0"
       }
       feed(textBlockField, into: &hasher)
 
-      // 5. Sorted effective renditions
+      // 8. Sorted effective renditions
       var renditionsField = ""
-      for id in page.renditions.keys.sorted() {
+      for id in page.renditions.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
         let declaration = page.renditions[id] ?? ""
         renditionsField += "\(id.utf8.count):\(id)=\(declaration.utf8.count):\(declaration)\n"
       }
       feed(renditionsField, into: &hasher)
 
-      // 6. Optional header categories/renditions slice
+      // 9. Optional header semantic context (profileDesc, langUsage, taxonomy, tagsDecl)
       feed(headerSlice(of: header), into: &hasher)
 
       let digest = hasher.finalize()
-      return "v1:" + hexString(digest.prefix(16))
+      return "v2:" + hexString(digest.prefix(16))
     }
 
     private static func feed(_ field: String, into hasher: inout SHA256) {
@@ -75,34 +128,107 @@
       hasher.update("\n")
     }
 
+    private static func feedOptional(_ field: String?, into hasher: inout SHA256) {
+      if let field {
+        feed("1:\(field)", into: &hasher)
+      } else {
+        feed("0", into: &hasher)
+      }
+    }
+
     private static func formatCoordinate(_ value: Double) -> String {
       if value.isNaN { return "nan" }
       if value.isInfinite { return value > 0 ? "+inf" : "-inf" }
       let normalized = value == 0 ? 0.0 : value
-      let formatted = String(format: "%.6f", locale: posixLocale, normalized)
-      return formatted == "-0.000000" ? "0.000000" : formatted
+      return String(normalized.bitPattern, radix: 16)
     }
+
+    private static let headerContextElements: Set<String> = [
+      "profileDesc", "langUsage", "taxonomy", "tagsDecl",
+    ]
 
     private static func headerSlice(of header: String?) -> String {
       guard let header, !header.isEmpty else { return "" }
       let scope: String
+      let scopeBindings: [String: String]
       if let headerSpan = TEIMarkup.elementSpans(named: "teiHeader", in: header, teiOnly: true).first {
         scope = String(header[headerSpan.full])
+        scopeBindings = headerSpan.outerBindings
       } else {
         scope = header
+        scopeBindings = [:]
       }
-      let taxonomies = TEIMarkup.elementSpans(named: "taxonomy", in: scope, teiOnly: true)
-        .map { String(scope[$0.full]) }
-      let tagsDecls = TEIMarkup.elementSpans(named: "tagsDecl", in: scope, teiOnly: true)
-        .map { String(scope[$0.full]) }
-      guard !taxonomies.isEmpty || !tagsDecls.isEmpty else { return "" }
-      var out = "tax:\(taxonomies.count)\n"
-      for item in taxonomies {
-        out += "\(item.utf8.count):\(item)\n"
+      // Collect profileDesc, langUsage, taxonomy, and tagsDecl in document order
+      // while preserving inherited namespace bindings from outside <teiHeader>.
+      var ns = TEIMarkup.NamespaceStack(initialBindings: scopeBindings)
+      var items: [(name: String, xml: String)] = []
+      var openName: String?
+      var openStart: String.Index?
+      var openDepth = 0
+
+      for range in TEIMarkup.tagRanges(in: scope) {
+        let token = scope[range]
+        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if openName == nil {
+          if info.isClosing {
+            ns.pop(rawName: info.rawName, localName: info.name)
+            continue
+          }
+          if ns.frames.count >= TEIMarkup.maxNestingDepth { break }
+          let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+            ? TEIMarkup.attributes(in: token) : nil
+          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          if isTEI && headerContextElements.contains(info.name) {
+            if info.isSelfClosing {
+              items.append((info.name, String(scope[range])))
+              continue
+            }
+            openName = info.name
+            openStart = range.lowerBound
+            openDepth = 1
+            ns.push(
+              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+              parsedAttributes: parsedAttrs)
+            continue
+          }
+          if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+            ns.push(
+              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+              parsedAttributes: parsedAttrs)
+          }
+        } else if info.isClosing {
+          let isTEI = ns.isTEI(prefix: info.prefix)
+          let matchesOpen = isTEI && info.name == openName
+          ns.pop(rawName: info.rawName, localName: info.name)
+          if matchesOpen {
+            openDepth -= 1
+            if openDepth == 0, let name = openName, let start = openStart {
+              items.append((name, String(scope[start..<range.upperBound])))
+              openName = nil
+              openStart = nil
+            }
+          }
+        } else {
+          if ns.frames.count >= TEIMarkup.maxNestingDepth { break }
+          let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+            ? TEIMarkup.attributes(in: token) : nil
+          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          if isTEI && info.name == openName && !info.isSelfClosing {
+            openDepth += 1
+          }
+          if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
+            ns.push(
+              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
+              parsedAttributes: parsedAttrs)
+          }
+        }
       }
-      out += "tags:\(tagsDecls.count)\n"
-      for item in tagsDecls {
-        out += "\(item.utf8.count):\(item)\n"
+      guard !items.isEmpty else { return "" }
+      var out = "hdr:\(items.count)\n"
+      for item in items {
+        out += "\(item.name.utf8.count):\(item.name)=\(item.xml.utf8.count):\(item.xml)\n"
       }
       return out
     }

@@ -58,7 +58,7 @@ public enum TEISearchNormalization {
   /// Returns the UTF-8 byte length of a search-space scalar starting at `index`
   /// in `utf8`, or `0` if `utf8[index...]` does not begin with a search space.
   public static func searchSpaceUTF8Length(in utf8: [UInt8], at index: Int) -> Int {
-    guard index < utf8.count else { return 0 }
+    guard index >= 0 && index < utf8.count else { return 0 }
     let b0 = utf8[index]
     if b0 <= 0x20 { return 1 }
     if b0 == 0xC2, index + 1 < utf8.count, utf8[index + 1] == 0xA0 {
@@ -962,16 +962,30 @@ public enum TEIRenderer {
     /// empty where none is declared. Preserved on cached pages so inline language
     /// isolation knows the document baseline even when rendered without the full XML.
     public let documentLanguage: String
+    /// Effective inherited `xml:lang` active at the page's opening `<pb>` marker.
+    public let inheritedLang: String?
+    /// Effective inherited `xml:space` attribute (`"preserve"` or `"default"`) at the page's opening `<pb>` marker.
+    public let inheritedSpace: String?
+    /// Canonical sorted in-scope namespace bindings `(prefix, uri)` active at the page's opening `<pb>` marker.
+    public let namespaceBindings: [(prefix: String, uri: String)]
+    /// Ordered outer-to-inner ancestor rendering context stack at the page's opening `<pb>` marker.
+    public let ancestorContext: [String]
+    /// Whether `xml:space="preserve"` is effective at the start and end of the page slice.
+    let leadingSpacePreserved: Bool
+    let trailingSpacePreserved: Bool
 
     public init(
       label: String, facsimileURL: String, lines: [TEILine], markup: String, zones: [String: TEIZone] = [:],
       zoneIDs: Set<String>? = nil, renditions: [String: String] = [:], textBlock: TEITextBlock? = nil,
-      workPage: (width: Double, height: Double)? = nil, ink: String? = nil, documentLanguage: String = ""
+      workPage: (width: Double, height: Double)? = nil, ink: String? = nil, documentLanguage: String = "",
+      inheritedLang: String? = nil, inheritedSpace: String? = nil,
+      namespaceBindings: [(prefix: String, uri: String)] = [], ancestorContext: [String] = []
     ) {
       self.init(
         label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
         renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink,
-        documentLanguage: documentLanguage
+        documentLanguage: documentLanguage, inheritedLang: inheritedLang, inheritedSpace: inheritedSpace,
+        namespaceBindings: namespaceBindings, ancestorContext: ancestorContext
       ) { lines }
     }
 
@@ -980,6 +994,9 @@ public enum TEIRenderer {
       renditions: [String: String] = [:], textBlock: TEITextBlock? = nil,
       workPage: (width: Double, height: Double)? = nil, ink: String? = nil,
       documentLanguage: String = "",
+      inheritedLang: String? = nil, inheritedSpace: String? = nil,
+      namespaceBindings: [(prefix: String, uri: String)] = [], ancestorContext: [String] = [],
+      leadingSpacePreserved: Bool = false, trailingSpacePreserved: Bool = false,
       structure: Structure = Structure(), ancestors: [TEIMarkup.Ancestor] = [],
       effectiveMarkup: String? = nil, documentContext: DocumentContext? = nil, pageIndex: Int? = nil,
       ownZoneIDs: Set<String>? = nil,
@@ -1002,6 +1019,12 @@ public enum TEIRenderer {
       self.workPage = workPage
       self.ink = ink
       self.documentLanguage = documentLanguage
+      self.inheritedLang = inheritedLang
+      self.inheritedSpace = inheritedSpace
+      self.namespaceBindings = namespaceBindings
+      self.ancestorContext = ancestorContext
+      self.leadingSpacePreserved = leadingSpacePreserved
+      self.trailingSpacePreserved = trailingSpacePreserved
     }
 
     /// The ink a page break (`<pb …>`, its tag) names for its page: its
@@ -1976,16 +1999,37 @@ public enum TEIRenderer {
       let workPage = TEIFacsimile.workPage(of: textBlocks)
       let renditions = TEIRendition.declarations(of: xml)
       let documentLanguage = Self.language(in: xml) ?? ""
-      // Preserve the first block for an image or an unillustrated label.
+      // Preserve the first unambiguous block for an image or an unillustrated label.
       // Walking the full list for every page normalized the same URLs O(n²) times.
       var byService: [String: TEITextBlock] = [:]
+      var ambiguousServices: Set<String> = []
       var byLabel: [String: TEITextBlock] = [:]
+      var ambiguousLabels: Set<String> = []
       for block in textBlocks {
         if block.frameURL.isEmpty {
-          if !block.label.isEmpty, byLabel[block.label] == nil { byLabel[block.label] = block }
+          if !block.label.isEmpty {
+            let expanded = expandedLeafLabel(block.label)
+            let candidates = expanded == block.label ? [block.label] : [block.label, expanded]
+            for key in candidates {
+              if ambiguousLabels.contains(key) { continue }
+              if byLabel[key] != nil {
+                byLabel.removeValue(forKey: key)
+                ambiguousLabels.insert(key)
+              } else {
+                byLabel[key] = block
+              }
+            }
+          }
         } else {
           let id = serviceID(ofFacsimile: block.frameURL)
-          if byService[id] == nil { byService[id] = block }
+          if !id.isEmpty, !ambiguousServices.contains(id) {
+            if byService[id] != nil {
+              byService.removeValue(forKey: id)
+              ambiguousServices.insert(id)
+            } else {
+              byService[id] = block
+            }
+          }
         }
       }
       let spans = pageSpans(in: xml)
@@ -1997,23 +2041,30 @@ public enum TEIRenderer {
       }
       let prepared: [PreparedPage] = spans.map { span in
         let rawSlice = String(xml[span.range])
-        let markup = rawSlice.trimmingCharacters(in: .whitespacesAndNewlines)
+        let markup = trimmingXMLWhitespace(rawSlice)
         let effectiveMarkup: String
         if !span.leadingPreserved && !span.trailingPreserved {
           effectiveMarkup = markup
         } else {
-          var slice = rawSlice[...]
+          let utf8 = rawSlice.utf8
+          var start = utf8.startIndex
+          var stop = utf8.endIndex
           if !span.leadingPreserved {
-            while let first = slice.first, first.isWhitespace || first.isNewline {
-              slice = slice.dropFirst()
+            while start < stop && isXMLWhitespaceByte(utf8[start]) {
+              utf8.formIndex(after: &start)
             }
           }
           if !span.trailingPreserved {
-            while let last = slice.last, last.isWhitespace || last.isNewline {
-              slice = slice.dropLast()
+            while stop > start {
+              let prev = utf8.index(before: stop)
+              if isXMLWhitespaceByte(utf8[prev]) {
+                stop = prev
+              } else {
+                break
+              }
             }
           }
-          effectiveMarkup = String(slice)
+          effectiveMarkup = String(decoding: utf8[start..<stop], as: UTF8.self)
         }
         return PreparedPage(span: span, markup: markup, effectiveMarkup: effectiveMarkup, structure: TEIPage.Structure())
       }
@@ -2024,7 +2075,11 @@ public enum TEIRenderer {
       return prepared.enumerated().map { index, item in
         let id = serviceID(ofFacsimile: item.span.facsimileURL)
         let ownZoneIDs: Set<String>?
-        if let surfaceIDs = measured.boxIDsByService[id] ?? measured.boxIDsByLabel[item.span.label] {
+        let surfaceIDs =
+          measured.boxIDsByService[id]
+          ?? measured.boxIDsByLabel[item.span.label]
+          ?? measured.boxIDsByLabel[item.span.rawLabel]
+        if let surfaceIDs {
           var ids = surfaceIDs
           ids.formUnion(TEIFacsimile.references(in: item.markup))
           ownZoneIDs = ids
@@ -2033,11 +2088,18 @@ public enum TEIRenderer {
         } else {
           ownZoneIDs = Set(TEIFacsimile.references(in: item.markup))
         }
+        let resolvedBlock = byService[id] ?? byLabel[item.span.label] ?? byLabel[item.span.rawLabel]
+        let inheritedSpace = Self.inheritedSpaceValue(in: item.span.ancestors)
+        let inheritedLang = Self.inheritedLangValue(in: item.span.ancestors)
+        let ancestorContext = Self.renderedAncestorContext(of: item.span.ancestors)
         return reading(
           label: item.span.label, facsimileURL: item.span.facsimileURL, markup: item.markup, zones: zones,
-          zoneIDs: zoneIDs, renditions: renditions, textBlock: byService[id] ?? byLabel[item.span.label],
+          zoneIDs: zoneIDs, renditions: renditions, textBlock: resolvedBlock,
           workPage: workPage, ink: TEIPage.ink(ofBreak: String(xml[item.span.tag])),
           documentLanguage: documentLanguage,
+          inheritedLang: inheritedLang, inheritedSpace: inheritedSpace,
+          namespaceBindings: item.span.namespaceBindings, ancestorContext: ancestorContext,
+          leadingSpacePreserved: item.span.leadingPreserved, trailingSpacePreserved: item.span.trailingPreserved,
           highlights: highlights[id] ?? [], marksWords: marksWords, structure: item.structure,
           ancestors: item.span.ancestors, effectiveMarkup: item.effectiveMarkup,
           documentContext: context, pageIndex: index, ownZoneIDs: ownZoneIDs)
@@ -2049,6 +2111,9 @@ public enum TEIRenderer {
         label: page.label, facsimileURL: page.facsimileURL, markup: page.markup, zones: page.zones, zoneIDs: page.zoneIDs,
         renditions: page.renditions, textBlock: page.textBlock, workPage: page.workPage, ink: page.ink,
         documentLanguage: page.documentLanguage,
+        inheritedLang: page.inheritedLang, inheritedSpace: page.inheritedSpace,
+        namespaceBindings: page.namespaceBindings, ancestorContext: page.ancestorContext,
+        leadingSpacePreserved: page.leadingSpacePreserved, trailingSpacePreserved: page.trailingSpacePreserved,
         highlights: highlights, marksWords: marksWords, structure: page.structure, ancestors: page.ancestors,
         effectiveMarkup: page.effectiveMarkup, documentContext: page.documentContext, pageIndex: page.pageIndex,
         ownZoneIDs: page.ownZoneIDs)
@@ -2057,7 +2122,11 @@ public enum TEIRenderer {
     private static func reading(
       label: String, facsimileURL: String, markup: String, zones: [String: TEIZone], zoneIDs: Set<String>,
       renditions: [String: String], textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?,
-      ink: String?, documentLanguage: String = "", highlights: [TEIHighlight], marksWords: Bool,
+      ink: String?, documentLanguage: String = "",
+      inheritedLang: String? = nil, inheritedSpace: String? = nil,
+      namespaceBindings: [(prefix: String, uri: String)] = [], ancestorContext: [String] = [],
+      leadingSpacePreserved: Bool = false, trailingSpacePreserved: Bool = false,
+      highlights: [TEIHighlight], marksWords: Bool,
       structure: TEIPage.Structure = .init(),
       ancestors: [TEIMarkup.Ancestor] = [], effectiveMarkup: String? = nil,
       documentContext: TEIPage.DocumentContext? = nil, pageIndex: Int? = nil,
@@ -2067,7 +2136,11 @@ public enum TEIRenderer {
       return TEIPage(
         label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
         renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink,
-        documentLanguage: documentLanguage, structure: structure,
+        documentLanguage: documentLanguage,
+        inheritedLang: inheritedLang, inheritedSpace: inheritedSpace,
+        namespaceBindings: namespaceBindings, ancestorContext: ancestorContext,
+        leadingSpacePreserved: leadingSpacePreserved, trailingSpacePreserved: trailingSpacePreserved,
+        structure: structure,
         ancestors: ancestors, effectiveMarkup: renderSource, documentContext: documentContext, pageIndex: pageIndex,
         ownZoneIDs: ownZoneIDs
       ) {
@@ -2088,17 +2161,19 @@ public enum TEIRenderer {
 
     /// One page break and body range inside a TEI document (`PageRangeIndex`).
     public struct PageRange: Sendable, Equatable {
-      /// Range of the page's `<pb .../>` tag in the source XML.
+      /// Range of the page's complete `<pb .../>` or `<pb ...></pb>` marker in the source XML.
       public let tag: Range<String.Index>
       /// Expanded leaf label (`n` attribute).
       public let label: String
+      /// Raw `n` label attribute as written on `<pb>`.
+      let rawLabel: String
       /// Raw `@facs` URL on the `<pb>` tag.
       public let facsimileURL: String
       /// Normalized IIIF service ID of `facsimileURL`.
       public let serviceID: String
       /// Page body content range in the source XML (matching `pageRanges(in:)`).
       public let range: Range<String.Index>
-      /// Raw page slice range extending to the next `<pb>` or `</text>`.
+      /// Raw page slice range extending to the next `<pb>` or enclosing end boundary.
       let rawRange: Range<String.Index>
       /// Balanced opening ancestor tags inside `<text>` immediately before `tag`.
       let openPrefixBeforeTag: String
@@ -2122,7 +2197,7 @@ public enum TEIRenderer {
       public let surfaceByID: [String: Range<String.Index>]
       /// Selective facsimile map: surface `<graphic>` IIIF service ID -> `<surface>` range.
       public let surfaceByService: [String: Range<String.Index>]
-      /// Surfaces without `<graphic>` indexed by raw and expanded `n` label.
+      /// Surfaces without `<graphic>` uniquely indexed by raw and expanded `n` label.
       let surfaceByLabel: [String: Range<String.Index>]
       let rootOpen: String
       let rootClose: String
@@ -2154,6 +2229,7 @@ public enum TEIRenderer {
       var surfaceByID: [String: Range<String.Index>] = [:]
       var surfaceByService: [String: Range<String.Index>] = [:]
       var surfaceByLabel: [String: Range<String.Index>] = [:]
+      var ambiguousSurfaceLabels: Set<String> = []
       var surfaceDepth = 0
       var surfaceStart: String.Index?
       var surfaceID = ""
@@ -2170,6 +2246,7 @@ public enum TEIRenderer {
 
       struct RawBreak {
         let tag: Range<String.Index>
+        let rawLabel: String
         let label: String
         let facsimileURL: String
         let serviceID: String
@@ -2181,6 +2258,10 @@ public enum TEIRenderer {
 
       var breaks: [RawBreak] = []
       var balanceStack: [(name: String, tag: String)] = []
+      var lastBreakFrameCount = 0
+      var trailingStart: String.Index?
+      var trailingCloseSuffix = ""
+      var prevTagEnd: String.Index?
 
       func recordSurface(_ fullRange: Range<String.Index>) {
         if !surfaceID.isEmpty, surfaceByID[surfaceID] == nil {
@@ -2195,9 +2276,16 @@ public enum TEIRenderer {
             surfaceByService[sid] = fullRange
           }
         } else if !surfaceLabel.isEmpty {
-          if surfaceByLabel[surfaceLabel] == nil { surfaceByLabel[surfaceLabel] = fullRange }
           let expanded = expandedLeafLabel(surfaceLabel)
-          if surfaceByLabel[expanded] == nil { surfaceByLabel[expanded] = fullRange }
+          let candidates = expanded == surfaceLabel ? [surfaceLabel] : [surfaceLabel, expanded]
+          for key in candidates where !ambiguousSurfaceLabels.contains(key) {
+            if surfaceByLabel[key] != nil {
+              surfaceByLabel.removeValue(forKey: key)
+              ambiguousSurfaceLabels.insert(key)
+            } else {
+              surfaceByLabel[key] = fullRange
+            }
+          }
         }
       }
 
@@ -2219,9 +2307,32 @@ public enum TEIRenderer {
           textClose: textClose, facsimileOpen: facsimileOpen, facsimileClose: facsimileClose, hasText: false)
       }
 
-      for range in TEIMarkup.tagRanges(in: xml) {
+      let tags = TEIMarkup.tagRanges(in: xml)
+      var tagCursor = 0
+      while tagCursor < tags.count {
+        let range = tags[tagCursor]
         let token = xml[range]
-        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if foundText && !textClosed && trailingStart != nil {
+          if let prev = prevTagEnd, !isXMLWhitespaceOnly(xml[prev..<range.lowerBound]) {
+            trailingStart = nil
+            trailingCloseSuffix = ""
+          } else if isTriviaOrEmptyCDATA(token) {
+            prevTagEnd = range.upperBound
+            tagCursor += 1
+            continue
+          }
+        }
+        guard let info = TEIMarkup.tagInfo(of: token) else {
+          if foundText && !textClosed && trailingStart != nil {
+            if !isTriviaOrEmptyCDATA(token) {
+              trailingStart = nil
+              trailingCloseSuffix = ""
+            }
+            prevTagEnd = range.upperBound
+          }
+          tagCursor += 1
+          continue
+        }
         if info.isClosing {
           let isTEI = ns.isTEI(prefix: info.prefix)
           if isTEI {
@@ -2248,19 +2359,43 @@ public enum TEIRenderer {
                 textClosed = true
                 textContentEnd = range.lowerBound
                 if !breaks.isEmpty {
-                  breaks[breaks.count - 1].rawEnd = range.lowerBound
-                  breaks[breaks.count - 1].closeSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
+                  if let start = trailingStart {
+                    breaks[breaks.count - 1].rawEnd = start
+                    breaks[breaks.count - 1].closeSuffix = trailingCloseSuffix
+                  } else {
+                    breaks[breaks.count - 1].rawEnd = range.lowerBound
+                    breaks[breaks.count - 1].closeSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
+                  }
                 }
                 balanceStack.removeAll(keepingCapacity: false)
                 ns.pop(rawName: info.rawName, localName: info.name)
+                tagCursor += 1
                 continue
               }
             }
           }
+          if foundText && !textClosed && !breaks.isEmpty {
+            if isTEI && documentContainers.contains(info.name) {
+              if let matchIdx = ns.frames.lastIndex(where: { $0.rawName == info.rawName }),
+                matchIdx < lastBreakFrameCount
+              {
+                if trailingStart == nil {
+                  trailingStart = range.lowerBound
+                  trailingCloseSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
+                }
+                lastBreakFrameCount = matchIdx
+              }
+            } else if trailingStart != nil {
+              trailingStart = nil
+              trailingCloseSuffix = ""
+            }
+          }
           if foundText && !textClosed {
             updateBalanceStack(token: token, rawName: info.rawName, isClosing: true, isSelfClosing: false)
+            prevTagEnd = range.upperBound
           }
           ns.pop(rawName: info.rawName, localName: info.name)
+          tagCursor += 1
           continue
         }
 
@@ -2294,7 +2429,9 @@ public enum TEIRenderer {
             foundFacsimile = true
             if info.isSelfClosing {
               var open = token.dropLast(2)
-              while let last = open.last, last.isWhitespace { open = open.dropLast() }
+              while let last = open.last, last == " " || last == "\t" || last == "\n" || last == "\r" {
+                open = open.dropLast()
+              }
               facsimileOpen = String(open) + ">"
             } else {
               facsimileOpen = String(token)
@@ -2349,6 +2486,7 @@ public enum TEIRenderer {
               rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
               parsedAttributes: parsedAttrs)
           }
+          tagCursor += 1
           continue
         }
 
@@ -2358,28 +2496,46 @@ public enum TEIRenderer {
           }
           if isTEI && info.name == "pb" {
             let facs = parsedAttrs?["facs"] ?? ""
+            let (markerRange, nextIdx) = completePBMarker(
+              tagRanges: tags, at: tagCursor, openInfo: info, in: xml[...])
             if !facs.isEmpty {
               if !breaks.isEmpty {
-                breaks[breaks.count - 1].rawEnd = range.lowerBound
+                breaks[breaks.count - 1].rawEnd = markerRange.lowerBound
                 breaks[breaks.count - 1].closeSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
               }
               let beforePrefix = balanceStack.map(\.tag).joined()
-              updateBalanceStack(
-                token: token, rawName: info.rawName, isClosing: false, isSelfClosing: info.isSelfClosing)
-              let afterPrefix = info.isSelfClosing ? beforePrefix : balanceStack.map(\.tag).joined()
+              let rawLabel = parsedAttrs?["n"] ?? ""
               breaks.append(
                 RawBreak(
-                  tag: range,
-                  label: expandedLeafLabel(parsedAttrs?["n"] ?? ""),
+                  tag: markerRange,
+                  rawLabel: rawLabel,
+                  label: expandedLeafLabel(rawLabel),
                   facsimileURL: facs,
                   serviceID: serviceID(ofFacsimile: facs),
                   openPrefixBeforeTag: beforePrefix,
-                  openPrefix: afterPrefix))
+                  openPrefix: beforePrefix))
+              lastBreakFrameCount = ns.frames.count
+              trailingStart = nil
+              trailingCloseSuffix = ""
+              prevTagEnd = markerRange.upperBound
+              tagCursor = nextIdx
               continue
             }
+            if trailingStart != nil {
+              trailingStart = nil
+              trailingCloseSuffix = ""
+            }
+            prevTagEnd = markerRange.upperBound
+            tagCursor = nextIdx
+            continue
+          }
+          if trailingStart != nil && !(isTEI && documentContainers.contains(info.name)) {
+            trailingStart = nil
+            trailingCloseSuffix = ""
           }
           updateBalanceStack(
             token: token, rawName: info.rawName, isClosing: false, isSelfClosing: info.isSelfClosing)
+          prevTagEnd = range.upperBound
         }
 
         if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
@@ -2387,6 +2543,7 @@ public enum TEIRenderer {
             rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
             parsedAttributes: parsedAttrs)
         }
+        tagCursor += 1
       }
 
       guard foundText, !breaks.isEmpty else {
@@ -2399,8 +2556,13 @@ public enum TEIRenderer {
 
       let endOfText = textContentEnd ?? xml.endIndex
       if breaks[breaks.count - 1].rawEnd == nil {
-        breaks[breaks.count - 1].rawEnd = endOfText
-        breaks[breaks.count - 1].closeSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
+        if let start = trailingStart {
+          breaks[breaks.count - 1].rawEnd = start
+          breaks[breaks.count - 1].closeSuffix = trailingCloseSuffix
+        } else {
+          breaks[breaks.count - 1].rawEnd = endOfText
+          breaks[breaks.count - 1].closeSuffix = balanceStack.reversed().map { "</\($0.name)>" }.joined()
+        }
       }
 
       var ranges: [PageRange] = []
@@ -2416,8 +2578,7 @@ public enum TEIRenderer {
         if i + 1 < breaks.count {
           bodyRange = start..<breaks[i + 1].tag.lowerBound
         } else {
-          let kept = withoutTrailingStructure(String(xml[start..<endOfText]))
-          bodyRange = start..<xml.utf8.index(start, offsetBy: kept.utf8.count)
+          bodyRange = start..<rawEnd
         }
         if !item.serviceID.isEmpty, serviceToIndex[item.serviceID] == nil {
           serviceToIndex[item.serviceID] = i
@@ -2426,6 +2587,7 @@ public enum TEIRenderer {
           PageRange(
             tag: item.tag,
             label: item.label,
+            rawLabel: item.rawLabel,
             facsimileURL: item.facsimileURL,
             serviceID: item.serviceID,
             range: bodyRange,
@@ -2452,18 +2614,34 @@ public enum TEIRenderer {
     }
 
     /// Assembles a `<facsimile>...</facsimile>` containing ONLY the distinct
-    /// `<surface>` elements referenced by `pages` (by IIIF service ID, surface
-    /// label fallback, or `facs="#..."` zone/surface pointers), in document order.
+    /// `<surface>` elements referenced by `pages` (by IIIF service ID, local `#id`
+    /// pointers on the `<pb>` marker itself, unique unillustrated surface label,
+    /// or `facs="#..."` zone/surface pointers in page content), in document order.
     static func selectiveFacsimile(for pages: [PageRange], in xml: String, index: PageRangeIndex) -> String {
       guard !index.surfaceByService.isEmpty || !index.surfaceByID.isEmpty || !index.surfaceByLabel.isEmpty else {
         return ""
       }
       var selectedByLower: [String.Index: Range<String.Index>] = [:]
       for page in pages {
+        var matchedDirect = false
         if !page.serviceID.isEmpty, let bySvc = index.surfaceByService[page.serviceID] {
           selectedByLower[bySvc.lowerBound] = bySvc
-        } else if !page.label.isEmpty, let byLbl = index.surfaceByLabel[page.label] {
-          selectedByLower[byLbl.lowerBound] = byLbl
+          matchedDirect = true
+        }
+        if !index.surfaceByID.isEmpty {
+          for ref in TEIFacsimile.references(in: xml[page.tag]) {
+            if let byID = index.surfaceByID[ref] {
+              selectedByLower[byID.lowerBound] = byID
+              matchedDirect = true
+            }
+          }
+        }
+        if !matchedDirect {
+          if !page.label.isEmpty, let byLbl = index.surfaceByLabel[page.label] {
+            selectedByLower[byLbl.lowerBound] = byLbl
+          } else if !page.rawLabel.isEmpty, let byRaw = index.surfaceByLabel[page.rawLabel] {
+            selectedByLower[byRaw.lowerBound] = byRaw
+          }
         }
         if !index.surfaceByID.isEmpty {
           for ref in TEIFacsimile.references(in: xml[page.rawRange]) {
@@ -2539,14 +2717,12 @@ public enum TEIRenderer {
       for item in formattedEdits {
         let range = index.ranges[item.pageIndex].range
         guard cursor <= range.lowerBound else { continue }
-        if let first = xml[range].firstIndex(where: { !$0.isWhitespace }),
-          let last = xml[range].lastIndex(where: { !$0.isWhitespace })
-        {
-          out += xml[cursor..<first]
+        if let trimmed = trimmedXMLRange(range, in: xml) {
+          out += xml[cursor..<trimmed.lowerBound]
           out += item.formatted
-          cursor = xml.index(after: last)
+          cursor = trimmed.upperBound
         } else {
-          let at = xml[range].firstIndex(where: \.isNewline).map { xml.index(after: $0) } ?? range.lowerBound
+          let at = afterFirstXMLNewlineIndex(in: range, of: xml) ?? range.lowerBound
           out += xml[cursor..<at]
           out += item.formatted
           cursor = at
@@ -2554,6 +2730,225 @@ public enum TEIRenderer {
       }
       out += xml[cursor...]
       return out
+    }
+
+    /// Canonical outer-text (`<front>`, `<body>`, `<back>`) page span using
+    /// UTF-8 byte offsets, shared identically by `TEIRenderer.pages(in:)` and
+    /// `TEIParallel(source:)`.
+    public struct OuterTextPageSpan: Sendable, Equatable {
+      public let index: Int
+      public let division: String
+      public let markerRange: Range<Int>
+      public let contentRange: Range<Int>
+      public let facsimileURL: String
+      public let label: String
+      public let inheritedAncestors: [String]
+      public let inheritedSpacePreserve: Bool
+      public let inheritedLang: String?
+    }
+
+    /// Canonical outer-text (`<front>`, `<body>`, `<back>`) page partition shared
+    /// identically by `TEIRenderer.pages(in:)` and `TEIParallel(source:)`,
+    /// guaranteeing `parallel.pages.count == pages.count` across front/body/back
+    /// matter.
+    public static func outerTextPageSpans(in teiXml: String) -> [OuterTextPageSpan] {
+      var xml = teiXml
+      xml.makeContiguousUTF8()
+      let spans = pageSpans(in: xml)
+      guard !spans.isEmpty else { return [] }
+      let utf8 = xml.utf8
+      var cursor = utf8.startIndex
+      var byteOffset = 0
+      func offset(of target: String.Index) -> Int {
+        byteOffset += utf8.distance(from: cursor, to: target)
+        cursor = target
+        return byteOffset
+      }
+      return spans.enumerated().map { index, span in
+        let markerStart = offset(of: span.tag.lowerBound)
+        let markerEnd = offset(of: span.tag.upperBound)
+        let contentStart = offset(of: span.range.lowerBound)
+        let contentEnd = offset(of: span.range.upperBound)
+        return OuterTextPageSpan(
+          index: index,
+          division: span.division,
+          markerRange: markerStart..<markerEnd,
+          contentRange: contentStart..<contentEnd,
+          facsimileURL: span.facsimileURL,
+          label: span.label,
+          inheritedAncestors: span.ancestors.map(\.rawName),
+          inheritedSpacePreserve: span.leadingPreserved,
+          inheritedLang: Self.inheritedLangValue(in: span.ancestors))
+      }
+    }
+
+    private static let cdataOpenBytes: [UInt8] = Array("<![CDATA[".utf8)
+    private static let cdataCloseBytes: [UInt8] = Array("]]>".utf8)
+    private static let commentOpenBytes: [UInt8] = Array("<!--".utf8)
+    private static let piOpenBytes: [UInt8] = Array("<?".utf8)
+
+    private static func isXMLWhitespaceByte(_ byte: UInt8) -> Bool {
+      byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+    }
+
+    private static func isXMLWhitespaceOnly<S: StringProtocol>(_ text: S) -> Bool {
+      text.utf8.allSatisfy(isXMLWhitespaceByte)
+    }
+
+    private static func trimmingXMLWhitespace<S: StringProtocol>(_ text: S) -> String
+    where S.UTF8View: BidirectionalCollection {
+      let utf8 = text.utf8
+      var start = utf8.startIndex
+      var stop = utf8.endIndex
+      while start < stop && isXMLWhitespaceByte(utf8[start]) {
+        utf8.formIndex(after: &start)
+      }
+      while stop > start {
+        let prev = utf8.index(before: stop)
+        if isXMLWhitespaceByte(utf8[prev]) {
+          stop = prev
+        } else {
+          break
+        }
+      }
+      return String(decoding: utf8[start..<stop], as: UTF8.self)
+    }
+
+    private static func trimmedXMLRange(_ range: Range<String.Index>, in source: String)
+      -> Range<String.Index>?
+    {
+      let utf8 = source.utf8
+      var start = range.lowerBound
+      var stop = range.upperBound
+      while start < stop && isXMLWhitespaceByte(utf8[start]) {
+        utf8.formIndex(after: &start)
+      }
+      while stop > start {
+        let prev = utf8.index(before: stop)
+        if isXMLWhitespaceByte(utf8[prev]) {
+          stop = prev
+        } else {
+          break
+        }
+      }
+      return start < stop ? start..<stop : nil
+    }
+
+    private static func afterFirstXMLNewlineIndex(in range: Range<String.Index>, of source: String)
+      -> String.Index?
+    {
+      let utf8 = source.utf8
+      var i = range.lowerBound
+      while i < range.upperBound {
+        let b = utf8[i]
+        if b == 0x0A {
+          return utf8.index(after: i)
+        }
+        if b == 0x0D {
+          let next = utf8.index(after: i)
+          if next < range.upperBound && utf8[next] == 0x0A {
+            return utf8.index(after: next)
+          }
+          return next
+        }
+        utf8.formIndex(after: &i)
+      }
+      return nil
+    }
+
+    private static func utf8HasPrefix(_ slice: Substring, _ prefix: [UInt8]) -> Bool {
+      let utf8 = slice.utf8
+      var i = utf8.startIndex
+      for byte in prefix {
+        guard i < utf8.endIndex, utf8[i] == byte else { return false }
+        utf8.formIndex(after: &i)
+      }
+      return true
+    }
+
+    private static func utf8HasSuffix(_ slice: Substring, _ suffix: [UInt8]) -> Bool {
+      let utf8 = slice.utf8
+      guard utf8.count >= suffix.count else { return false }
+      var i = utf8.index(utf8.endIndex, offsetBy: -suffix.count)
+      for byte in suffix {
+        if utf8[i] != byte { return false }
+        utf8.formIndex(after: &i)
+      }
+      return true
+    }
+
+    private static func isTriviaOrEmptyCDATA(_ token: Substring) -> Bool {
+      if utf8HasPrefix(token, commentOpenBytes) || utf8HasPrefix(token, piOpenBytes) {
+        return true
+      }
+      if utf8HasPrefix(token, cdataOpenBytes) && utf8HasSuffix(token, cdataCloseBytes) {
+        let utf8 = token.utf8
+        let start = utf8.index(utf8.startIndex, offsetBy: cdataOpenBytes.count)
+        let stop = utf8.index(utf8.endIndex, offsetBy: -cdataCloseBytes.count)
+        return utf8[start..<stop].allSatisfy(isXMLWhitespaceByte)
+      }
+      return false
+    }
+
+    private static func completePBMarker(
+      tagRanges: [Range<String.Index>],
+      at index: Int,
+      openInfo: (name: String, prefix: String?, rawName: String, isClosing: Bool, isSelfClosing: Bool),
+      in xml: Substring
+    ) -> (marker: Range<String.Index>, nextIndex: Int) {
+      let openRange = tagRanges[index]
+      if !openInfo.isSelfClosing, index + 1 < tagRanges.count {
+        let nextRange = tagRanges[index + 1]
+        if isXMLWhitespaceOnly(xml[openRange.upperBound..<nextRange.lowerBound]),
+          let closeInfo = TEIMarkup.tagInfo(of: xml[nextRange]),
+          closeInfo.isClosing, closeInfo.rawName == openInfo.rawName
+        {
+          return (openRange.lowerBound..<nextRange.upperBound, index + 2)
+        }
+      }
+      return (openRange, index + 1)
+    }
+
+    private static func inheritedLangValue(in ancestors: [TEIMarkup.Ancestor]) -> String? {
+      for ancestor in ancestors.reversed() {
+        if let raw = ancestor.language {
+          let trimmed = trimmingXMLWhitespace(raw)
+          return trimmed.isEmpty ? nil : trimmed
+        }
+      }
+      return nil
+    }
+
+    private static func inheritedSpaceValue(in ancestors: [TEIMarkup.Ancestor]) -> String? {
+      for ancestor in ancestors.reversed() {
+        if let space = ancestor.space {
+          if space == "preserve" || space == "default" { return space }
+        }
+      }
+      return nil
+    }
+
+    private static func canonicalBindings(of bindings: [String: String]) -> [(prefix: String, uri: String)] {
+      bindings.compactMap { prefix, uri -> (prefix: String, uri: String)? in
+        guard prefix != "xml" else { return nil }
+        return (prefix: prefix, uri: uri)
+      }
+      .sorted { lhs, rhs in
+        if lhs.prefix != rhs.prefix {
+          return lhs.prefix.utf8.lexicographicallyPrecedes(rhs.prefix.utf8)
+        }
+        return lhs.uri.utf8.lexicographicallyPrecedes(rhs.uri.utf8)
+      }
+    }
+
+    private static func renderedAncestorContext(of ancestors: [TEIMarkup.Ancestor]) -> [String] {
+      ancestors.map { ancestor in
+        var entry = "\(ancestor.rawName)|ns=\(ancestor.namespaceURI ?? "")|tei=\(ancestor.isTEI ? "1" : "0")"
+        if let language = ancestor.language { entry += "|lang=\(language)" }
+        if let space = ancestor.space { entry += "|space=\(space)" }
+        if let type = ancestor.type { entry += "|type=\(type)" }
+        return entry
+      }
     }
 
     /// Where each page's own content stands in the whole document, in the
@@ -2572,10 +2967,13 @@ public enum TEIRenderer {
 
     private struct PageSpan {
       let tag: Range<String.Index>
+      let rawLabel: String
       let label: String
       let facsimileURL: String
+      let division: String
       let range: Range<String.Index>
       let ancestors: [TEIMarkup.Ancestor]
+      let namespaceBindings: [(prefix: String, uri: String)]
       let leadingPreserved: Bool
       let trailingPreserved: Bool
     }
@@ -2587,31 +2985,88 @@ public enum TEIRenderer {
       var foundText = false
       struct RawBreak {
         let tag: Range<String.Index>
+        let rawLabel: String
         let label: String
         let facsimileURL: String
+        let division: String
         let ancestors: [TEIMarkup.Ancestor]
+        let namespaceBindings: [(prefix: String, uri: String)]
         let leadingPreserved: Bool
         var trailingPreserved = false
       }
       var breaks: [RawBreak] = []
-      for range in TEIMarkup.tagRanges(in: xml) {
+      var lastBreakFrameCount = 0
+      var trailingStart: String.Index?
+      var trailingPreservedState: Bool?
+      var prevTagEnd: String.Index?
+
+      let tags = TEIMarkup.tagRanges(in: xml)
+      var tagCursor = 0
+      while tagCursor < tags.count {
+        let range = tags[tagCursor]
         let token = xml[range]
-        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        if foundText && trailingStart != nil {
+          if let prev = prevTagEnd, !isXMLWhitespaceOnly(xml[prev..<range.lowerBound]) {
+            trailingStart = nil
+            trailingPreservedState = nil
+          } else if isTriviaOrEmptyCDATA(token) {
+            prevTagEnd = range.upperBound
+            tagCursor += 1
+            continue
+          }
+        }
+        guard let info = TEIMarkup.tagInfo(of: token) else {
+          if foundText && trailingStart != nil {
+            if !isTriviaOrEmptyCDATA(token) {
+              trailingStart = nil
+              trailingPreservedState = nil
+            }
+            prevTagEnd = range.upperBound
+          }
+          tagCursor += 1
+          continue
+        }
         if info.isClosing {
-          if foundText && info.name == "text" && ns.isTEI(prefix: info.prefix) {
+          let isTEI = ns.isTEI(prefix: info.prefix)
+          if foundText && info.name == "text" && isTEI {
             let preservedBeforeClose = ns.isPreservingSpace
             ns.pop(rawName: info.rawName, localName: info.name)
             textDepth -= 1
             if textDepth == 0 {
               textContentEnd = range.lowerBound
               if !breaks.isEmpty {
-                breaks[breaks.count - 1].trailingPreserved = preservedBeforeClose
+                if let start = trailingStart, let preserved = trailingPreservedState {
+                  breaks[breaks.count - 1].trailingPreserved = preserved
+                  _ = start
+                } else {
+                  breaks[breaks.count - 1].trailingPreserved = preservedBeforeClose
+                }
               }
               break
             }
+            prevTagEnd = range.upperBound
+            tagCursor += 1
             continue
           }
+          if foundText && !breaks.isEmpty {
+            if isTEI && documentContainers.contains(info.name) {
+              if let matchIdx = ns.frames.lastIndex(where: { $0.rawName == info.rawName }),
+                matchIdx < lastBreakFrameCount
+              {
+                if trailingStart == nil {
+                  trailingStart = range.lowerBound
+                  trailingPreservedState = ns.isPreservingSpace
+                }
+                lastBreakFrameCount = matchIdx
+              }
+            } else if trailingStart != nil {
+              trailingStart = nil
+              trailingPreservedState = nil
+            }
+          }
           ns.pop(rawName: info.rawName, localName: info.name)
+          prevTagEnd = range.upperBound
+          tagCursor += 1
           continue
         }
         let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
@@ -2622,12 +3077,14 @@ public enum TEIRenderer {
             if info.isSelfClosing { return [] }
             foundText = true
             textDepth = 1
+            prevTagEnd = range.upperBound
           }
           if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
             ns.push(
               rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
               parsedAttributes: parsedAttrs)
           }
+          tagCursor += 1
           continue
         }
         if info.name == "text" && isTEI && !info.isSelfClosing {
@@ -2636,28 +3093,54 @@ public enum TEIRenderer {
         if info.name == "pb" && isTEI {
           let attrs = parsedAttrs ?? TEIMarkup.attributes(in: token)
           let facs = attrs["facs"] ?? ""
+          let (markerRange, nextIdx) = completePBMarker(
+            tagRanges: tags, at: tagCursor, openInfo: info, in: xml[...])
           if !facs.isEmpty {
             if !breaks.isEmpty {
               breaks[breaks.count - 1].trailingPreserved = ns.isPreservingSpace
             }
+            let rawLabel = attrs["n"] ?? ""
+            let division = ns.frames.last(where: {
+              $0.isTEI && ($0.localName == "front" || $0.localName == "body" || $0.localName == "back")
+            })?.localName ?? "body"
             breaks.append(
               RawBreak(
-                tag: range, label: expandedLeafLabel(attrs["n"] ?? ""), facsimileURL: facs,
-                ancestors: ns.ancestors, leadingPreserved: ns.isPreservingSpace))
+                tag: markerRange,
+                rawLabel: rawLabel,
+                label: expandedLeafLabel(rawLabel),
+                facsimileURL: facs,
+                division: division,
+                ancestors: ns.ancestors,
+                namespaceBindings: canonicalBindings(of: ns.activeBindings),
+                leadingPreserved: ns.isPreservingSpace))
+            lastBreakFrameCount = ns.frames.count
+            trailingStart = nil
+            trailingPreservedState = nil
+          } else if trailingStart != nil {
+            trailingStart = nil
+            trailingPreservedState = nil
           }
+          prevTagEnd = markerRange.upperBound
+          tagCursor = nextIdx
           continue
+        }
+        if trailingStart != nil && !(isTEI && documentContainers.contains(info.name)) {
+          trailingStart = nil
+          trailingPreservedState = nil
         }
         if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
           ns.push(
             rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
             parsedAttributes: parsedAttrs)
         }
+        prevTagEnd = range.upperBound
+        tagCursor += 1
       }
       guard foundText, !breaks.isEmpty else { return [] }
       if textContentEnd == nil {
-        breaks[breaks.count - 1].trailingPreserved = ns.isPreservingSpace
+        breaks[breaks.count - 1].trailingPreserved = trailingPreservedState ?? ns.isPreservingSpace
       }
-      let endOfText = textContentEnd ?? xml.endIndex
+      let endOfText = trailingStart ?? textContentEnd ?? xml.endIndex
       return breaks.indices.map { index in
         let item = breaks[index]
         let start = item.tag.upperBound
@@ -2665,12 +3148,12 @@ public enum TEIRenderer {
         if index + 1 < breaks.count {
           range = start..<breaks[index + 1].tag.lowerBound
         } else {
-          let kept = withoutTrailingStructure(String(xml[start..<endOfText]))
-          range = start..<xml.utf8.index(start, offsetBy: kept.utf8.count)
+          range = start..<endOfText
         }
         return PageSpan(
-          tag: item.tag, label: item.label, facsimileURL: item.facsimileURL, range: range,
-          ancestors: item.ancestors, leadingPreserved: item.leadingPreserved,
+          tag: item.tag, rawLabel: item.rawLabel, label: item.label, facsimileURL: item.facsimileURL,
+          division: item.division, range: range, ancestors: item.ancestors,
+          namespaceBindings: item.namespaceBindings, leadingPreserved: item.leadingPreserved,
           trailingPreserved: item.trailingPreserved)
       }
     }
@@ -2692,24 +3175,23 @@ public enum TEIRenderer {
       let range = ranges[index]
       let markup = XMLFormatter.formatted(markup)
       var out = xml
-      if let first = xml[range].firstIndex(where: { !$0.isWhitespace }),
-        let last = xml[range].lastIndex(where: { !$0.isWhitespace })
-      {
-        out.replaceSubrange(first...last, with: markup)
+      if let trimmed = trimmedXMLRange(range, in: xml) {
+        out.replaceSubrange(trimmed, with: markup)
       } else {
-        let at = xml[range].firstIndex(where: \.isNewline).map { xml.index(after: $0) } ?? range.lowerBound
+        let at = afterFirstXMLNewlineIndex(in: range, of: xml) ?? range.lowerBound
         out.insert(contentsOf: markup, at: at)
       }
       return out
     }
 
     /// The side's own page break opening a page's markup—a `<pb>` (or
-    /// TEI-qualified `<tei:pb>`) with no `facs`, which the explication prompt
-    /// has every side open with—and the markup after it; no tag where it opens
-    /// with none.
+    /// TEI-qualified `<tei:pb>`, including paired empty `<pb></pb>`) with no
+    /// `facs`, which the explication prompt has every side open with—and the
+    /// markup after it; no tag where it opens with none.
     public static func openingSideBreak(of markup: String) -> (tag: String?, rest: String) {
-      let trimmed = markup.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard trimmed.hasPrefix("<"), !trimmed.hasPrefix("</"), !trimmed.hasPrefix("<!"), !trimmed.hasPrefix("<?")
+      let trimmed = trimmingXMLWhitespace(markup)
+      guard trimmed.utf8.first == 0x3C, !utf8HasPrefix(trimmed[...], Array("</".utf8)),
+        !utf8HasPrefix(trimmed[...], Array("<!".utf8)), !utf8HasPrefix(trimmed[...], piOpenBytes)
       else { return (nil, trimmed) }
       guard let close = TEIMarkup.tagCloseIndex(in: trimmed, from: trimmed.startIndex) else { return (nil, trimmed) }
       let openEnd = trimmed.index(after: close)
@@ -2723,7 +3205,26 @@ public enum TEIRenderer {
         return (nil, trimmed)
       }
       guard (attrs["facs"] ?? "").isEmpty else { return (nil, trimmed) }
-      return (String(openSlice), String(trimmed[openEnd...]).trimmingCharacters(in: .whitespacesAndNewlines))
+      var markerEnd = openEnd
+      if !info.isSelfClosing {
+        let utf8 = trimmed.utf8
+        var afterWS = openEnd
+        while afterWS < utf8.endIndex && isXMLWhitespaceByte(utf8[afterWS]) {
+          utf8.formIndex(after: &afterWS)
+        }
+        if afterWS < utf8.endIndex && utf8[afterWS] == 0x3C,
+          let closeEnd = TEIMarkup.tagCloseIndex(in: trimmed, from: afterWS)
+        {
+          let afterClose = trimmed.index(after: closeEnd)
+          let closeSlice = trimmed[afterWS..<afterClose]
+          if let closeInfo = TEIMarkup.tagInfo(of: closeSlice),
+            closeInfo.isClosing, closeInfo.rawName == info.rawName
+          {
+            markerEnd = afterClose
+          }
+        }
+      }
+      return (String(trimmed[trimmed.startIndex..<markerEnd]), trimmingXMLWhitespace(trimmed[markerEnd...]))
     }
 
     /// `xml` with page `index` holding `markup`, as `replacingPage` lays it,
@@ -2764,17 +3265,25 @@ public enum TEIRenderer {
           if let valueRange = TEIMarkup.attributeValueRanges(named: "facs", in: frame).last {
             let quote = frame[frame.index(before: valueRange.lowerBound)]
             let facsAttr = " facs=\(quote)\(frame[valueRange])\(quote)"
-            folded = TEIMarkup.strippingAttribute("facs", from: folded)
-            var insertAt = folded.endIndex
-            if folded.hasSuffix("/>") {
-              insertAt = folded.index(insertAt, offsetBy: -2)
-            } else if folded.hasSuffix(">") {
-              insertAt = folded.index(before: insertAt)
+            if let openClose = TEIMarkup.tagCloseIndex(in: folded, from: folded.startIndex) {
+              let openEnd = folded.index(after: openClose)
+              var updatedOpen = TEIMarkup.strippingAttribute(
+                "facs", from: String(folded[folded.startIndex..<openEnd]))
+              let restPart = String(folded[openEnd...])
+              var insertAt = updatedOpen.endIndex
+              if updatedOpen.hasSuffix("/>") {
+                insertAt = updatedOpen.index(insertAt, offsetBy: -2)
+              } else if updatedOpen.hasSuffix(">") {
+                insertAt = updatedOpen.index(before: insertAt)
+              }
+              while insertAt > updatedOpen.startIndex,
+                isXMLWhitespaceByte(updatedOpen.utf8[updatedOpen.utf8.index(before: insertAt)])
+              {
+                insertAt = updatedOpen.index(before: insertAt)
+              }
+              updatedOpen.insert(contentsOf: facsAttr, at: insertAt)
+              folded = updatedOpen + restPart
             }
-            while insertAt > folded.startIndex, folded[folded.index(before: insertAt)].isWhitespace {
-              insertAt = folded.index(before: insertAt)
-            }
-            folded.insert(contentsOf: facsAttr, at: insertAt)
           }
           out += folded
         } else {
@@ -2787,14 +3296,12 @@ public enum TEIRenderer {
         // Its content between the white space at its edges replaced, or, on
         // a page with none, set on the line after its page break
         // (`replacingPage`).
-        if let first = xml[range].firstIndex(where: { !$0.isWhitespace }),
-          let last = xml[range].lastIndex(where: { !$0.isWhitespace })
-        {
-          out += xml[range.lowerBound..<first]
+        if let trimmed = trimmedXMLRange(range, in: xml) {
+          out += xml[range.lowerBound..<trimmed.lowerBound]
           out += content
-          cursor = xml.index(after: last)
+          cursor = trimmed.upperBound
         } else {
-          let at = xml[range].firstIndex(where: \.isNewline).map { xml.index(after: $0) } ?? range.lowerBound
+          let at = afterFirstXMLNewlineIndex(in: range, of: xml) ?? range.lowerBound
           out += xml[range.lowerBound..<at]
           out += content
           cursor = at
@@ -2809,33 +3316,42 @@ public enum TEIRenderer {
     /// (`XMLFormatter.formatted`, user 2026-11-05), every byte outside the
     /// pages as it was: the header, recorded byte for byte, the facsimile,
     /// the document's own structure. Given `since`, only the pages whose
-    /// content differs, byte for byte, from the same image's page there: a
-    /// writer formats what it wrote, never a page it left as it stood. A
-    /// document whose breaks name no image (a calibrated frame's own TEI,
+    /// content differs, byte for byte, from the same image's page occurrence
+    /// there: a writer formats what it wrote, never a page it left as it stood.
+    /// A document whose breaks name no image (a calibrated frame's own TEI,
     /// `<pb n="1"/>`) is one page: its body's content.
     public static func formattingPages(in xml: String, since: String? = nil) -> String {
-      let ranges = pageRanges(in: xml)
-      guard !ranges.isEmpty else {
-        if let since, Array(since.utf8) == Array(xml.utf8) { return xml }
+      if let since, since.utf8.elementsEqual(xml.utf8) { return xml }
+      let spans = pageSpans(in: xml)
+      guard !spans.isEmpty else {
         guard let body = TEIMarkup.elementContentRange(named: "body", in: xml, teiOnly: true),
           !body.isSelfClosing, body.range.lowerBound <= body.range.upperBound
         else { return xml }
         return formatting(xml, in: [body.range])
       }
-      var standing: [String: [UInt8]] = [:]
-      if let since {
-        for (frame, range) in zip(pageFrames(in: since), pageRanges(in: since)) {
-          let service = serviceID(ofFacsimile: frame)
-          if standing[service] == nil {
-            standing[service] = Array(since[range].trimmingCharacters(in: .whitespacesAndNewlines).utf8)
-          }
-        }
+      guard let since else {
+        return formatting(xml, in: spans.map(\.range))
       }
-      let frames = pageFrames(in: xml)
-      let changed = zip(frames, ranges).compactMap { frame, range -> Range<String.Index>? in
-        guard since != nil else { return range }
-        let now = Array(xml[range].trimmingCharacters(in: .whitespacesAndNewlines).utf8)
-        return standing[serviceID(ofFacsimile: frame)] == now ? nil : range
+      struct ServiceOccurrence: Hashable {
+        let service: String
+        let occurrence: Int
+      }
+      var standingCounts: [String: Int] = [:]
+      var standing: [ServiceOccurrence: [UInt8]] = [:]
+      for span in pageSpans(in: since) {
+        let service = serviceID(ofFacsimile: span.facsimileURL)
+        let occurrence = standingCounts[service, default: 0]
+        standingCounts[service] = occurrence + 1
+        standing[ServiceOccurrence(service: service, occurrence: occurrence)] = Array(
+          trimmingXMLWhitespace(since[span.range]).utf8)
+      }
+      var currentCounts: [String: Int] = [:]
+      let changed = spans.compactMap { span -> Range<String.Index>? in
+        let service = serviceID(ofFacsimile: span.facsimileURL)
+        let occurrence = currentCounts[service, default: 0]
+        currentCounts[service] = occurrence + 1
+        let now = Array(trimmingXMLWhitespace(xml[span.range]).utf8)
+        return standing[ServiceOccurrence(service: service, occurrence: occurrence)] == now ? nil : span.range
       }
       return formatting(xml, in: changed)
     }
@@ -2847,12 +3363,11 @@ public enum TEIRenderer {
       var cursor = xml.startIndex
       for range in ranges {
         guard cursor <= range.lowerBound,
-          let first = xml[range].firstIndex(where: { !$0.isWhitespace }),
-          let last = xml[range].lastIndex(where: { !$0.isWhitespace })
+          let trimmed = trimmedXMLRange(range, in: xml)
         else { continue }
-        out += xml[cursor..<first]
-        out += XMLFormatter.formatted(String(xml[first...last]))
-        cursor = xml.index(after: last)
+        out += xml[cursor..<trimmed.lowerBound]
+        out += XMLFormatter.formatted(String(xml[trimmed]))
+        cursor = trimmed.upperBound
       }
       out += xml[cursor...]
       return out
@@ -2881,29 +3396,32 @@ public enum TEIRenderer {
     static let documentContainers: Set<String> = ["TEI", "text", "front", "body", "back", "group"]
 
     /// `markup` without the run of bare document-container tags (`</front>`,
-    /// `<body>`, `</body>`, `</text>`) at its end, and the white space
-    /// between them; empty when it held nothing else.
+    /// `<body>`, `</body>`, `</text>`) and their trailing comments, processing
+    /// instructions, and XML whitespace at its end; empty when it held nothing else.
     public static func withoutTrailingStructure(_ markup: String) -> String {
-      var text = Substring(markup)
-      while true {
-        let trimmed = text.drop(while: { _ in false })
-        var end = trimmed.endIndex
-        while end > trimmed.startIndex, trimmed[trimmed.index(before: end)].isWhitespace { end = trimmed.index(before: end) }
-        guard end > trimmed.startIndex, trimmed[trimmed.index(before: end)] == ">",
-          !trimmed[..<end].hasSuffix("-->"),
-          !trimmed[..<end].hasSuffix("]]>"),
-          !trimmed[..<end].hasSuffix("?>"),
-          let open = trimmed[..<end].lastIndex(of: "<")
-        else { return String(text) }
-        let tag = trimmed[open..<end]
-        guard !tag.hasSuffix("/>"), !tag.hasPrefix("<!"), !tag.hasPrefix("<?"),
-          !tag.dropLast().contains(">")
-        else { return String(text) }
-        let rawName = tag.dropFirst(tag.hasPrefix("</") ? 2 : 1).prefix { !$0.isWhitespace && $0 != ">" }
-        let localName = rawName.split(separator: ":").last ?? rawName
-        guard documentContainers.contains(String(localName)) else { return String(text) }
-        text = trimmed[..<open]
+      let tokens = TEIMarkup.tokenRanges(in: markup, includeText: true)
+      guard !tokens.isEmpty else { return markup }
+      var cut = markup.endIndex
+      var idx = tokens.count - 1
+      while idx >= 0 {
+        let range = tokens[idx]
+        let token = markup[range]
+        if isXMLWhitespaceOnly(token) || isTriviaOrEmptyCDATA(token) {
+          idx -= 1
+          continue
+        }
+        guard let info = TEIMarkup.tagInfo(of: token), !info.isSelfClosing,
+          documentContainers.contains(info.name)
+        else {
+          break
+        }
+        cut = range.lowerBound
+        idx -= 1
       }
+      if cut == markup.endIndex {
+        return markup
+      }
+      return String(markup[..<cut])
     }
 
     /// Meaningful non-text elements whose presence indicates transcribed page
@@ -2922,13 +3440,15 @@ public enum TEIRenderer {
       var ns = TEIMarkup.NamespaceStack()
       for range in TEIMarkup.tokenRanges(in: markup, includeText: true) {
         let token = markup[range]
-        if token.hasPrefix("<!--") || token.hasPrefix("<?") { continue }
-        if token.hasPrefix("<![CDATA["), token.hasSuffix("]]>") {
-          let inner = token.dropFirst(9).dropLast(3)
-          if inner.contains(where: { !$0.isWhitespace }) { return true }
+        if utf8HasPrefix(token, commentOpenBytes) || utf8HasPrefix(token, piOpenBytes) { continue }
+        if utf8HasPrefix(token, cdataOpenBytes) && utf8HasSuffix(token, cdataCloseBytes) {
+          let utf8 = token.utf8
+          let start = utf8.index(utf8.startIndex, offsetBy: cdataOpenBytes.count)
+          let stop = utf8.index(utf8.endIndex, offsetBy: -cdataCloseBytes.count)
+          if utf8[start..<stop].contains(where: { !isXMLWhitespaceByte($0) }) { return true }
           continue
         }
-        if token.hasPrefix("<"), token.hasSuffix(">") {
+        if token.utf8.first == 0x3C && token.utf8.last == 0x3E {
           guard let info = TEIMarkup.tagInfo(of: token) else { continue }
           if info.isClosing {
             ns.pop(rawName: info.rawName, localName: info.name)
@@ -2950,7 +3470,7 @@ public enum TEIRenderer {
           }
           continue
         }
-        if token.contains(where: { !$0.isWhitespace }) { return true }
+        if !isXMLWhitespaceOnly(token) { return true }
       }
       return false
     }
@@ -2968,11 +3488,18 @@ public enum TEIRenderer {
     ) -> [(tag: Range<String.Index>, label: String, facsimileURL: String)] {
       var ns = initialNamespaces
       var breaks: [(tag: Range<String.Index>, label: String, facsimileURL: String)] = []
-      for range in TEIMarkup.tagRanges(in: body) {
+      let tags = TEIMarkup.tagRanges(in: body)
+      var tagCursor = 0
+      while tagCursor < tags.count {
+        let range = tags[tagCursor]
         let token = body[range]
-        guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+        guard let info = TEIMarkup.tagInfo(of: token) else {
+          tagCursor += 1
+          continue
+        }
         if info.isClosing {
           ns.pop(rawName: info.rawName, localName: info.name)
+          tagCursor += 1
           continue
         }
         let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
@@ -2981,9 +3508,12 @@ public enum TEIRenderer {
         if info.name == "pb" && isTEI {
           let attrs = parsedAttrs ?? TEIMarkup.attributes(in: token)
           let facs = attrs["facs"] ?? ""
+          let (markerRange, nextIdx) = completePBMarker(
+            tagRanges: tags, at: tagCursor, openInfo: info, in: body)
           if !facs.isEmpty {
-            breaks.append((range, expandedLeafLabel(attrs["n"] ?? ""), facs))
+            breaks.append((markerRange, expandedLeafLabel(attrs["n"] ?? ""), facs))
           }
+          tagCursor = nextIdx
           continue
         }
         if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
@@ -2991,6 +3521,7 @@ public enum TEIRenderer {
             rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
             parsedAttributes: parsedAttrs)
         }
+        tagCursor += 1
       }
       return breaks
     }

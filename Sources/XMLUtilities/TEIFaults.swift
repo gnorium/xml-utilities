@@ -136,19 +136,40 @@
         faults.append(.init(kind: .sidesUnmarked, detail: page.label))
       }
       // A reading that is one short word and nothing else is a statement about
-      // the page rather than a transcription of it. The threshold is what makes
-      // this general: no list of words to keep in step with a prompt.
-      // Faults concern what was transcribed, before the viewer's supplied
-      // lines, highlights or rendition. Project that text just once.
+      // the page rather than a transcription of it. Require precisely one
+      // qualifying projected body reading token and no additional reading lines
+      // (`F71`). Faults concern what was transcribed, before the viewer's
+      // supplied lines, highlights or rendition.
       let transcript = lines(in: markup)
       let reading = textWeight(of: transcript)
-      let readingLines = transcript.filter { line in
-        if case .text = line.kind { return true }
-        return false
+      var readingLines: [TEILine] = []
+      var hasOtherReadingLine = false
+      for line in transcript {
+        switch line.kind {
+        case .text:
+          readingLines.append(line)
+        case .heading, .speaker, .stage, .table, .note:
+          hasOtherReadingLine = true
+        case .mark, .forme, .gap, .figure, .documentBoundary, .space, .rule:
+          break
+        }
       }
-      if reading > 0, reading <= 12, !readingLines.isEmpty, readingLines.count <= 2 {
-        faults.append(
-          .init(kind: .literalBlank, detail: readingLines.map(\.text).joined(separator: " ")))
+      if reading > 0, reading <= 12, readingLines.count == 1, !hasOtherReadingLine {
+        let qualifyingTokens = TEIProjection.of(markup: markup).units.filter { unit in
+          guard unit.stream == .body, unit.element != "pc", !unit.surface.isEmpty else { return false }
+          return unit.surface.unicodeScalars.contains { scalar in
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+              .decimalNumber, .letterNumber, .otherNumber:
+              return true
+            default:
+              return false
+            }
+          }
+        }
+        if qualifyingTokens.count == 1, qualifyingTokens[0].surface.count <= 12 {
+          faults.append(.init(kind: .literalBlank, detail: readingLines[0].text))
+        }
       }
       if let prose = descriptiveProse(in: markup, tags: tags) {
         faults.append(.init(kind: .description, detail: prose))
@@ -413,16 +434,16 @@
     }
 
     /// Stack-based tag balance: tracks ordered leading unmatched closes,
-    /// trailing unclosed opens, and crossed or stray internal closing tags
-    /// while skipping self-closing and void TEI elements (including `<gap></gap>`).
+    /// trailing unclosed opens, and crossed or stray internal closing tags.
+    /// Every non-self-closing opening tag (including `<lb>` or `<gap>`) must
+    /// have a matching closing tag (`F70`); self-closing tags and paired empty
+    /// elements such as `<gap></gap>` remain balanced.
     static func tagBalance(of markup: String, tags: [Range<String.Index>]? = nil) -> TagBalance {
-      let voids: Set<String> = ["pb", "lb", "gap", "cb", "space", "milestone", "graphic"]
       var openStack: [String] = []
       var unmatchedCloses: [String] = []
       var crossedTags: [String] = []
       for range in tags ?? TEIMarkup.tagRanges(in: markup) {
         guard let info = TEIMarkup.tagInfo(of: markup[range]), !info.isSelfClosing else { continue }
-        if voids.contains(info.name) { continue }
         let name = info.rawName
         if !info.isClosing {
           openStack.append(name)

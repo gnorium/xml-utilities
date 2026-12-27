@@ -102,6 +102,319 @@
       return found
     }
 
+    /// Reusable single-pass document index answering bulk sibling encoding
+    /// queries in O(log E + depth + subtree) without per-word document scans
+    /// or full-document intermediate arrays (`F79`).
+    private struct DocumentIndex {
+      let all: [ElementEntry]
+      let subtreeEnds: [Int]
+      let owningChoiceIDs: [Int?]
+      let isTEIChoice: [Bool]
+      let isBlock: [Bool]
+      let isCaption: [Bool]
+      let tokenIndicesByRange: [Range<Int>: [Int]]
+      let projectedStarts: [(start: Int, index: Int)]
+      let spanEntries: [(range: Range<Int>, index: Int)]
+      let maxUpperTree: [Int]
+      let treeSize: Int
+
+      init?(root: TEIMarkup.Element) {
+        guard !root.exceededNestingLimit else { return nil }
+        let teiTokens: Set<String> = ["w", "m", "pc"]
+        let mathTokens: Set<String> = ["mi", "mn", "mo", "ms", "mtext"]
+        var all: [ElementEntry] = []
+        var subtreeEnds: [Int] = []
+        var owningChoiceIDs: [Int?] = []
+        var isTEIChoice: [Bool] = []
+        var isBlock: [Bool] = []
+        var isCaption: [Bool] = []
+        var hasTokenAncestor: [Bool] = []
+        var tokenIndicesByRange: [Range<Int>: [Int]] = [:]
+        var projectedStarts: [(start: Int, index: Int)] = []
+        var spanEntries: [(range: Range<Int>, index: Int)] = []
+
+        var spans: [ObjectIdentifier: Range<Int>] = [:]
+        TEIProjection.measureElementSpans(root, into: &spans)
+
+        struct Frame {
+          let element: TEIMarkup.Element
+          let parentIndex: Int?
+          let parentChoiceID: Int?
+          let inheritedTokenAncestor: Bool
+          let depth: Int
+          let exitIndex: Int?
+        }
+        var stack: [Frame] = []
+        for child in root.elements.reversed() {
+          stack.append(
+            Frame(
+              element: child, parentIndex: nil, parentChoiceID: nil,
+              inheritedTokenAncestor: false, depth: 1, exitIndex: nil))
+        }
+        while let frame = stack.popLast() {
+          if let exitIndex = frame.exitIndex {
+            subtreeEnds[exitIndex] = all.count
+            continue
+          }
+          let el = frame.element
+          guard !el.exceededNestingLimit, frame.depth <= TEIMarkup.maxNestingDepth else { return nil }
+          let childParent: Int?
+          let childChoiceID: Int?
+          let childHasTokenAncestor: Bool
+          if el.isSynthetic {
+            childParent = frame.parentIndex
+            childChoiceID = frame.parentChoiceID
+            childHasTokenAncestor = frame.inheritedTokenAncestor
+          } else {
+            let index = all.count
+            all.append(ElementEntry(element: el, parentIndex: frame.parentIndex))
+            subtreeEnds.append(index + 1)
+            let isChoice = el.isTEI && el.name == "choice"
+            let choiceID = isChoice ? index : frame.parentChoiceID
+            owningChoiceIDs.append(choiceID)
+            isTEIChoice.append(isChoice)
+            let parentEl = frame.parentIndex.map { all[$0].element }
+            isCaption.append(el.isTEI && el.name == "head" && parentEl?.isTEI == true && parentEl?.name == "figure")
+            isBlock.append(el.isTEI && TEIRenderer.blocks.contains(el.name))
+            hasTokenAncestor.append(frame.inheritedTokenAncestor)
+            let isToken =
+              (el.isTEI && teiTokens.contains(el.name)) || (el.isMathML && mathTokens.contains(el.name))
+            if let span = spans[ObjectIdentifier(el)] {
+              spanEntries.append((span, index))
+              if isToken && !frame.inheritedTokenAncestor {
+                tokenIndicesByRange[span, default: []].append(index)
+              }
+            } else if let start = el.projectedStart {
+              projectedStarts.append((start, index))
+            }
+            stack.append(
+              Frame(
+                element: el, parentIndex: frame.parentIndex, parentChoiceID: frame.parentChoiceID,
+                inheritedTokenAncestor: frame.inheritedTokenAncestor, depth: frame.depth, exitIndex: index))
+            childParent = index
+            childChoiceID = choiceID
+            childHasTokenAncestor = frame.inheritedTokenAncestor || isToken
+          }
+          for child in el.elements.reversed() {
+            stack.append(
+              Frame(
+                element: child, parentIndex: childParent, parentChoiceID: childChoiceID,
+                inheritedTokenAncestor: childHasTokenAncestor, depth: frame.depth + 1, exitIndex: nil))
+          }
+        }
+
+        spanEntries.sort {
+          if $0.range.lowerBound != $1.range.lowerBound {
+            return $0.range.lowerBound < $1.range.lowerBound
+          }
+          if $0.range.upperBound != $1.range.upperBound {
+            return $0.range.upperBound > $1.range.upperBound
+          }
+          return $0.index < $1.index
+        }
+        projectedStarts.sort {
+          if $0.start != $1.start { return $0.start < $1.start }
+          return $0.index < $1.index
+        }
+
+        // Segment tree over `spanEntries` for worst-case O(k log E) enclosing-interval queries.
+        var size = 1
+        while size < spanEntries.count { size <<= 1 }
+        var tree = Array(repeating: Int.min, count: max(size << 1, 2))
+        for i in spanEntries.indices {
+          tree[size + i] = spanEntries[i].range.upperBound
+        }
+        if size > 1 {
+          for node in stride(from: size - 1, through: 1, by: -1) {
+            tree[node] = max(tree[node << 1], tree[(node << 1) | 1])
+          }
+        }
+
+        self.all = all
+        self.subtreeEnds = subtreeEnds
+        self.owningChoiceIDs = owningChoiceIDs
+        self.isTEIChoice = isTEIChoice
+        self.isBlock = isBlock
+        self.isCaption = isCaption
+        self.tokenIndicesByRange = tokenIndicesByRange
+        self.projectedStarts = projectedStarts
+        self.spanEntries = spanEntries
+        self.maxUpperTree = tree
+        self.treeSize = size
+      }
+
+      func enclosingIndices(for whole: Range<Int>) -> [Int] {
+        guard !spanEntries.isEmpty else { return [] }
+        // First entry with `range.lowerBound > whole.lowerBound`.
+        var lo = 0
+        var hi = spanEntries.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if spanEntries[mid].range.lowerBound <= whole.lowerBound {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        guard lo > 0 else { return [] }
+        var result: [Int] = []
+        var stack: [(node: Int, segL: Int, segR: Int)] = [(1, 0, treeSize)]
+        while let (node, segL, segR) = stack.popLast() {
+          if segL >= lo || maxUpperTree[node] < whole.upperBound { continue }
+          if segR - segL == 1 {
+            let entry = spanEntries[segL]
+            if entry.range.upperBound >= whole.upperBound {
+              result.append(entry.index)
+            }
+            continue
+          }
+          let mid = segL + ((segR - segL) >> 1)
+          if mid < lo && maxUpperTree[(node << 1) | 1] >= whole.upperBound {
+            stack.append(((node << 1) | 1, mid, segR))
+          }
+          if maxUpperTree[node << 1] >= whole.upperBound {
+            stack.append((node << 1, segL, mid))
+          }
+        }
+        return result
+      }
+
+      func containedIndices(within whole: Range<Int>) -> [Int] {
+        guard !spanEntries.isEmpty else { return [] }
+        var lo = 0
+        var hi = spanEntries.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if spanEntries[mid].range.lowerBound < whole.lowerBound {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        var result: [Int] = []
+        var i = lo
+        while i < spanEntries.count && spanEntries[i].range.lowerBound < whole.upperBound {
+          if spanEntries[i].range.upperBound <= whole.upperBound {
+            result.append(spanEntries[i].index)
+          }
+          i += 1
+        }
+        return result
+      }
+
+      func projectedStartIndices(strictlyInside whole: Range<Int>) -> [Int] {
+        guard !projectedStarts.isEmpty else { return [] }
+        var lo = 0
+        var hi = projectedStarts.count
+        while lo < hi {
+          let mid = lo + (hi - lo) / 2
+          if projectedStarts[mid].start <= whole.lowerBound {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        var result: [Int] = []
+        var i = lo
+        while i < projectedStarts.count && projectedStarts[i].start < whole.upperBound {
+          result.append(projectedStarts[i].index)
+          i += 1
+        }
+        return result
+      }
+
+      func encodings(of unit: TEIProjection.Unit) -> [TEIEncoding] {
+        var relByIndex: [Int: TEIEncoding.Relation] = [:]
+        var ownIndices: [Int] = []
+        for r in unit.ranges {
+          if let matches = tokenIndicesByRange[r] {
+            for idx in matches where relByIndex[idx] == nil {
+              relByIndex[idx] = .own
+              ownIndices.append(idx)
+            }
+          }
+        }
+        for idx in ownIndices {
+          var cursor = all[idx].parentIndex
+          while let parent = cursor, relByIndex[parent] == nil {
+            relByIndex[parent] = .around
+            cursor = all[parent].parentIndex
+          }
+          for desc in (idx + 1)..<subtreeEnds[idx] where relByIndex[desc] == nil {
+            relByIndex[desc] = .within
+          }
+        }
+        let whole = unit.range
+        for idx in enclosingIndices(for: whole) where relByIndex[idx] == nil {
+          relByIndex[idx] = .around
+        }
+        if ownIndices.isEmpty {
+          var extraWithin: [Int] = []
+          for idx in containedIndices(within: whole) where relByIndex[idx] == nil {
+            relByIndex[idx] = .within
+            extraWithin.append(idx)
+          }
+          for idx in projectedStartIndices(strictlyInside: whole) where relByIndex[idx] == nil {
+            relByIndex[idx] = .within
+            extraWithin.append(idx)
+          }
+          for idx in extraWithin {
+            for desc in (idx + 1)..<subtreeEnds[idx] where relByIndex[desc] == nil {
+              relByIndex[desc] = .within
+            }
+          }
+        }
+        return materialize(relByIndex)
+      }
+
+      func encodings(ofElement index: Int) -> [TEIEncoding]? {
+        guard index >= 0, index < all.count else { return nil }
+        var relByIndex: [Int: TEIEncoding.Relation] = [:]
+        relByIndex[index] = .own
+        var cursor = all[index].parentIndex
+        while let parent = cursor {
+          relByIndex[parent] = .around
+          cursor = all[parent].parentIndex
+        }
+        for desc in (index + 1)..<subtreeEnds[index] {
+          relByIndex[desc] = .within
+        }
+        return materialize(relByIndex)
+      }
+
+      private func materialize(_ initial: [Int: TEIEncoding.Relation]) -> [TEIEncoding] {
+        var relByIndex = initial
+        let relatedChoices = relByIndex.keys.filter { isTEIChoice[$0] }.sorted()
+        for choiceIdx in relatedChoices {
+          guard let choiceRel = relByIndex[choiceIdx] else { continue }
+          let propagated: TEIEncoding.Relation = choiceRel == .own ? .within : choiceRel
+          for desc in (choiceIdx + 1)..<subtreeEnds[choiceIdx] where relByIndex[desc] == nil {
+            relByIndex[desc] = propagated
+          }
+        }
+        let ordered = relByIndex.keys.sorted()
+        var out: [TEIEncoding] = []
+        out.reserveCapacity(ordered.count)
+        for index in ordered {
+          guard let relation = relByIndex[index] else { continue }
+          let entry = all[index]
+          let element = entry.element
+          let parentName = entry.parentIndex.map { all[$0].element.name } ?? ""
+          let text =
+            isBlock[index] && !isCaption[index]
+            ? "" : element.textContent.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+          out.append(
+            TEIEncoding(
+              element: element.name,
+              attributes: element.attributes.keys.sorted().map {
+                TEIAttribute(name: $0, value: element.attributes[$0] ?? "")
+              },
+              text: text, relation: relation, parent: parentName, choiceID: owningChoiceIDs[index]))
+        }
+        return out
+      }
+    }
+
     /// What the markup encodes of the word at `place` on `page`, as an
     /// anchor counts its words: every element around it, the word's own
     /// element, and every element within it, in document order; a
@@ -110,81 +423,22 @@
       encodings(of: page, at: [place])[place]
     }
 
-    /// A sentence's words share the same document, projection and element spans.
+    /// A sentence's words share the same document, projection and element index.
     public static func encodings(of page: TEIPage, at places: Set<TEIWordPlace>) -> [TEIWordPlace: [TEIEncoding]] {
       guard !places.isEmpty else { return [:] }
       let root = page.parsedRoot()
       guard !root.exceededNestingLimit else { return [:] }
       let projection = TEIProjection(root)
-      var spans: [ObjectIdentifier: Range<Int>] = [:]
-      measure(root, into: &spans)
-      let all = elements(of: root)
+      guard let index = DocumentIndex(root: root) else { return [:] }
       var result: [TEIWordPlace: [TEIEncoding]] = [:]
+      result.reserveCapacity(places.count)
       for unit in projection.units {
         let place = TEIWordPlace(line: unit.line, word: unit.number)
         if places.contains(place), result[place] == nil {
-          result[place] = encodings(of: unit, among: all, spans: spans)
+          result[place] = index.encodings(of: unit)
         }
       }
       return result
-    }
-
-    private static func encodings(
-      of unit: TEIProjection.Unit,
-      among all: [ElementEntry],
-      spans: [ObjectIdentifier: Range<Int>]
-    ) -> [TEIEncoding] {
-      let teiTokens: Set<String> = ["w", "m", "pc"]
-      let mathTokens: Set<String> = ["mi", "mn", "mo", "ms", "mtext"]
-      var own = Array(repeating: false, count: all.count)
-      var hasOwnAncestor = Array(repeating: false, count: all.count)
-      var ownCount = 0
-      for index in all.indices {
-        let entry = all[index]
-        let inheritedOwn = entry.parentIndex.map { own[$0] || hasOwnAncestor[$0] } ?? false
-        hasOwnAncestor[index] = inheritedOwn
-        guard !inheritedOwn else { continue }
-        let el = entry.element
-        let isToken = (el.isTEI && teiTokens.contains(el.name)) || (el.isMathML && mathTokens.contains(el.name))
-        guard isToken, let span = spans[ObjectIdentifier(el)], unit.ranges.contains(span) else { continue }
-        own[index] = true
-        ownCount += 1
-      }
-      // Every part owns its ancestors, even when an annotation encloses
-      // only one component of a word continued across a line break.
-      var around = Array(repeating: false, count: all.count)
-      for index in all.indices where own[index] {
-        var cursor = all[index].parentIndex
-        while let parent = cursor, !around[parent] {
-          around[parent] = true
-          cursor = all[parent].parentIndex
-        }
-      }
-      let whole = unit.range
-      var relations = Array<TEIEncoding.Relation?>(repeating: nil, count: all.count)
-      for index in all.indices {
-        let entry = all[index]
-        let id = ObjectIdentifier(entry.element)
-        if own[index] {
-          relations[index] = .own
-        } else if let parent = entry.parentIndex, relations[parent] == .own || relations[parent] == .within {
-          relations[index] = .within
-        } else if around[index] {
-          relations[index] = .around
-        } else if let span = spans[id] {
-          if span.lowerBound <= whole.lowerBound, whole.upperBound <= span.upperBound {
-            relations[index] = .around
-          } else if ownCount == 0, whole.lowerBound <= span.lowerBound, span.upperBound <= whole.upperBound {
-            relations[index] = .within
-          }
-        } else if ownCount == 0, let start = entry.element.projectedStart, whole.lowerBound < start,
-          start < whole.upperBound
-        {
-          // What an editor adds inside a token no element covers.
-          relations[index] = .within
-        }
-      }
-      return encodings(all, relations: relations)
     }
 
     /// What the markup encodes of the element at `index` among the page's
@@ -192,107 +446,8 @@
     /// it, it, and the elements within it. Nil where there is none.
     public static func encoding(of page: TEIPage, element index: Int) -> [TEIEncoding]? {
       let root = page.parsedRoot()
-      let all = elements(of: root)
-      guard index >= 0, index < all.count else { return nil }
-      var relations = Array<TEIEncoding.Relation?>(repeating: nil, count: all.count)
-      relations[index] = .own
-      var cursor = all[index].parentIndex
-      while let parent = cursor {
-        relations[parent] = .around
-        cursor = all[parent].parentIndex
-      }
-      for i in (index + 1)..<all.count {
-        if let parent = all[i].parentIndex, relations[parent] == .own || relations[parent] == .within {
-          relations[i] = .within
-        }
-      }
-      return encodings(all, relations: relations)
-    }
-
-    /// The elements related, in document order, with every reading of a
-    /// `<choice>` among them and what those readings hold.
-    private static func encodings(
-      _ all: [ElementEntry],
-      relations: [TEIEncoding.Relation?]
-    ) -> [TEIEncoding] {
-      var relations = relations
-      var inRelatedChoice = Array(repeating: false, count: all.count)
-      var owningChoiceID = Array<Int?>(repeating: nil, count: all.count)
-      for index in all.indices {
-        let entry = all[index]
-        let el = entry.element
-        if el.isTEI && el.name == "choice" {
-          owningChoiceID[index] = index
-        } else {
-          owningChoiceID[index] = entry.parentIndex.flatMap { owningChoiceID[$0] }
-        }
-        let parentInChoice = entry.parentIndex.map { inRelatedChoice[$0] } ?? false
-        if relations[index] == nil, let parent = entry.parentIndex, let parentRelation = relations[parent] {
-          let parentEl = all[parent].element
-          if (parentEl.isTEI && parentEl.name == "choice") || parentInChoice {
-            relations[index] = parentRelation == .own ? .within : parentRelation
-          }
-        }
-        inRelatedChoice[index] = parentInChoice || (el.isTEI && el.name == "choice" && relations[index] != nil)
-      }
-      return all.indices.compactMap { index in
-        guard let relation = relations[index] else { return nil }
-        let entry = all[index]
-        let element = entry.element
-        let parentElement = entry.parentIndex.map { all[$0].element }
-        // A figure's heading is its caption, read as its description is.
-        let caption =
-          element.isTEI && element.name == "head"
-          && parentElement?.isTEI == true && parentElement?.name == "figure"
-        let isBlock = element.isTEI && blocks.contains(element.name)
-        let text = isBlock && !caption
-          ? "" : element.textContent.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return TEIEncoding(
-          element: element.name,
-          attributes: element.attributes.keys.sorted().map { TEIAttribute(name: $0, value: element.attributes[$0] ?? "") },
-          text: text, relation: relation, parent: parentElement?.name ?? "", choiceID: owningChoiceID[index])
-      }
-    }
-
-    /// The stretch of the projection each element's counted text covers;
-    /// none for an element the projection leaves out. Iterative post-order
-    /// traversal bounded by `TEIMarkup.maxNestingDepth`.
-    private static func measure(_ root: TEIMarkup.Element, into spans: inout [ObjectIdentifier: Range<Int>]) {
-      guard !root.exceededNestingLimit else { return }
-      var stack: [(element: TEIMarkup.Element, depth: Int, visited: Bool)] = [(root, 0, false)]
-      while let frame = stack.popLast() {
-        let element = frame.element
-        guard !element.exceededNestingLimit, frame.depth <= TEIMarkup.maxNestingDepth else { continue }
-        if !frame.visited {
-          stack.append((element, frame.depth, true))
-          for case .element(let child) in element.children.reversed() {
-            stack.append((child, frame.depth + 1, false))
-          }
-          continue
-        }
-        var low = element.projectedSynthetic?.lowerBound
-        var high = element.projectedSynthetic?.upperBound
-        for (index, node) in element.children.enumerated() {
-          let range: Range<Int>?
-          switch node {
-          case .text(let text):
-            if let position = element.projected[index], position.counted, !text.isEmpty {
-              range = position.start..<(position.start + text.unicodeScalars.count)
-            } else {
-              range = nil
-            }
-          case .element(let child):
-            range = spans[ObjectIdentifier(child)]
-          }
-          if let range {
-            low = min(low ?? range.lowerBound, range.lowerBound)
-            high = max(high ?? range.upperBound, range.upperBound)
-          }
-        }
-        if let low, let high {
-          spans[ObjectIdentifier(element)] = low..<high
-        }
-      }
+      guard let docIndex = DocumentIndex(root: root) else { return nil }
+      return docIndex.encodings(ofElement: index)
     }
   }
 #endif

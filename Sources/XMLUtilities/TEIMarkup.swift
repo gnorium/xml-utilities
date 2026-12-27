@@ -313,15 +313,54 @@
       attributes(in: tag[...])
     }
 
+    private static func hasUTF8Prefix(_ utf8: Substring.UTF8View, _ prefix: [UInt8]) -> Bool {
+      var cur = utf8.startIndex
+      let end = utf8.endIndex
+      for expected in prefix {
+        guard cur < end, utf8[cur] == expected else { return false }
+        utf8.formIndex(after: &cur)
+      }
+      return true
+    }
+
+    private static func hasUTF8Suffix(_ utf8: Substring.UTF8View, _ suffix: [UInt8]) -> Bool {
+      var cur = utf8.endIndex
+      let start = utf8.startIndex
+      for expected in suffix.reversed() {
+        guard cur > start else { return false }
+        utf8.formIndex(before: &cur)
+        guard utf8[cur] == expected else { return false }
+      }
+      return true
+    }
+
+    private static func hasAtLeastUTF8Bytes(_ utf8: Substring.UTF8View, _ minimum: Int) -> Bool {
+      var cur = utf8.startIndex
+      let end = utf8.endIndex
+      for _ in 0..<minimum {
+        guard cur < end else { return false }
+        utf8.formIndex(after: &cur)
+      }
+      return true
+    }
+
+    private static func isOpeningElementTag(_ utf8: Substring.UTF8View) -> Bool {
+      guard let first = utf8.first, first == 0x3C else { return false }
+      let next = utf8.index(after: utf8.startIndex)
+      guard next < utf8.endIndex else { return false }
+      let second = utf8[next]
+      return second != 0x2F && second != 0x21 && second != 0x3F
+    }
+
     /// Ranges of the unquoted attribute values of every attribute named `name`
     /// inside a single opening or self-closing XML tag (`<elem ...>`), scanned
     /// quote-aware so cross-quote characters and substrings inside unrelated
     /// attributes never interfere.
     static func attributeValueRanges(named name: String, in tag: String) -> [Range<String.Index>] {
-      guard tag.hasPrefix("<"), !tag.hasPrefix("</"), !tag.hasPrefix("<!"), !tag.hasPrefix("<?") else {
+      let utf8 = tag[...].utf8
+      guard isOpeningElementTag(utf8) else {
         return []
       }
-      let utf8 = tag.utf8
       var i = utf8.index(after: utf8.startIndex)
       let end = utf8.endIndex
       // Skip element name
@@ -329,6 +368,7 @@
         utf8.formIndex(after: &i)
       }
       var ranges: [Range<String.Index>] = []
+      let targetBytes = Array(name.utf8)
       while i < end {
         while i < end && isAttributeKeyStop(utf8[i]) { utf8.formIndex(after: &i) }
         guard i < end else { break }
@@ -348,7 +388,7 @@
         guard i < end else { break }
         let valueEnd = i
         utf8.formIndex(after: &i)
-        if tag[keyStart..<keyEnd] == name {
+        if utf8[keyStart..<keyEnd].elementsEqual(targetBytes) {
           ranges.append(valueStart..<valueEnd)
         }
       }
@@ -356,7 +396,7 @@
     }
 
     private static func isXMLSpace(_ byte: UInt8) -> Bool {
-      byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0C || byte == 0x0B
+      byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
     private static func isAttributeKeyStop(_ byte: UInt8) -> Bool {
@@ -388,7 +428,8 @@
         let valueEnd = i
         utf8.formIndex(after: &i)
         let key = String(decoding: utf8[keyStart..<keyEnd], as: UTF8.self)
-        values[key] = XMLFormatter.decodingEntities(String(decoding: utf8[valueStart..<valueEnd], as: UTF8.self))
+        values[key] = XMLFormatter.decodingAttributeValue(
+          String(decoding: utf8[valueStart..<valueEnd], as: UTF8.self))
       }
       return values
     }
@@ -415,23 +456,27 @@
     }
 
     /// Strips any attribute named `name` from a single opening or self-closing XML tag,
-    /// scanning quote-aware so matching text inside another attribute's value is untouched.
+    /// scanning quote-aware on UTF-8 bytes so matching text inside another attribute's
+    /// value is untouched and surrounding/closing whitespace is preserved (`F61`).
     static func strippingAttribute(_ name: String, from tag: String) -> String {
-      guard tag.hasPrefix("<"), !tag.hasPrefix("</"), !tag.hasPrefix("<!"), !tag.hasPrefix("<?") else {
+      let utf8 = tag[...].utf8
+      guard isOpeningElementTag(utf8) else {
         return tag
       }
-      let utf8 = tag.utf8
-      let end = tag.endIndex
-      var cursor = utf8.index(after: tag.startIndex)
+      let targetBytes = Array(name.utf8)
+      let end = utf8.endIndex
+      var cursor = utf8.index(after: utf8.startIndex)
       while cursor < end && !isXMLSpace(utf8[cursor]) && utf8[cursor] != 0x2F && utf8[cursor] != 0x3E {
         utf8.formIndex(after: &cursor)
       }
-      var result = String(tag[tag.startIndex..<cursor])
+      var result: [UInt8] = []
+      result.reserveCapacity(utf8.count)
+      result.append(contentsOf: utf8[utf8.startIndex..<cursor])
       while cursor < end {
         let wsStart = cursor
         while cursor < end && isXMLSpace(utf8[cursor]) { utf8.formIndex(after: &cursor) }
         if cursor >= end || utf8[cursor] == 0x2F || utf8[cursor] == 0x3E {
-          result += tag[wsStart..<end]
+          result.append(contentsOf: utf8[wsStart..<end])
           break
         }
         let attrStart = cursor
@@ -440,7 +485,7 @@
         {
           utf8.formIndex(after: &cursor)
         }
-        let attrName = String(tag[attrStart..<cursor])
+        let attrEnd = cursor
         let afterName = cursor
         while cursor < end && isXMLSpace(utf8[cursor]) { utf8.formIndex(after: &cursor) }
         if cursor < end && utf8[cursor] == 0x3D {  // '='
@@ -459,11 +504,11 @@
         } else {
           cursor = afterName
         }
-        if attrName != name {
-          result += tag[wsStart..<cursor]
+        if !utf8[attrStart..<attrEnd].elementsEqual(targetBytes) {
+          result.append(contentsOf: utf8[wsStart..<cursor])
         }
       }
-      return result
+      return String(decoding: result, as: UTF8.self)
     }
 
     enum DoctypeScan {
@@ -548,32 +593,41 @@
 
     /// Parses an XML tag token (skipping comments, CDATA, PIs, and declarations)
     /// into its local name, optional namespace prefix, raw qualified name,
-    /// closing flag, and self-closing flag.
+    /// closing flag, and self-closing flag using UTF-8 byte checks (`F45`).
     static func tagInfo(of token: Substring) -> (
       name: String, prefix: String?, rawName: String, isClosing: Bool, isSelfClosing: Bool
     )? {
-      guard token.hasPrefix("<"), token.hasSuffix(">"),
-        !token.hasPrefix("<!--"), !token.hasPrefix("<![CDATA["),
-        !token.hasPrefix("<!"), !token.hasPrefix("<?")
+      let utf8 = token.utf8
+      guard hasAtLeastUTF8Bytes(utf8, 3),
+        hasUTF8Prefix(utf8, [0x3C]),
+        hasUTF8Suffix(utf8, [0x3E]),
+        !hasUTF8Prefix(utf8, [0x3C, 0x21]),  // <! (covers comments, CDATA, DOCTYPE)
+        !hasUTF8Prefix(utf8, [0x3C, 0x3F])   // <?
       else { return nil }
-      let isClosing = token.hasPrefix("</")
-      let body = token.dropFirst(isClosing ? 2 : 1)
-      let rawName = body.prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" }
-      guard !rawName.isEmpty else { return nil }
+      let isClosing = hasUTF8Prefix(utf8, [0x3C, 0x2F])
+      let start = utf8.index(utf8.startIndex, offsetBy: isClosing ? 2 : 1)
+      let end = utf8.endIndex
+      var nameEnd = start
+      while nameEnd < end && !isXMLSpace(utf8[nameEnd]) && utf8[nameEnd] != 0x2F && utf8[nameEnd] != 0x3E {
+        utf8.formIndex(after: &nameEnd)
+      }
+      guard start < nameEnd else { return nil }
+      let rawNameBytes = utf8[start..<nameEnd]
       let prefix: String?
-      let local: Substring
-      if let colon = rawName.firstIndex(of: ":") {
-        let p = rawName[..<colon]
-        let l = rawName[rawName.index(after: colon)...]
-        guard !p.isEmpty, !l.isEmpty, !l.contains(":") else { return nil }
-        prefix = String(p)
-        local = l
+      let local: String
+      if let colon = rawNameBytes.firstIndex(of: 0x3A) {
+        let p = rawNameBytes[..<colon]
+        let afterColon = utf8.index(after: colon)
+        let l = rawNameBytes[afterColon...]
+        guard !p.isEmpty, !l.isEmpty, !l.contains(0x3A) else { return nil }
+        prefix = String(decoding: p, as: UTF8.self)
+        local = String(decoding: l, as: UTF8.self)
       } else {
         prefix = nil
-        local = rawName
+        local = String(decoding: rawNameBytes, as: UTF8.self)
       }
-      let isSelfClosing = !isClosing && token.hasSuffix("/>")
-      return (String(local), prefix, String(rawName), isClosing, isSelfClosing)
+      let isSelfClosing = !isClosing && hasUTF8Suffix(utf8, [0x2F, 0x3E])
+      return (local, prefix, String(decoding: rawNameBytes, as: UTF8.self), isClosing, isSelfClosing)
     }
 
     /// Returns the inner content range of the first element whose local name matches

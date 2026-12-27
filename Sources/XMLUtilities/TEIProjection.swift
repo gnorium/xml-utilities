@@ -63,7 +63,9 @@
       let unitRangeIndex: [(range: Range<Int>, unitIndex: Int)]
       let unitPrefixMaxUpper: [Int]
       let nonBodySpans: [Range<Int>]
+      let nonBodyStreams: [TEIProjection.StreamKey]
       let nonBodyPrefixMaxUpper: [Int]
+      let noteAncestorsByID: [Int: Set<Int>]
 
       /// Returns the cached page-local word, position, and sentence index for `page`.
       public init(page: TEIPage) {
@@ -144,27 +146,54 @@
         }
         self.sentencePrefixMaxUpper = sPrefixMax
 
-        var combinedNonBody: [Range<Int>] = []
+        var combinedNonBody: [(range: Range<Int>, stream: TEIProjection.StreamKey)] = []
         combinedNonBody.reserveCapacity(projection.noteSpans.count + projection.furniture.count)
         for note in projection.noteSpans where !note.range.isEmpty {
-          combinedNonBody.append(note.range)
+          combinedNonBody.append((note.range, .note(note.id)))
         }
         for furn in projection.furniture where !furn.isEmpty {
-          combinedNonBody.append(furn)
+          combinedNonBody.append((furn, .furniture))
         }
         combinedNonBody.sort {
-          if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
-          return $0.upperBound < $1.upperBound
+          if $0.range.lowerBound != $1.range.lowerBound { return $0.range.lowerBound < $1.range.lowerBound }
+          return $0.range.upperBound < $1.range.upperBound
         }
+        var nbSpans: [Range<Int>] = []
+        var nbStreams: [TEIProjection.StreamKey] = []
         var nbPrefixMax: [Int] = []
+        nbSpans.reserveCapacity(combinedNonBody.count)
+        nbStreams.reserveCapacity(combinedNonBody.count)
         nbPrefixMax.reserveCapacity(combinedNonBody.count)
         var runningNonBodyMax = Int.min
-        for span in combinedNonBody {
-          if span.upperBound > runningNonBodyMax { runningNonBodyMax = span.upperBound }
+        for entry in combinedNonBody {
+          if entry.range.upperBound > runningNonBodyMax { runningNonBodyMax = entry.range.upperBound }
+          nbSpans.append(entry.range)
+          nbStreams.append(entry.stream)
           nbPrefixMax.append(runningNonBodyMax)
         }
-        self.nonBodySpans = combinedNonBody
+        self.nonBodySpans = nbSpans
+        self.nonBodyStreams = nbStreams
         self.nonBodyPrefixMaxUpper = nbPrefixMax
+
+        let sortedNotes = projection.noteSpans.sorted { a, b in
+          if a.range.lowerBound != b.range.lowerBound { return a.range.lowerBound < b.range.lowerBound }
+          if a.range.upperBound != b.range.upperBound { return a.range.upperBound > b.range.upperBound }
+          return a.depth < b.depth
+        }
+        var openNoteAncestors: [TEIProjection.NoteSpan] = []
+        var ancestorsByID: [Int: Set<Int>] = [:]
+        for note in sortedNotes {
+          while let top = openNoteAncestors.last,
+            top.range.upperBound <= note.range.lowerBound || top.depth >= note.depth
+          {
+            openNoteAncestors.removeLast()
+          }
+          if !openNoteAncestors.isEmpty {
+            ancestorsByID[note.id] = Set(openNoteAncestors.map(\.id))
+          }
+          openNoteAncestors.append(note)
+        }
+        self.noteAncestorsByID = ancestorsByID
       }
 
       /// O(1) lookup of word slot by `xml:id` (or first `@facs` zone fallback `TEIWord.key`).
@@ -268,11 +297,14 @@
       }
 
       /// O(log N + k) lookup of non-body spans overlapping `envelope` that do
-      /// not enclose either `[firstStart..<firstEnd]` or `[lastStart..<lastEnd]`.
-      func interveningNonBodySpans(
-        in envelope: Range<Int>, firstStart: Int, firstEnd: Int, lastStart: Int, lastEnd: Int
+      /// not belong to (or enclose) `stream` and do not enclose any protected
+      /// endpoint range (`F68`).
+      func excludedSpans(
+        for stream: TEIProjection.StreamKey,
+        in envelope: Range<Int>,
+        protecting endpoints: [Range<Int>] = []
       ) -> [Range<Int>] {
-        guard !nonBodySpans.isEmpty else { return [] }
+        guard !nonBodySpans.isEmpty, !envelope.isEmpty else { return [] }
         // Find all spans with `lowerBound < envelope.upperBound`.
         var lo = 0
         var hi = nonBodySpans.count
@@ -290,15 +322,31 @@
         while i >= 0 {
           if nonBodyPrefixMaxUpper[i] <= envelope.lowerBound { break }
           let span = nonBodySpans[i]
-          if span.upperBound > envelope.lowerBound
-            && !(span.lowerBound <= firstStart && firstEnd <= span.upperBound)
-            && !(span.lowerBound <= lastStart && lastEnd <= span.upperBound)
-          {
-            result.append(span)
+          let spanStream = nonBodyStreams[i]
+          if span.upperBound > envelope.lowerBound && spanStream != stream {
+            let isAncestorNote: Bool
+            if case .note(let id) = stream, case .note(let otherID) = spanStream {
+              isAncestorNote = noteAncestorsByID[id]?.contains(otherID) == true
+            } else {
+              isAncestorNote = false
+            }
+            if !isAncestorNote
+              && !endpoints.contains(where: { span.lowerBound <= $0.lowerBound && $0.upperBound <= span.upperBound })
+            {
+              result.append(span)
+            }
           }
           i -= 1
         }
         return result
+      }
+
+      /// O(log N + k) lookup of non-body spans overlapping `envelope` that do
+      /// not enclose either `[firstStart..<firstEnd]` or `[lastStart..<lastEnd]`.
+      func interveningNonBodySpans(
+        in envelope: Range<Int>, firstStart: Int, firstEnd: Int, lastStart: Int, lastEnd: Int
+      ) -> [Range<Int>] {
+        excludedSpans(for: .body, in: envelope, protecting: [firstStart..<firstEnd, lastStart..<lastEnd])
       }
     }
     /// Where a text node starts, and whether the projection counts it: one it
@@ -405,6 +453,8 @@
       var zones: [String] = []
       /// Its first part's `xml:id` (`Word.id`); "" for none.
       var id = ""
+      /// The logical text stream this unit belongs to (`.body`, `.furniture`, or `.note`).
+      var stream: StreamKey = .body
       var range: Range<Int> { ranges[0].lowerBound..<ranges[ranges.count - 1].upperBound }
 
       func contains(_ subrange: Range<Int>) -> Bool {
@@ -1130,7 +1180,7 @@
       var found: [Unit] = []
       var perLine: [Int: Int] = [:]
       @inline(__always)
-      func add(_ range: Range<Int>, _ part: String?, _ word: Word?) -> Int {
+      func add(_ range: Range<Int>, _ part: String?, _ word: Word?, stream: StreamKey) -> Int {
         let line = line(at: range.lowerBound)
         perLine[line, default: 0] += 1
         found.append(
@@ -1138,7 +1188,7 @@
             line: line, number: perLine[line]!, ranges: [range], surface: text(range),
             runsOn: part == "I" || part == "M", element: word?.element ?? "", lemma: word?.lemma ?? "",
             msd: word?.msd ?? "", language: word?.language ?? "", wordClass: word?.wordClass ?? "",
-            zones: word?.zones ?? [], id: word?.id ?? ""))
+            zones: word?.zones ?? [], id: word?.id ?? "", stream: stream))
         return found.count - 1
       }
       var openByStream: [StreamKey: Int] = [:]
@@ -1164,7 +1214,7 @@
           found[openIdx].runsOn = false
           openByStream[stream] = nil
         }
-        let idx = add(item.range, item.part, item.word)
+        let idx = add(item.range, item.part, item.word, stream: stream)
         if item.part == "I" || item.part == "M" {
           openByStream[stream] = idx
         }
@@ -1192,6 +1242,48 @@
         .folding(options: .caseInsensitive, locale: nil)
         .replacingOccurrences(of: "ſ", with: "s").replacingOccurrences(of: "\u{2019}", with: "'")
         .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// The stretch of the projection each element's counted text covers;
+    /// none for an element the projection leaves out. Iterative post-order
+    /// traversal bounded by `TEIMarkup.maxNestingDepth`. Shared by
+    /// `TEIPhrases` (`F69`) and `TEIEncoding` (`F79`).
+    static func measureElementSpans(_ root: TEIMarkup.Element, into spans: inout [ObjectIdentifier: Range<Int>]) {
+      guard !root.exceededNestingLimit else { return }
+      var stack: [(element: TEIMarkup.Element, depth: Int, visited: Bool)] = [(root, 0, false)]
+      while let frame = stack.popLast() {
+        let element = frame.element
+        guard !element.exceededNestingLimit, frame.depth <= TEIMarkup.maxNestingDepth else { continue }
+        if !frame.visited {
+          stack.append((element, frame.depth, true))
+          for case .element(let child) in element.children.reversed() {
+            stack.append((child, frame.depth + 1, false))
+          }
+          continue
+        }
+        var low = element.projectedSynthetic?.lowerBound
+        var high = element.projectedSynthetic?.upperBound
+        for (index, node) in element.children.enumerated() {
+          let range: Range<Int>?
+          switch node {
+          case .text(let text):
+            if let position = element.projected[index], position.counted, !text.isEmpty {
+              range = position.start..<(position.start + text.unicodeScalars.count)
+            } else {
+              range = nil
+            }
+          case .element(let child):
+            range = spans[ObjectIdentifier(child)]
+          }
+          if let range {
+            low = min(low ?? range.lowerBound, range.lowerBound)
+            high = max(high ?? range.upperBound, range.upperBound)
+          }
+        }
+        if let low, let high, low < high {
+          spans[ObjectIdentifier(element)] = low..<high
+        }
+      }
     }
 
     /// An element the projection leaves out: each of its texts stands at the
@@ -1692,6 +1784,15 @@
       return result
     }
 
+    private static func clip(_ ranges: [Range<Int>], to clipRange: Range<Int>) -> [Range<Int>] {
+      guard !clipRange.isEmpty else { return [] }
+      return ranges.compactMap { range in
+        let lower = max(range.lowerBound, clipRange.lowerBound)
+        let upper = min(range.upperBound, clipRange.upperBound)
+        return lower < upper ? (lower..<upper) : nil
+      }
+    }
+
     /// Where a quote reads in a document's pages: its words, found by
     /// their line and place in the line on the anchor's page (`start` to
     /// `end`), and the sentence holding them—the smallest `<s>` of the page
@@ -1860,33 +1961,104 @@
           else { return nil }
           let next = pages[at + 1].projection
           let nextWordIndex = pages[at + 1].wordIndex
-          // Each page's part of the sentence and of the words: the first
-          // page from the first word on, the next up to the last.
+          // Apply stream-specific span subtraction to every participating page,
+          // following only the explicit sentence-part chain when one links both
+          // endpoints (`F68`).
           var highlights: [String: [TEIHighlight]] = [:]
-          let firstStart = first.unit.ranges[0].lowerBound
-          let lastEnd = last.unit.ranges[last.unit.ranges.count - 1].upperBound
-          let opening =
-            pageWordIndex.smallestSentenceIndex(containing: firstStart).map { here[$0].range }
-            ?? (firstStart..<projection.size)
-          let closing =
-            nextWordIndex.smallestSentenceIndex(containing: max(lastEnd - 1, 0)).map {
-              nextWordIndex.orderedSentences[$0].range
+          let firstAnchor = first.unit.ranges[0]
+          let firstStart = firstAnchor.lowerBound
+          let firstEnd = first.unit.ranges[first.unit.ranges.count - 1].upperBound
+          let lastAnchor = last.unit.ranges[last.unit.ranges.count - 1]
+          let lastStart = last.unit.ranges[0].lowerBound
+          let lastEnd = lastAnchor.upperBound
+          let openingIdx = pageWordIndex.smallestSentenceIndex(containing: firstStart)
+          let closingIdx = nextWordIndex.smallestSentenceIndex(containing: max(lastEnd - 1, 0))
+          var explicitChain: [(page: Int, sentence: TEIProjection.Sentence)]?
+          if let openIdx = openingIdx, let closeIdx = closingIdx {
+            let candidate = sentenceChain(startingAt: openIdx, on: at)
+            if candidate.contains(where: {
+              $0.page == at + 1 && $0.sentence == nextWordIndex.orderedSentences[closeIdx]
+            }) {
+              explicitChain = candidate
             }
-            ?? (0..<lastEnd)
-          highlights[frameID] = [
-            .init(min(opening.lowerBound, firstStart)..<projection.size, kind: .sentence),
-            .init(firstStart..<projection.size, kind: .title),
-          ]
-          highlights[endFrameID] = [
-            .init(0..<max(closing.upperBound, lastEnd), kind: .sentence),
-            .init(0..<lastEnd, kind: .title),
-          ]
+          }
+          if let explicitChain {
+            var openingSentenceRanges: [Range<Int>] = []
+            var closingSentenceRanges: [Range<Int>] = []
+            for entry in explicitChain {
+              let entryProj = entry.page == at ? projection : pages[entry.page].projection
+              let entryWordIndex = entry.page == at ? pageWordIndex : pages[entry.page].wordIndex
+              let protected: [Range<Int>]
+              if entry.page == at {
+                protected = [firstStart..<firstEnd]
+              } else if entry.page == at + 1 {
+                protected = [lastStart..<lastEnd]
+              } else {
+                protected = []
+              }
+              let excluded = entryWordIndex.excludedSpans(
+                for: entry.sentence.stream, in: entry.sentence.range, protecting: protected)
+              let sentenceParts = subtractIntervening(excluded, from: entry.sentence.range, in: entryProj.scalars)
+              for part in sentenceParts where !part.isEmpty {
+                highlights[ids[entry.page], default: []].append(.init(part, kind: .sentence))
+              }
+              if entry.page == at {
+                openingSentenceRanges.append(contentsOf: sentenceParts)
+              } else if entry.page == at + 1 {
+                closingSentenceRanges.append(contentsOf: sentenceParts)
+              }
+            }
+            for range in clip(coalesceAdjacent(openingSentenceRanges), to: firstStart..<projection.size) {
+              highlights[frameID, default: []].append(.init(range, kind: .title))
+            }
+            for range in clip(coalesceAdjacent(closingSentenceRanges), to: 0..<lastEnd) {
+              highlights[endFrameID, default: []].append(.init(range, kind: .title))
+            }
+          } else {
+            let opening = openingIdx.map { here[$0].range } ?? (firstStart..<projection.size)
+            let closing = closingIdx.map { nextWordIndex.orderedSentences[$0].range } ?? (0..<lastEnd)
+            let openingStream = openingIdx.map { here[$0].stream } ?? first.unit.stream
+            let closingStream = closingIdx.map { nextWordIndex.orderedSentences[$0].stream } ?? last.unit.stream
+            let firstSentenceEnv = min(opening.lowerBound, firstStart)..<projection.size
+            let firstTitleEnv = firstStart..<projection.size
+            let lastSentenceEnv = 0..<max(closing.upperBound, lastEnd)
+            let lastTitleEnv = 0..<lastEnd
+            let firstSentenceParts = subtractIntervening(
+              pageWordIndex.excludedSpans(
+                for: openingStream, in: firstSentenceEnv, protecting: [firstStart..<firstEnd]),
+              from: firstSentenceEnv, in: projection.scalars)
+            let firstTitleParts = subtractIntervening(
+              pageWordIndex.excludedSpans(
+                for: first.unit.stream, in: firstTitleEnv, protecting: [firstStart..<firstEnd]),
+              from: firstTitleEnv, in: projection.scalars)
+            let lastSentenceParts = subtractIntervening(
+              nextWordIndex.excludedSpans(
+                for: closingStream, in: lastSentenceEnv, protecting: [lastStart..<lastEnd]),
+              from: lastSentenceEnv, in: next.scalars)
+            let lastTitleParts = subtractIntervening(
+              nextWordIndex.excludedSpans(
+                for: last.unit.stream, in: lastTitleEnv, protecting: [lastStart..<lastEnd]),
+              from: lastTitleEnv, in: next.scalars)
+            highlights[frameID] =
+              firstSentenceParts.map { .init($0, kind: .sentence) }
+              + firstTitleParts.map { .init($0, kind: .title) }
+            highlights[endFrameID] =
+              lastSentenceParts.map { .init($0, kind: .sentence) }
+              + lastTitleParts.map { .init($0, kind: .title) }
+          }
           for continuation in last.pageRanges where continuation.pageOffset > 0 {
             let pageIdx = at + 1 + continuation.pageOffset
             guard pages.indices.contains(pageIdx) else { break }
             let targetID = ids[pageIdx]
+            let contProj = pages[pageIdx].projection
+            let contWordIndex = pages[pageIdx].wordIndex
             for range in continuation.ranges {
-              highlights[targetID, default: []].append(.init(range, kind: .title))
+              let parts = subtractIntervening(
+                contWordIndex.excludedSpans(for: last.unit.stream, in: range, protecting: [range]),
+                from: range, in: contProj.scalars)
+              for part in parts where !part.isEmpty {
+                highlights[targetID, default: []].append(.init(part, kind: .title))
+              }
             }
           }
           return highlights
@@ -1911,8 +2083,8 @@
           let lastStart = last.unit.ranges[0].lowerBound
           let lastEnd = last.unit.ranges[last.unit.ranges.count - 1].upperBound
           let envelope = firstStart..<max(firstEnd, lastEnd)
-          let intervening = pageWordIndex.interveningNonBodySpans(
-            in: envelope, firstStart: firstStart, firstEnd: firstEnd, lastStart: lastStart, lastEnd: lastEnd)
+          let intervening = pageWordIndex.excludedSpans(
+            for: first.unit.stream, in: envelope, protecting: [firstStart..<firstEnd, lastStart..<lastEnd])
           titleRanges = subtractIntervening(intervening, from: envelope, in: projection.scalars)
           continuationPages = last.pageRanges.filter { $0.pageOffset > 0 }
         }
@@ -1942,7 +2114,13 @@
         if let chain {
           usedExplicitSentence = true
           for entry in chain {
-            highlights[ids[entry.page], default: []].append(.init(entry.sentence.range, kind: .sentence))
+            let entryProj = entry.page == at ? projection : pages[entry.page].projection
+            let entryWordIndex = entry.page == at ? pageWordIndex : pages[entry.page].wordIndex
+            let excluded = entryWordIndex.excludedSpans(for: entry.sentence.stream, in: entry.sentence.range)
+            for part in subtractIntervening(excluded, from: entry.sentence.range, in: entryProj.scalars)
+            where !part.isEmpty {
+              highlights[ids[entry.page], default: []].append(.init(part, kind: .sentence))
+            }
           }
         } else {
           // The words' lines: from the line end before the first to the line end after the last.
@@ -1950,8 +2128,13 @@
           let from = first.unit.line >= 2 && first.unit.line - 2 < breaks.count ? breaks[first.unit.line - 2] : 0
           let lastLine = projection.line(at: max(lastTitle.upperBound - 1, firstTitle.lowerBound))
           let to = lastLine - 1 < breaks.count ? breaks[lastLine - 1] : projection.size
-          highlights[frameID, default: []].append(
-            .init(min(from, firstTitle.lowerBound)..<max(to, lastTitle.upperBound), kind: .sentence))
+          let fallbackRange = min(from, firstTitle.lowerBound)..<max(to, lastTitle.upperBound)
+          let excluded = pageWordIndex.excludedSpans(
+            for: first.unit.stream, in: fallbackRange, protecting: titleRanges)
+          for part in subtractIntervening(excluded, from: fallbackRange, in: projection.scalars)
+          where !part.isEmpty {
+            highlights[frameID, default: []].append(.init(part, kind: .sentence))
+          }
         }
         for title in titleRanges {
           highlights[frameID, default: []].append(.init(title, kind: .title))
@@ -1965,13 +2148,19 @@
             let contFirst = continuation.ranges.first, let contLast = continuation.ranges.last
           {
             let contProj = pages[pageIdx].projection
+            let contWordIndex = pages[pageIdx].wordIndex
             let contBreaks = contProj.breaks
             let startLine = contProj.line(at: contFirst.lowerBound)
             let endLine = contProj.line(at: max(contLast.upperBound - 1, contFirst.lowerBound))
             let from = startLine >= 2 && startLine - 2 < contBreaks.count ? contBreaks[startLine - 2] : 0
             let to = endLine - 1 < contBreaks.count ? contBreaks[endLine - 1] : contProj.size
-            highlights[targetID, default: []].append(
-              .init(min(from, contFirst.lowerBound)..<max(to, contLast.upperBound), kind: .sentence))
+            let contRange = min(from, contFirst.lowerBound)..<max(to, contLast.upperBound)
+            let excluded = contWordIndex.excludedSpans(
+              for: .body, in: contRange, protecting: continuation.ranges)
+            for part in subtractIntervening(excluded, from: contRange, in: contProj.scalars)
+            where !part.isEmpty {
+              highlights[targetID, default: []].append(.init(part, kind: .sentence))
+            }
           }
           for range in continuation.ranges {
             highlights[targetID, default: []].append(.init(range, kind: .title))

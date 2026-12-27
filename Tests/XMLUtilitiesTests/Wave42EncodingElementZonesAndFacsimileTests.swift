@@ -429,8 +429,8 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
     let basePage = try XCTUnwrap(TEIRenderer.pages(in: makeDoc()).first)
     let baseToken = TEIPageSnapshot.token(of: basePage)
 
-    // Strict "v1:<32 lowercase hex>" format.
-    XCTAssertTrue(baseToken.hasPrefix("v1:"))
+    // Strict "v2:<32 lowercase hex>" format.
+    XCTAssertTrue(baseToken.hasPrefix("v2:"))
     let hex = String(baseToken.dropFirst(3))
     XCTAssertEqual(hex.count, 32)
     XCTAssertTrue(hex.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) })

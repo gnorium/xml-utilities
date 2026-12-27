@@ -50,27 +50,63 @@
   }
 
   extension TEIRenderer {
-    /// A page's phrases, each with the words it holds (a `<w>` or an `<m>`
-    /// inside it, its first part on this page); a phrase none of whose words
-    /// is on the page is left out. Nested phrases are each listed.
+    /// A page's phrases, each with the words it holds (a TEI `<w>` or `<m>`
+    /// with a non-empty counted projection span inside a TEI `<phr>`, its
+    /// first part on this page); a phrase none of whose words is counted on
+    /// the page is left out. Nested phrases are each listed (`F69`).
     public static func phrases(of page: TEIPage) -> [TEIPhrase] {
       let root = page.parsedRoot()
+      guard !root.exceededNestingLimit else { return [] }
       let units = TEIProjection(root).units
+      guard !units.isEmpty else { return [] }
+      var spans: [ObjectIdentifier: Range<Int>] = [:]
+      TEIProjection.measureElementSpans(root, into: &spans)
+
+      struct TokenKey: Hashable {
+        let range: Range<Int>
+        let element: String
+      }
+      var unitIndicesByToken: [TokenKey: [Int]] = [:]
+      unitIndicesByToken.reserveCapacity(units.count)
+      for (idx, unit) in units.enumerated() where (unit.element == "w" || unit.element == "m") && !unit.ranges[0].isEmpty {
+        unitIndicesByToken[TokenKey(range: unit.ranges[0], element: unit.element), default: []].append(idx)
+      }
+      guard !unitIndicesByToken.isEmpty else { return [] }
+
       var found: [TEIPhrase] = []
       var spanCounts: [String: Int] = [:]
-      func starts(under element: TEIMarkup.Element) -> [Int] {
-        element.elements.flatMap { child -> [Int] in
-          if child.name == "w" || child.name == "m", let start = child.projectedStart { return [start] }
-          return starts(under: child)
+
+      func memberIndices(under element: TEIMarkup.Element) -> [Int] {
+        var matched: Set<Int> = []
+        var stack: [(node: TEIMarkup.Element, depth: Int)] = []
+        stack.reserveCapacity(element.elements.count)
+        for child in element.elements.reversed() {
+          stack.append((child, 1))
         }
+        while let (current, depth) = stack.popLast() {
+          guard !current.exceededNestingLimit, depth <= TEIMarkup.maxNestingDepth else { continue }
+          if current.isTEI && (current.name == "w" || current.name == "m"),
+            let span = spans[ObjectIdentifier(current)], !span.isEmpty,
+            let indices = unitIndicesByToken[TokenKey(range: span, element: current.name)]
+          {
+            for index in indices { matched.insert(index) }
+          }
+          for child in current.elements.reversed() {
+            stack.append((child, depth + 1))
+          }
+        }
+        return matched.sorted()
       }
-      func visit(_ element: TEIMarkup.Element, languages: [String]) {
+
+      var stack: [(element: TEIMarkup.Element, languages: [String], depth: Int)] = [(root, [], 0)]
+      while let (element, languages, depth) = stack.popLast() {
+        guard !element.exceededNestingLimit, depth <= TEIMarkup.maxNestingDepth else { continue }
         let langAttr = element.attributes["xml:lang"]
-        let languages = langAttr.map { languages + [$0] } ?? languages
-        if !element.isSynthetic, element.name == "phr" {
-          let starts = Set(starts(under: element))
-          let members = units.filter { starts.contains($0.ranges[0].lowerBound) }
-          if !members.isEmpty, let first = members.first, let last = members.last {
+        let nextLanguages = langAttr.map { languages + [$0] } ?? languages
+        if !element.isSynthetic, element.isTEI, element.name == "phr" {
+          let indices = memberIndices(under: element)
+          if !indices.isEmpty, let first = units[safe: indices[0]], let last = units[safe: indices[indices.count - 1]] {
+            let members = indices.map { units[$0] }
             let spanKey = "\(first.line):\(first.number)-\(last.line):\(last.number)"
             let occurrenceIndex = spanCounts[spanKey, default: 0]
             spanCounts[spanKey] = occurrenceIndex + 1
@@ -78,13 +114,14 @@
               TEIPhrase(
                 words: members.map { .init(line: $0.line, word: $0.number) },
                 wordClass: element.attribute("class"), lemma: element.attribute("lemma"),
-                surface: members.map(\.surface).joined(separator: " "), language: languages.last ?? "",
+                surface: members.map(\.surface).joined(separator: " "), language: nextLanguages.last ?? "",
                 id: element.attribute("xml:id"), occurrenceIndex: occurrenceIndex))
           }
         }
-        for child in element.elements { visit(child, languages: languages) }
+        for child in element.elements.reversed() {
+          stack.append((child, nextLanguages, depth + 1))
+        }
       }
-      visit(root, languages: [])
       return found
     }
 
@@ -92,6 +129,12 @@
     /// none does.
     public static func phrase(of page: TEIPage, at place: TEIWordPlace) -> TEIPhrase? {
       phrases(of: page).filter { $0.contains(place) }.min { $0.words.count < $1.words.count }
+    }
+  }
+
+  private extension Array {
+    subscript(safe index: Int) -> Element? {
+      indices.contains(index) ? self[index] : nil
     }
   }
 #endif

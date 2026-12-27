@@ -105,22 +105,123 @@
       TEIMarkup.attributes(in: tag)[name] ?? ""
     }
 
+    /// XML 1.0 character validation error thrown by strict escaping helpers (`F44`).
+    public struct XMLCharacterError: Error, Sendable, Equatable {
+      public let scalarValue: UInt32
+      public let byteOffset: Int
+    }
+
+    /// Returns true iff `scalar` conforms to XML 1.0 Fifth Edition `Char` production:
+    /// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+    public static func isValidXML10Scalar(_ scalar: Unicode.Scalar) -> Bool {
+      let v = scalar.value
+      return v == 0x09 || v == 0x0A || v == 0x0D
+        || (v >= 0x20 && v <= 0xD7FF)
+        || (v >= 0xE000 && v <= 0xFFFD)
+        || (v >= 0x10000 && v <= 0x10FFFF)
+    }
+
+    /// Escapes XML text content, strictly encoding U+000D as `&#13;` (preserving CR under xml:space="preserve")
+    /// and rejecting XML-illegal scalars with `XMLCharacterError`.
+    public static func escapeXMLTextStrict(_ text: String) throws -> String {
+      var out: [UInt8] = []
+      out.reserveCapacity(text.utf8.count)
+      var byteOffset = 0
+      for scalar in text.unicodeScalars {
+        guard isValidXML10Scalar(scalar) else {
+          throw XMLCharacterError(scalarValue: scalar.value, byteOffset: byteOffset)
+        }
+        switch scalar.value {
+        case 0x26: out.append(contentsOf: "&amp;".utf8)
+        case 0x3C: out.append(contentsOf: "&lt;".utf8)
+        case 0x3E: out.append(contentsOf: "&gt;".utf8)
+        case 0x0D: out.append(contentsOf: "&#13;".utf8)
+        default: out.append(contentsOf: scalar.utf8)
+        }
+        byteOffset += scalar.utf8.count
+      }
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Escapes XML attribute values, encoding U+0009 (`&#9;`), U+000A (`&#10;`), U+000D (`&#13;`),
+    /// `&`, `<`, `>`, `"`, `'` and rejecting XML-illegal scalars.
+    public static func escapeXMLAttributeStrict(_ value: String) throws -> String {
+      var out: [UInt8] = []
+      out.reserveCapacity(value.utf8.count)
+      var byteOffset = 0
+      for scalar in value.unicodeScalars {
+        guard isValidXML10Scalar(scalar) else {
+          throw XMLCharacterError(scalarValue: scalar.value, byteOffset: byteOffset)
+        }
+        switch scalar.value {
+        case 0x26: out.append(contentsOf: "&amp;".utf8)
+        case 0x3C: out.append(contentsOf: "&lt;".utf8)
+        case 0x3E: out.append(contentsOf: "&gt;".utf8)
+        case 0x22: out.append(contentsOf: "&quot;".utf8)
+        case 0x27: out.append(contentsOf: "&apos;".utf8)
+        case 0x09: out.append(contentsOf: "&#9;".utf8)
+        case 0x0A: out.append(contentsOf: "&#10;".utf8)
+        case 0x0D: out.append(contentsOf: "&#13;".utf8)
+        default: out.append(contentsOf: scalar.utf8)
+        }
+        byteOffset += scalar.utf8.count
+      }
+      return String(decoding: out, as: UTF8.self)
+    }
+
     /// The five XML named entities plus numeric character references (`&#DDD;`
     /// and `&#xHHH;`), decoded in a single UTF-8 byte pass so `&amp;lt;` becomes
     /// `&lt;`, combining marks following `;` (e.g. `&#101;\u{0301}`) never fuse
-    /// with the terminator, and arbitrarily zero-padded numeric references
-    /// decode without artificial length cutoffs.
+    /// with the terminator, arbitrarily zero-padded numeric references decode
+    /// without artificial length cutoffs, and numeric references outside the
+    /// XML 1.0 `Char` production are left undecoded (`F44`).
     public static func decodingEntities(_ text: String) -> String {
-      guard text.utf8.contains(0x26) else { return text }
+      decodeEntities(text, normalizeAttributeWhitespace: false)
+    }
+
+    /// Decodes an XML attribute value per XML 1.0 §2.11 and §3.3.3 (`F43`):
+    /// literal `\r\n`, `\r`, `\n`, and `\t` normalize to single `0x20` spaces
+    /// while numeric character references (`&#9;`, `&#10;`, `&#13;`) preserve
+    /// their referenced scalars, and illegal XML 1.0 numeric refs are rejected (`F44`).
+    static func decodingAttributeValue(_ text: String) -> String {
+      decodeEntities(text, normalizeAttributeWhitespace: true)
+    }
+
+    private static func decodeEntities(_ text: String, normalizeAttributeWhitespace: Bool) -> String {
+      let needsScan: Bool
+      if normalizeAttributeWhitespace {
+        needsScan = text.utf8.contains { $0 == 0x26 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
+      } else {
+        needsScan = text.utf8.contains(0x26)
+      }
+      guard needsScan else { return text }
       let bytes = Array(text.utf8)
       let count = bytes.count
       var out: [UInt8] = []
       out.reserveCapacity(count)
       var i = 0
       while i < count {
-        if bytes[i] != 0x26 {
+        let b = bytes[i]
+        if normalizeAttributeWhitespace && (b == 0x09 || b == 0x0A || b == 0x0D) {
+          if b == 0x0D && i + 1 < count && bytes[i + 1] == 0x0A {
+            i += 2
+          } else {
+            i += 1
+          }
+          out.append(0x20)
+          continue
+        }
+        if b != 0x26 {
           let start = i
-          while i < count && bytes[i] != 0x26 { i += 1 }
+          if normalizeAttributeWhitespace {
+            while i < count {
+              let c = bytes[i]
+              if c == 0x26 || c == 0x09 || c == 0x0A || c == 0x0D { break }
+              i += 1
+            }
+          } else {
+            while i < count && bytes[i] != 0x26 { i += 1 }
+          }
           out.append(contentsOf: bytes[start..<i])
           continue
         }
@@ -134,14 +235,14 @@
           var overflow = false
           var digitCount = 0
           while p < count {
-            let b = bytes[p]
+            let d = bytes[p]
             let digit: UInt32
-            if b >= 0x30 && b <= 0x39 {
-              digit = UInt32(b - 0x30)
-            } else if isHex && b >= 0x41 && b <= 0x46 {
-              digit = UInt32(b - 0x41 + 10)
-            } else if isHex && b >= 0x61 && b <= 0x66 {
-              digit = UInt32(b - 0x61 + 10)
+            if d >= 0x30 && d <= 0x39 {
+              digit = UInt32(d - 0x30)
+            } else if isHex && d >= 0x41 && d <= 0x46 {
+              digit = UInt32(d - 0x41 + 10)
+            } else if isHex && d >= 0x61 && d <= 0x66 {
+              digit = UInt32(d - 0x61 + 10)
             } else {
               break
             }
@@ -157,7 +258,8 @@
             p += 1
           }
           if digitCount > 0 && !overflow && p < count && bytes[p] == 0x3B,  // ';'
-            let scalar = UnicodeScalar(code)
+            let scalar = UnicodeScalar(code),
+            isValidXML10Scalar(scalar)
           {
             out.append(contentsOf: scalar.utf8)
             i = p + 1
@@ -556,6 +658,9 @@
     /// True when parsing stopped because element nesting (including repeated
     /// unmatched closing tags) exceeded `TEIMarkup.maxNestingDepth`.
     var exceededNestingLimit = false
+    /// Cached bottom-up subtree metrics (`F42`): eliminates O(2^depth) edge recursion.
+    private var cachedPrintsText: Bool?
+    private var cachedEdges: (PrettyItem.Projection, PrettyItem.Projection)?
 
     init(kind: Kind, name: String = "", raw: String, selfClosing: Bool = false) {
       self.kind = kind
@@ -575,21 +680,78 @@
       }
     }
 
-    /// Whether it prints any text, white space included, anywhere in it.
-    var printsText: Bool {
-      var pending: [(node: PrettyNode, depth: Int)] = children.reversed().map { ($0, 1) }
-      while let (child, depth) = pending.popLast() {
-        switch child.kind {
-        case .text, .cdata: return true
-        case .other: continue
-        case .element:
-          guard depth <= TEIMarkup.maxNestingDepth else { continue }
-          for grand in child.children.reversed() {
-            pending.append((grand, depth + 1))
+    /// Computes and caches `printsText` and `edges` for this node and all
+    /// descendants in one iterative bottom-up post-order pass (`O(N)` visits, `F42`).
+    func computeSubtreeMetrics() {
+      var stack: [(node: PrettyNode, expanded: Bool)] = [(self, false)]
+      while let entry = stack.popLast() {
+        let node = entry.node
+        if node.cachedEdges != nil && node.cachedPrintsText != nil { continue }
+        if entry.expanded || node.kind != .element || node.children.isEmpty {
+          let prints: Bool
+          let computedEdges: (PrettyItem.Projection, PrettyItem.Projection)
+          switch node.kind {
+          case .other:
+            prints = false
+            computedEdges = (.silent, .silent)
+          case .cdata:
+            prints = true
+            computedEdges = (.text, .text)
+          case .text:
+            prints = true
+            let space: (Character) -> Bool = PrettyNode.isSpace
+            if let first = node.raw.first, let last = node.raw.last {
+              computedEdges = (space(first) ? .separator : .text, space(last) ? .separator : .text)
+            } else {
+              computedEdges = (.silent, .silent)
+            }
+          case .element:
+            var anyPrints = false
+            for child in node.children {
+              if child.cachedPrintsText == true {
+                anyPrints = true
+                break
+              }
+            }
+            prints = anyPrints
+            let local = node.localName
+            if node.breaksLine || local == "gap" || local == "figure" {
+              computedEdges = (.separator, .separator)
+            } else if PrettyNode.unprojected.contains(local) || !prints {
+              computedEdges = (.silent, .silent)
+            } else if local == "w" || local == "m" {
+              computedEdges = (.word, .word)
+            } else {
+              var left = PrettyItem.Projection.silent
+              for child in node.children {
+                let edge = child.cachedEdges?.0 ?? .silent
+                if edge != .silent { left = edge; break }
+              }
+              var right = PrettyItem.Projection.silent
+              for child in node.children.reversed() {
+                let edge = child.cachedEdges?.1 ?? .silent
+                if edge != .silent { right = edge; break }
+              }
+              if PrettyNode.lineStarts.contains(local) { right = .separator }
+              computedEdges = (left, right)
+            }
+          }
+          node.cachedPrintsText = prints
+          node.cachedEdges = computedEdges
+        } else {
+          stack.append((node, true))
+          for child in node.children.reversed() where child.cachedEdges == nil || child.cachedPrintsText == nil {
+            stack.append((child, false))
           }
         }
       }
-      return false
+    }
+
+    /// Whether it prints any text, white space included, anywhere in it.
+    var printsText: Bool {
+      if let cachedPrintsText { return cachedPrintsText }
+      computeSubtreeMetrics()
+      return cachedPrintsText ?? false
     }
 
     /// A stretch of mixed content as `printedLines` lays it out.
@@ -859,34 +1021,11 @@
     }
 
     /// What stands at each edge of this node kept whole, for the
-    /// projection: found through its first and last children that say, so
-    /// a mixed element ending at a line break ends at no letter.
+    /// projection: cached in one bottom-up post-order pass (`F42`).
     var edges: (PrettyItem.Projection, PrettyItem.Projection) {
-      switch kind {
-      case .other: return (.silent, .silent)
-      case .cdata: return (.text, .text)
-      case .text:
-        let space: (Character) -> Bool = PrettyNode.isSpace
-        guard let first = raw.first, let last = raw.last else { return (.silent, .silent) }
-        return (space(first) ? .separator : .text, space(last) ? .separator : .text)
-      case .element:
-        let name = localName
-        if breaksLine || name == "gap" || name == "figure" { return (.separator, .separator) }
-        if PrettyNode.unprojected.contains(name) || !printsText { return (.silent, .silent) }
-        if ["w", "m"].contains(name) { return (.word, .word) }
-        var left = PrettyItem.Projection.silent
-        for child in children {
-          let edge = child.edges.0
-          if edge != .silent { left = edge; break }
-        }
-        var right = PrettyItem.Projection.silent
-        for child in children.reversed() {
-          let edge = child.edges.1
-          if edge != .silent { right = edge; break }
-        }
-        if PrettyNode.lineStarts.contains(name) { right = .separator }
-        return (left, right)
-      }
+      if let cachedEdges { return cachedEdges }
+      computeSubtreeMetrics()
+      return cachedEdges ?? (.silent, .silent)
     }
 
     /// The markup's tree, under a root of no name. A closing tag of nothing
@@ -999,6 +1138,7 @@
           stack.append(element)
         }
       }
+      root.computeSubtreeMetrics()
       return root
     }
   }
