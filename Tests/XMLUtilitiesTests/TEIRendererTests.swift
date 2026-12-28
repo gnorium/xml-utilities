@@ -762,6 +762,54 @@ final class TEIRendererTests: XCTestCase {
     XCTAssertEqual(value(page.lines[0], "line-height"), 21 * 6.63 * scale, accuracy: 0.0001, "its line its box")
   }
 
+  /// Front cover with witness-level `#mark-copy-binding` (`margin-inline-start`
+  /// and `text-align:left`) and an enclosing full-page gold border figure before
+  /// the gilt lettering, rule, emblem, and imprint: all 6 elements must keep
+  /// zone placement (overriding `#mark-copy-binding`'s horizontal offset) and
+  /// share one `.tei-section` (`opensParagraph == false` for items 2–6) with
+  /// valid `margin-block-start` lengths even past the 64em bound.
+  func testFrontCoverWithMarkCopyBindingAndEnclosingBorderPlacesAllElementsInOneSection() throws {
+    let frame = "https://cdm16003.contentdm.oclc.org/iiif/2/p15150coll3:1360"
+    let tei = ##"<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><encodingDesc><tagsDecl>"##
+      + ##"<rendition xml:id="mark-copy-binding" scheme="css">text-align:left;margin-inline-start:19.7384rem</rendition>"##
+      + ##"</tagsDecl></encodingDesc></teiHeader>"##
+      + ##"<facsimile><surface n="Front cover" ulx="0" uly="0" lrx="1000" lry="1000"><graphic url="\##(frame)/full/max/0/default.jpg" width="6120px" height="6630px"/>"##
+      + ##"<zone xml:id="textblock" type="textblock" points="422.53,239.73 623.51,238 625.51,435.87 424.53,437.6"/>"##
+      + ##"<zone type="leaf" points="144.93,54 891.01,54 891.01,946 144.93,946"/>"##
+      + ##"<zone xml:id="z-fig-2" type="figure" ulx="150" uly="60" lrx="885" lry="940"/>"##
+      + ##"<zone xml:id="z-L2" ulx="422" uly="238" lrx="624" lry="259"/>"##
+      + ##"<zone xml:id="z-L3" ulx="435" uly="303" lrx="610" lry="319"/>"##
+      + ##"<zone xml:id="z-fig-3" type="figure" ulx="480" uly="335" lrx="560" lry="339"/>"##
+      + ##"<zone xml:id="z-fig-1" type="figure" ulx="515" uly="348" lrx="548" lry="395"/>"##
+      + ##"<zone xml:id="z-L6" ulx="478" uly="427" lrx="585" lry="438"/></surface></facsimile>"##
+      + ##"<text><body><pb n="Front cover" facs="\##(frame)" rend="color(yellow)"/>"##
+      + ##"<figure facs="#z-fig-2"><graphic url="/mission-control/calibration-figures/z-fig-2.svg" mimeType="image/svg+xml"/></figure>"##
+      + ##"<lb facs="#z-L2"/><note rendition="#mark-copy-binding" type="binding" subtype="copy">HAMLET</note>"##
+      + ##"<lb facs="#z-L3"/><note rendition="#mark-copy-binding" type="binding" subtype="copy">SHAKESPEARE</note>"##
+      + ##"<figure facs="#z-fig-3"><graphic url="/mission-control/calibration-figures/z-fig-3.svg" mimeType="image/svg+xml"/></figure>"##
+      + ##"<figure facs="#z-fig-1"><graphic url="/mission-control/calibration-figures/z-fig-1.svg" mimeType="image/svg+xml"/></figure>"##
+      + ##"<lb facs="#z-L6"/><note rendition="#mark-copy-binding" type="binding" subtype="copy">LONDON 1603</note></body></text></TEI>"##
+    let page = try XCTUnwrap(TEIRenderer.pages(in: tei).first)
+    XCTAssertEqual(page.lines.map(\.text), ["", "HAMLET", "SHAKESPEARE", "", "", "LONDON 1603"])
+    for (idx, line) in page.lines.enumerated() {
+      let setting = TEIRendition.Setting(line.rend)
+      XCTAssertNotNil(setting.value("inline-size"), "line \(idx) missing inline-size: \(line.rend)")
+      XCTAssertNotNil(setting.value("block-size"), "line \(idx) missing block-size: \(line.rend)")
+      XCTAssertNotNil(setting.value("margin-inline-start"), "line \(idx) missing margin-inline-start: \(line.rend)")
+      let mb = try XCTUnwrap(setting.value("margin-block-start"), "line \(idx) missing margin-block-start")
+      XCTAssertTrue(TEIRendition.valid(property: "margin-block-start", value: mb), "invalid margin-block-start \(mb)")
+      if idx > 0 {
+        XCTAssertFalse(line.opensParagraph, "element \(idx) must share the first .tei-section")
+      }
+      if !line.text.isEmpty {
+        XCTAssertEqual(setting.value("text-align"), "center", "\(line.text) must be centered in its zone box")
+        XCTAssertFalse(line.rend.contains("19.7384rem"), "\(line.text) must not retain #mark-copy-binding offset")
+      }
+    }
+    let hamletTop = try XCTUnwrap(TEIRendition.Setting(page.lines[1].rend).value("margin-block-start"))
+    XCTAssertTrue(hamletTop.hasPrefix("-"), "HAMLET follows full-page border and must move upward: \(hamletTop)")
+  }
+
   /// The scan's width in the em a page is set in (`TEIPage.scanWidth`, the
   /// reader's overlay's type scale), the type area's own rule (user, 2026-11-03):
   /// Hamlet Q1's front cover as integrated (dev, the work's type area in its

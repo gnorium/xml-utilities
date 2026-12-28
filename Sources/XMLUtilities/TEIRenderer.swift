@@ -1206,6 +1206,30 @@ public enum TEIRenderer {
       "inline-size", "block-size", "margin-inline-start", "margin-block-start",
     ]
 
+    /// Properties that indicate a line already carries its own box or
+    /// vertical placement (a witness-level `#mark-*` role placement with only
+    /// `margin-inline-start` / `text-align` must not disable zone placement on
+    /// a page with no main text).
+    private static let ownLinePlacement: Set<String> = [
+      "inline-size", "block-size", "margin-block-start",
+    ]
+
+    private static let overriddenHorizontalPrefixes: [String] = [
+      "css:text-align=",
+      "css:margin-inline-start=",
+      "css:margin-inline-end=",
+      "css:margin-left=",
+      "css:margin-right=",
+      "align(",
+    ]
+
+    private static func stripHorizontalPlacement(from rend: String) -> String {
+      guard !rend.isEmpty else { return rend }
+      return rend.split(whereSeparator: \.isWhitespace).filter { token in
+        !overriddenHorizontalPrefixes.contains { token.hasPrefix($0) }
+      }.joined(separator: " ")
+    }
+
     /// Where a line set in a box of its own (`placedByZone`: its zone's
     /// width, centered in it) runs, reflowed (user, 2026-11-03): about its
     /// box's middle, as far either way as the nearer side of the type area's
@@ -1269,19 +1293,27 @@ public enum TEIRenderer {
       let scale = leafWidth / (leaf.right - leaf.left)
       let placesLines = !lines.contains(where: isMainText)
       var bottom: Double?
+      var lastPlaced = false
       return lines.map { line in
         let zone: TEIZone
         let isLine: Bool
         if case .figure(_, let figureZone?, _) = line.kind {
-          guard TEIRendition.css(from: line.rend, only: figureSetting).isEmpty else { return line }
+          guard TEIRendition.css(from: line.rend, only: figureSetting).isEmpty else {
+            lastPlaced = false
+            return line
+          }
           (zone, isLine) = (figureZone, false)
-        } else if placesLines, let lineZone = line.zone, TEIRendition.css(from: line.rend, only: lineSetting).isEmpty {
+        } else if placesLines, let lineZone = line.zone, TEIRendition.css(from: line.rend, only: ownLinePlacement).isEmpty {
           (zone, isLine) = (lineZone, true)
         } else {
+          lastPlaced = false
           return line
         }
         let box = zone.percent
-        guard box.width > 0, box.height > 0 else { return line }
+        guard box.width > 0, box.height > 0 else {
+          lastPlaced = false
+          return line
+        }
         let left = box.x / 100 * block.frameWidth
         let top = box.y / 100 * block.frameHeight
         let width = box.width / 100 * block.frameWidth
@@ -1301,18 +1333,27 @@ public enum TEIRenderer {
           ? height * scale / Self.capHeight : nil
         func length(_ value: Double) -> String { TEIRendition.Length(value: value, unit: "em").text }
         func em(_ value: Double) -> String { length(value / (size ?? 1)) }
+        let downEm = em(down)
+        let downLength =
+          TEIRendition.valid(property: "margin-block-start", value: downEm)
+          ? downEm : TEIRendition.Length(value: down, unit: "rem").text
         let setting =
           (isLine ? "text-align:center;" : "") + (size.map {
             "font-size:\(length($0));line-height:\(TEIRendition.Length(value: height * scale, unit: "rem").text);"
           } ?? "")
           + "inline-size:\(em(width * scale));block-size:\(em(height * scale));"
-          + "margin-inline-start:\(em((left - leaf.left) * scale - typeArea.left));margin-block-start:\(em(down))"
+          + "margin-inline-start:\(em((left - leaf.left) * scale - typeArea.left));margin-block-start:\(downLength)"
+        let baseRend = isLine ? stripHorizontalPlacement(from: line.rend) : line.rend
+        let keepOpensParagraph = (isLine || lastPlaced) ? false : line.opensParagraph
+        lastPlaced = true
         var placed = TEILine(
           kind: line.kind, text: line.text,
-          rend: [line.rend, TEIRendition.tokens(setting)].filter { !$0.isEmpty }.joined(separator: " "),
+          rend: [baseRend, TEIRendition.tokens(setting)].filter { !$0.isEmpty }.joined(separator: " "),
           runs: line.runs, opensBlock: line.opensBlock,
-          // A line so placed stands at its measured white, no paragraph's space added to it.
-          opensParagraph: isLine ? false : line.opensParagraph,
+          // Consecutive zone-placed lines and figures share one `.tei-section`
+          // so negative `margin-block-start` after an enclosing border never
+          // hits a flex-item 0-height clamp, and no paragraph space is added.
+          opensParagraph: keepOpensParagraph,
           sharesLine: line.sharesLine, joinsPrevious: line.joinsPrevious, element: line.element)
         placed.box = line.box
         placed.column = line.column
