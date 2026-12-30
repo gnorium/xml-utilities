@@ -2,13 +2,13 @@ import XCTest
 
 @testable import XMLUtilities
 
-/// Regression tests for Wave 21 WP-21H (Audit #26 Findings #3, #4, #6–#12):
+/// Regression tests for TEI facsimile parsing, nesting guards, and namespace-aware XML handling:
 /// tokenized TEIFacsimile, nesting depth guards, stack-based tag balancing,
 /// namespace-aware parsing & dispatch, entity-decoded pointers, XML escaping,
 /// bidi strong-RTL detection, adaptive IIIF `pct:`, and exact IIIF service IDs.
-final class Wave21XMLAuditTests: XCTestCase {
+final class TEIFacsimileDepthAndNamespaceTests: XCTestCase {
 
-  // MARK: - #3: Tokenized TEIFacsimile & TEIMarkup.elementSpans
+  // MARK: - Tokenized TEIFacsimile & TEIMarkup.elementSpans
 
   func testFacsimileIgnoresCommentedElementsAndClosingSurfaceInComment() throws {
     let service = "https://example.org/iiif/book1"
@@ -118,7 +118,7 @@ final class Wave21XMLAuditTests: XCTestCase {
     XCTAssertGreaterThan(facStart, headerEnd)
   }
 
-  // MARK: - #4: Nesting Depth Guards & Iterative Traversals
+  // MARK: - Nesting Depth Guards & Iterative Traversals
 
   func testDeepNestingBeyondLimitRejectedAcrossParsersProjectionEncodingAndFormatter() {
     let withinLimit = String(repeating: "<seg>", count: 512) + "ok" + String(repeating: "</seg>", count: 512)
@@ -197,7 +197,7 @@ final class Wave21XMLAuditTests: XCTestCase {
     XCTAssertEqual(enc.last?.relation, .own)
   }
 
-  // MARK: - #6: Stack-Based Tag Balancing
+  // MARK: - Stack-Based Tag Balancing
 
   func testStackBasedTagBalanceRejectsCrossedNestingAndOrderSwapsWhilePreservingSlices() {
     XCTAssertTrue(TEIRenderer.breaksMarkup("<a><b></a></b>", from: "<p>x</p>"))
@@ -218,7 +218,7 @@ final class Wave21XMLAuditTests: XCTestCase {
     XCTAssertFalse(TEIRenderer.breaksMarkup("<div><p><b>x</b></p>", from: "<div><p><b>x</p>"))
   }
 
-  // MARK: - #7: Namespace-Aware Parsing & Dispatch
+  // MARK: - Namespace-Aware Parsing & Dispatch
 
   func testNamespaceAwareDispatchIgnoresForeignElementsAndKeepsTEIAndMathML() throws {
     let foreignBreak = #"<p>hello<x:lb xmlns:x="urn:other"/>world</p>"#
@@ -274,7 +274,7 @@ final class Wave21XMLAuditTests: XCTestCase {
     XCTAssertTrue(TEIProjection.of(markup: foreignMath).units.isEmpty)
   }
 
-  // MARK: - #8: Entity-Decoded Attribute Pointers & Re-Escaping
+  // MARK: - Entity-Decoded Attribute Pointers & Re-Escaping
 
   func testEntityEncodedPointersAndIDsDecodeResolveAndReEscape() throws {
     let service = "https://example.org/iiif/ent"
@@ -327,7 +327,7 @@ final class Wave21XMLAuditTests: XCTestCase {
     XCTAssertEqual(bodyLeading, 1.45)
   }
 
-  // MARK: - #9: XML Attribute & Text Control-Char Escaping
+  // MARK: - XML Attribute & Text Control-Char Escaping
 
   func testXMLFormatterEscapesWhitespaceControlsInAttributesAndCRInText() {
     XCTAssertEqual(XMLFormatter.escapingAttribute("a\tb\nc\rd"), "a&#9;b&#10;c&#13;d")
@@ -339,7 +339,7 @@ final class Wave21XMLAuditTests: XCTestCase {
     XCTAssertTrue(header.contains(#"<rendition xml:id="title" scheme="css">font-size:2em;</rendition>"#))
   }
 
-  // MARK: - #10: Bidi First-Strong-RTL Detection
+  // MARK: - Bidi First-Strong-RTL Detection
 
   func testFirstStrongRTLSkipsDigitsPunctuationMarksAndBOM() {
     func isRTL(_ text: String) -> Bool {
@@ -368,7 +368,7 @@ final class Wave21XMLAuditTests: XCTestCase {
     XCTAssertEqual(TEIRenderer.strongDirection(of: "\u{200E}"), 1)
   }
 
-  // MARK: - #11: Adaptive IIIF `pct:` & Failable `region(_:)`
+  // MARK: - Adaptive IIIF `pct:` & Failable `region(_:)`
 
   func testRegionUsesAdaptiveNonScientificPrecisionAndRejectsInvalidZones() {
     let tiny = TEIZone(
@@ -408,7 +408,7 @@ final class Wave21XMLAuditTests: XCTestCase {
         ofFacsimile: "https://example.org/iiif/big/full/max/0/default.jpg", zone: tiny, fitting: -100))
   }
 
-  // MARK: - #12: Exact IIIF Image API Service ID Parsing
+  // MARK: - Exact IIIF Image API Service ID Parsing
 
   func testServiceIDStripsTrailingIIIFRequestAndPreservesBareServiceIDs() {
     XCTAssertEqual(

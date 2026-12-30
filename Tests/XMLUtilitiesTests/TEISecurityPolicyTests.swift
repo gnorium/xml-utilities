@@ -3,7 +3,7 @@ import XCTest
 
 @testable import XMLUtilities
 
-/// Wave 43 WP-43C unit tests covering Audit #43 finding F07 (`TEISecurityPolicy`):
+/// Unit tests covering `TEISecurityPolicy`:
 /// - Permits valid headed TEI documents, Hamlet Q1-style `<surface>`/`<zone style="...">`/
 ///   `<w xml:id>`/`<pc>`/`<choice>`/`<figure>`/`<path type="baseline">`, Presentation MathML
 ///   inside `<formula>` (including Gnorium's `<annotation-xml encoding="application/tei+xml">`
@@ -14,7 +14,7 @@ import XCTest
 ///   executable CSS values (including escapes, comments, and CDATA inside `<rendition>`),
 ///   DTD/entity declarations, non-`<?xml ...?>` processing instructions, MathML outside
 ///   `<formula>`, unsafe `<annotation-xml>`/`<maction>`, and excessive nesting depth.
-final class Wave43TEISecurityPolicyTests: XCTestCase {
+final class TEISecurityPolicyTests: XCTestCase {
 
   // MARK: - Valid TEI P5 + MathML-in-<formula> Inputs
 

@@ -1,10 +1,10 @@
 import XCTest
 import XMLUtilities
 
-/// Wave 46 `WP-46F` (`F25`): unit tests for the WASI-safe shared
+/// Unit tests for the WASI-safe shared
 /// `TEISearchNormalization` rules used by both server `ReaderPages` indexing
 /// and Embedded Swift browser Find (`ArtifactFindView`).
-final class Wave46TEISearchNormalizationTests: XCTestCase {
+final class TEISearchNormalizationTests: XCTestCase {
 
   // MARK: - Line-Break Hyphens
 

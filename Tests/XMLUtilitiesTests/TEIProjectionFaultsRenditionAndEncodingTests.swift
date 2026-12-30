@@ -1,21 +1,21 @@
 import XCTest
 @testable import XMLUtilities
 
-/// Wave 58 `WP-58F` regression tests covering `F68`–`F77` and `F79`:
-/// - `F68`: Cross-page sentence highlighting excludes unrelated notes on every participating page.
-/// - `F69`: Phrase extraction requires TEI namespace eligibility and non-empty counted token spans.
-/// - `F70`: `breaksMarkup` rejects unclosed non-self-closing tags such as `<lb>` inside `<p>`.
-/// - `F71`: Short valid multi-word transcriptions (`<p>We go</p>`) are not flagged as blank-page statements.
-/// - `F72`: Header serialization emits uncompensated `letter-spacing`; final CSS rendering compensates once.
-/// - `F73`: Header extraction/rebuilding preserves namespace-qualified `<t:rendition>`, wrapper attributes, and metadata.
-/// - `F74`: CSS2 §8.3.1 margin collapsing sums largest positive and most negative margins.
-/// - `F75`: Percentage and relative `line-height` resolve in the parent's coordinate system before inheritance.
-/// - `F76`: Logical and physical margins preserve deterministic declaration order across `closing` and `cascade`.
-/// - `F77`: Equal font-size steps break ties deterministically by `(distance, numericSuffix, utf8Key)`.
-/// - `F79`: Bulk sibling `TEIRenderer.encodings(of:at:)` matches single-word queries cleanly at 200-word scale.
-final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
+/// Regression tests for TEI projection, faults, rendition cascade, and sibling encodings:
+/// - Cross-page sentence highlighting excludes unrelated notes on every participating page.
+/// - Phrase extraction requires TEI namespace eligibility and non-empty counted token spans.
+/// - `breaksMarkup` rejects unclosed non-self-closing tags such as `<lb>` inside `<p>`.
+/// - Short valid multi-word transcriptions (`<p>We go</p>`) are not flagged as blank-page statements.
+/// - Header serialization emits uncompensated `letter-spacing`; final CSS rendering compensates once.
+/// - Header extraction/rebuilding preserves namespace-qualified `<t:rendition>`, wrapper attributes, and metadata.
+/// - CSS2 §8.3.1 margin collapsing sums largest positive and most negative margins.
+/// - Percentage and relative `line-height` resolve in the parent's coordinate system before inheritance.
+/// - Logical and physical margins preserve deterministic declaration order across `closing` and `cascade`.
+/// - Equal font-size steps break ties deterministically by `(distance, numericSuffix, utf8Key)`.
+/// - Bulk sibling `TEIRenderer.encodings(of:at:)` matches single-word queries cleanly at 200-word scale.
+final class TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
 
-  // MARK: - F68: Cross-page sentence highlighting excludes unrelated notes
+  // MARK: - Cross-page sentence highlighting excludes unrelated notes
 
   func testF68CrossPageQuoteExcludesNotesOnBothPages() throws {
     let xml = """
@@ -85,7 +85,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
     XCTAssertEqual(words.map(\.word.surface), ["We", "go"])
   }
 
-  // MARK: - F69: Phrase extraction requires TEI namespace & counted token spans
+  // MARK: - Phrase extraction requires TEI namespace & counted token spans
 
   func testF69PhrasesIgnoreForeignNamespaceAndExcludedOnlyContent() {
     let markup = #"""
@@ -104,7 +104,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
     XCTAssertEqual(phrases.first?.surface, "good day")
   }
 
-  // MARK: - F70: Unclosed non-self-closing tags rejected by breaksMarkup
+  // MARK: - Unclosed non-self-closing tags rejected by breaksMarkup
 
   func testF70BreaksMarkupRejectsUnclosedLineBreakTag() {
     XCTAssertTrue(TEIRenderer.breaksMarkup("<p>x<lb></p>", from: "<p>x<lb/></p>"))
@@ -114,7 +114,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
     XCTAssertFalse(TEIRenderer.breaksMarkup("<p>ok<gap></gap></p>", from: "<p>ok</p>"))
   }
 
-  // MARK: - F71: Short valid multi-word text is not flagged as literalBlank
+  // MARK: - Short valid multi-word text is not flagged as literalBlank
 
   func testF71LiteralBlankRequiresOneQualifyingTokenAndNoOtherReadingLines() {
     let twoWords = TEIPage(label: "1", facsimileURL: "", lines: [], markup: "<p>We go</p>")
@@ -134,7 +134,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
     XCTAssertTrue(TEIRenderer.faults(in: blankWithFolio).contains { $0.kind == .literalBlank })
   }
 
-  // MARK: - F72: Letter-spacing compensation applied exactly once
+  // MARK: - Letter-spacing compensation applied exactly once
 
   func testF72HeaderSerializationIsUncompensatedAndRenderCompensatesOnce() throws {
     let xml = #"""
@@ -163,7 +163,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
     XCTAssertEqual(TEIRendition.css(from: line.rend), "letter-spacing:0.1em;margin-inline-end:-0.1em;")
   }
 
-  // MARK: - F73: Namespace-qualified renditions and header metadata preserved
+  // MARK: - Namespace-qualified renditions and header metadata preserved
 
   func testF73RebuildingHeaderPreservesPrefixedRenditionAndMetadata() {
     let doc = #"""
@@ -192,7 +192,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
     XCTAssertTrue(joined.contains(#"xml:id="size-1""#), joined)
   }
 
-  // MARK: - F74: CSS2 §8.3.1 negative margin collapsing
+  // MARK: - CSS2 §8.3.1 negative margin collapsing
 
   func testF74NegativeMarginsCollapseToSumOfMaxPositiveAndMinNegative() {
     XCTAssertEqual(
@@ -219,7 +219,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
       "2px")
   }
 
-  // MARK: - F75: Percentage line-height resolved in parent coordinate system
+  // MARK: - Percentage line-height resolved in parent coordinate system
 
   func testF75PercentageLineHeightResolvesBeforeInheritanceWhileUnitlessStaysMultiplier() {
     let pctBlock = TEIRendition.cascade(
@@ -242,7 +242,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
     XCTAssertEqual(try XCTUnwrap(TEIRendition.leading(of: outOfRange)), 0.6, accuracy: 1e-12)
   }
 
-  // MARK: - F76: Deterministic logical/physical margin precedence
+  // MARK: - Deterministic logical/physical margin precedence
 
   func testF76ClosingAndCascadePreserveLogicalPhysicalMarginOrder() {
     let outerA = "css:margin-bottom=1em css:margin-block-end=2em"
@@ -260,7 +260,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
       "css:margin-bottom=1em css:margin-block-end=2em")
   }
 
-  // MARK: - F77: Deterministic bodyLeading tie-breaking
+  // MARK: - Deterministic bodyLeading tie-breaking
 
   func testF77BodyLeadingBreaksEqualFontSizeTiesDeterministically() {
     let declarations: [String: String] = [
@@ -285,7 +285,7 @@ final class Wave58TEIProjectionFaultsRenditionAndEncodingTests: XCTestCase {
     }
   }
 
-  // MARK: - F79: Indexed bulk sibling encoding lookup
+  // MARK: - Indexed bulk sibling encoding lookup
 
   func testF79BulkSiblingEncodingsMatchSingleQueriesAcrossTwoHundredWords() throws {
     let wordsXML = (0..<200).map { i -> String in

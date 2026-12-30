@@ -118,7 +118,7 @@
 
       /// Active non-empty namespace prefix bindings inherited from enclosing
       /// elements, sorted deterministically by prefix and excluding the
-      /// built-in `"xml"` prefix (`F08`).
+      /// built-in `"xml"` prefix.
       func activePrefixBindings() -> [(prefix: String, uri: String)] {
         active.compactMap { prefix, uri -> (prefix: String, uri: String)? in
           guard !prefix.isEmpty, prefix != "xml", !uri.isEmpty else { return nil }
@@ -457,7 +457,7 @@
 
     /// Strips any attribute named `name` from a single opening or self-closing XML tag,
     /// scanning quote-aware on UTF-8 bytes so matching text inside another attribute's
-    /// value is untouched and surrounding/closing whitespace is preserved (`F61`).
+    /// value is untouched and surrounding/closing whitespace is preserved.
     static func strippingAttribute(_ name: String, from tag: String) -> String {
       let utf8 = tag[...].utf8
       guard isOpeningElementTag(utf8) else {
@@ -593,7 +593,7 @@
 
     /// Parses an XML tag token (skipping comments, CDATA, PIs, and declarations)
     /// into its local name, optional namespace prefix, raw qualified name,
-    /// closing flag, and self-closing flag using UTF-8 byte checks (`F45`).
+    /// closing flag, and self-closing flag using UTF-8 byte checks.
     static func tagInfo(of token: Substring) -> (
       name: String, prefix: String?, rawName: String, isClosing: Bool, isSelfClosing: Bool
     )? {

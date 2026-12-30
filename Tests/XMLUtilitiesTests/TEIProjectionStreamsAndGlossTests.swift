@@ -1,13 +1,13 @@
 import XCTest
 import XMLUtilities
 
-/// Regression tests for Wave 10 WP-10I (Audit Findings #15-Swift and #16):
+/// Regression tests for TEI projection streams and cross-page gloss resolution:
 /// stream-aware sentence projection, stream-local sentence chaining and
 /// adjacency checks across intervening notes/furniture, and cross-page
 /// broken-word surface resolution in `TEIRenderer.quoteWords`.
-final class Wave10TEIProjectionStreamsAndGlossTests: XCTestCase {
+final class TEIProjectionStreamsAndGlossTests: XCTestCase {
 
-  // MARK: - Finding #15-Swift: Intra-page sentence stream isolation
+  // MARK: - Intra-page sentence stream isolation
 
   func testIntraPageSplitBodySentenceAroundNoteKeepsOneNumberAndExcludesNote() throws {
     let xml = """
@@ -110,7 +110,7 @@ final class Wave10TEIProjectionStreamsAndGlossTests: XCTestCase {
       ["orphan"])
   }
 
-  // MARK: - Finding #15-Swift: Cross-page sentence continuation across notes
+  // MARK: - Cross-page sentence continuation across notes
 
   func testCrossPageSplitBodySentenceChainsAcrossIndependentNoteOnNextPage() throws {
     let xml = """
@@ -180,7 +180,7 @@ final class Wave10TEIProjectionStreamsAndGlossTests: XCTestCase {
     XCTAssertEqual(spanningWords.map(\.word.surface), ["alpha", "beta"])
   }
 
-  // MARK: - Finding #15-Swift: Stream-local consecutive-sentence helper
+  // MARK: - Stream-local consecutive-sentence helper
 
   func testStreamLocalConsecutiveSentenceHelperTreatsNoteSeparatedBodySentencesAsConsecutive() throws {
     let xml = """
@@ -305,7 +305,7 @@ final class Wave10TEIProjectionStreamsAndGlossTests: XCTestCase {
         in: pages))
   }
 
-  // MARK: - Finding #16: Cross-page broken-word surface resolution in quoteWords
+  // MARK: - Cross-page broken-word surface resolution in quoteWords
 
   func testQuoteWordsResolvesCrossPageBrokenWordAndPreservesOpeningIdentity() throws {
     let xml = """

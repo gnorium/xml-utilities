@@ -14,7 +14,7 @@ final class ThreeWayMergeTests: XCTestCase {
   }
 
   /// Lines with an unchanged line between them merge; neighboring lines
-  /// conflict, as in diff3 and Git. Leading indentation is preserved verbatim (`F06`).
+  /// conflict, as in diff3 and Git. Leading indentation is preserved verbatim.
   func testOnlyLinesApartMerge() {
     let one = Self.base.replacingOccurrences(of: "One", with: "Uno")
     XCTAssertEqual(

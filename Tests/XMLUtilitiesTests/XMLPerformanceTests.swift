@@ -2,12 +2,12 @@ import XCTest
 
 @testable import XMLUtilities
 
-/// Regression and performance tests for Wave 38 WP-38F (Findings #7 and #8):
+/// Regression and performance tests for XML formatting and namespace scanning:
 /// linear-time `PrettyItem.breakability(in:)` across long runs of consecutive
 /// XML comments, O(1) active-table `TEIMarkup.NamespaceStack` with undo logs,
 /// and consistent `TEIMarkup.maxNestingDepth` (512) enforcement across linear
 /// content/span/opening-tag scanners.
-final class Wave38XMLPerformanceTests: XCTestCase {
+final class XMLPerformanceTests: XCTestCase {
 
   // MARK: - Deterministic PRNG
 
@@ -31,7 +31,7 @@ final class Wave38XMLPerformanceTests: XCTestCase {
     }
   }
 
-  // MARK: - #7: Linear-time breakability & 20,000 consecutive comments
+  // MARK: - Linear-time breakability & 20,000 consecutive comments
 
   func testTwentyThousandConsecutiveCommentsFormatAndPrettifyInLinearTime() {
     let commentCount = 20_000
@@ -233,7 +233,7 @@ final class Wave38XMLPerformanceTests: XCTestCase {
     }
   }
 
-  // MARK: - #8: Nesting depth enforcement & O(1) NamespaceStack
+  // MARK: - Nesting depth enforcement & O(1) NamespaceStack
 
   func testTwentyThousandDeepNestingRejectedFastAcrossAllLinearScanners() {
     let depth = 20_000

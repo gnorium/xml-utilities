@@ -151,7 +151,7 @@
       "etym", "lang", "mentioned", "gloss", "re", "oRef", "pRef", "hom",
     ]
 
-    /// Explicit TEI P5 header element allowlist for `Context.header` (`F18`).
+    /// Explicit TEI P5 header element allowlist for `Context.header`.
     /// Strict subset of `allowedTEIElements` covering TEI header metadata,
     /// bibliographic/manuscript descriptions, encoding/profile/revision
     /// declarations, and legitimate inline/prose elements within header blocks,
@@ -209,7 +209,7 @@
 
     /// Safe Presentation MathML elements permitted strictly inside `<formula>`
     /// when in `http://www.w3.org/1998/Math/MathML`, synchronized 1-to-1 with
-    /// `TEIRenderer` (`F25`). Rejects `maction` and any HTML/SVG-encoded
+    /// `TEIRenderer`. Rejects `maction` and any HTML/SVG-encoded
     /// `annotation-xml` (`annotation-xml` is separately gated to
     /// `encoding="application/tei+xml"` inside `<semantics>` holding TEI `<gap>`).
     private static let allowedMathMLElements: Set<String> = [
@@ -222,7 +222,7 @@
     /// Explicit Presentation MathML attribute allowlist covering MathML Core,
     /// `<math>`, `<annotation>`, `<mfenced>` (`open`, `close`, `separators`),
     /// and `<menclose>` (`notation`), rejecting arbitrary unknown attributes on
-    /// MathML elements (`F25`).
+    /// MathML elements.
     private static let allowedMathMLAttributes: Set<String> = [
       "id", "class", "style", "dir", "displaystyle", "scriptlevel", "intent", "arg",
       "display", "alttext",

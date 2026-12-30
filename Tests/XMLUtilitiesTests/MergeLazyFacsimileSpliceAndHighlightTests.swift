@@ -2,16 +2,16 @@ import XCTest
 
 @testable import XMLUtilities
 
-/// Verification and performance regression tests for Wave 48 WP-48C:
-/// - F02: Iterative worklist `ThreeWayMerge` with balanced duplicate anchors and cumulative work budget.
-/// - F04: Reusable `TEIRenderer.PageRangeIndex` and lazy selective-facsimile `pageDocument` / `excerpt`.
-/// - F05: Single-pass `TEIRenderer.replacingPages`, `TEIFacsimile.surfaceIndex`, `replacingSurfaces`, and `laying`.
-/// - F09: `TEIProjection.PageWordIndex` and sorted-interval endpoint-sweep highlighting.
-final class Wave48MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
+/// Verification and performance regression tests for merge, facsimile splicing, and highlighting:
+/// - Iterative worklist `ThreeWayMerge` with balanced duplicate anchors and cumulative work budget.
+/// - Reusable `TEIRenderer.PageRangeIndex` and lazy selective-facsimile `pageDocument` / `excerpt`.
+/// - Single-pass `TEIRenderer.replacingPages`, `TEIFacsimile.surfaceIndex`, `replacingSurfaces`, and `laying`.
+/// - `TEIProjection.PageWordIndex` and sorted-interval endpoint-sweep highlighting.
+final class MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
 
-  // MARK: - F02: ThreeWayMerge Iterative Worklist, Balanced Anchors & Work Budget
+  // MARK: - ThreeWayMerge Iterative Worklist, Balanced Anchors & Work Budget
 
-  /// Reproduces the Audit #48 F02 adversarial 15,001-line case: 5,000 distinct
+  /// Exercises the adversarial 15,001-line case: 5,000 distinct
   /// repeated line pairs in descending lexical order separated and bracketed by
   /// version-specific lines. Previously incurred ~4,334 nested recursive frames
   /// and ~73.7M occurrence-map visits; now balances splits iteratively in milliseconds.
@@ -109,7 +109,7 @@ final class Wave48MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
     }
   }
 
-  // MARK: - F04: PageRangeIndex & Lazy Selective Facsimile Extraction
+  // MARK: - PageRangeIndex & Lazy Selective Facsimile Extraction
 
   private func makeBook(pageCount: Int, paddingBytesPerSurface: Int = 256) -> String {
     let pad = String(repeating: "x", count: paddingBytesPerSurface)
@@ -208,7 +208,7 @@ final class Wave48MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
     XCTAssertFalse(page1.contains(#"xml:id="z-extra""#))
   }
 
-  // MARK: - F05: Single-Pass Batch `replacingPages` & `replacingSurfaces`
+  // MARK: - Single-Pass Batch `replacingPages` & `replacingSurfaces`
 
   func testBatchReplacingPagesMatchesSequentialReplacingPageByteForByte() throws {
     var book = #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>"#
@@ -337,7 +337,7 @@ final class Wave48MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
     XCTAssertFalse(renamedMarkup.contains(##"facs="#wz1""##))
   }
 
-  // MARK: - F09: PageWordIndex & Sorted-Interval Endpoint-Sweep Highlighting
+  // MARK: - PageWordIndex & Sorted-Interval Endpoint-Sweep Highlighting
 
   private static func legacyHighlight(at offset: Int, in highlights: [TEIHighlight]) -> TEIHighlight.Kind? {
     let holding = highlights.filter { $0.range.contains(offset) }

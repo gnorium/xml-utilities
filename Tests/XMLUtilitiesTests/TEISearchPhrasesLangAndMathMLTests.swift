@@ -1,25 +1,25 @@
 import XCTest
 import XMLUtilities
 
-/// Wave 54 `WP-54B` unit tests for `XMLUtilities`:
-/// - `F03` / `F16`: Shared WASI-safe `TEIRenderer` / `TEISearchNormalization` folding,
+/// Unit tests for `XMLUtilities` search folding, phrases, language inheritance, and MathML:
+/// - Shared WASI-safe `TEIRenderer` / `TEISearchNormalization` folding,
 ///   NFC canonicalization (Latin, Greek monotonic/polytonic capitals, Cyrillic),
 ///   ligature expansion, long `ſ`, apostrophe folding, and non-overlapping match counts.
-/// - `F15`: `TEIRenderer.searchablePageText(of:)` built on `TEIMarkup.document`
+/// - `TEIRenderer.searchablePageText(of:)` built on `TEIMarkup.document`
 ///   (`>` in quoted attributes, `<choice>` original readings, named + numeric entities,
 ///   spaced `break = "no"`, `</p>` vs `</pc>`, MathML tokens, header/facsimile exclusion).
-/// - `F19`: Unique `pageIndex` ordinals preserved separately from IIIF `serviceID`
+/// - Unique `pageIndex` ordinals preserved separately from IIIF `serviceID`
 ///   when multiple `<pb>` elements share one IIIF image service.
-/// - `F29`: Nested `<phr>` expressions retain outer phrases, `occurrenceIndex`,
+/// - Nested `<phr>` expressions retain outer phrases, `occurrenceIndex`,
 ///   and collision-free `stableKey`.
-/// - `F58`: `TEIRenderer.documentLanguage(of:fallback:)` and `TEIRenderer.language(in:)`
+/// - `TEIRenderer.documentLanguage(of:fallback:)` and `TEIRenderer.language(in:)`
 ///   inherit `<TEI xml:lang>`, honor explicit `xml:lang=""` reset, and ignore body
 ///   `<langUsage>`.
-/// - `F87`: `TEIMath.attributes` preserves root (`dir`, `displaystyle`, `mathcolor`,
+/// - `TEIMath.attributes` preserves root (`dir`, `displaystyle`, `mathcolor`,
 ///   `mathbackground`, `mathsize`, `xml:lang`) and descendant presentation attributes.
-final class Wave54TEISearchPhrasesLangAndMathMLTests: XCTestCase {
+final class TEISearchPhrasesLangAndMathMLTests: XCTestCase {
 
-  // MARK: - F03 & F16: Unified Search Folding & Non-Overlapping Counts
+  // MARK: - Unified Search Folding & Non-Overlapping Counts
 
   func testF03AndF16UnifiedSearchFoldingCoversNFCGreekCapitalsLigaturesAndLongS() {
     // NFC vs NFD Latin & ligature followed by combining acute mark.
@@ -80,7 +80,7 @@ final class Wave54TEISearchPhrasesLangAndMathMLTests: XCTestCase {
     XCTAssertEqual(TEIRenderer.countNonOverlappingMatches(needleFolded: hay + [0x61], inFolded: hay), 0)
   }
 
-  // MARK: - F15: Tokenizer-Backed searchablePageText(of:)
+  // MARK: - Tokenizer-Backed searchablePageText(of:)
 
   func testF15SearchablePageTextHandlesAttributesChoiceEntitiesBreaksAndPC() {
     let fragment = #"""
@@ -103,7 +103,7 @@ final class Wave54TEISearchPhrasesLangAndMathMLTests: XCTestCase {
     XCTAssertTrue(text.contains("fine x + 1"), text)
   }
 
-  // MARK: - F19: Distinct Page Ordinals Sharing One IIIF Service
+  // MARK: - Distinct Page Ordinals Sharing One IIIF Service
 
   func testF19PagesSharingOneIIIFServiceRetainDistinctOrdinals() {
     let service = "https://example.org/iiif/opening1"
@@ -126,7 +126,7 @@ final class Wave54TEISearchPhrasesLangAndMathMLTests: XCTestCase {
     XCTAssertNotEqual(pages[0].pageIndex, pages[1].pageIndex)
   }
 
-  // MARK: - F29: Nested Phrases Retain Outer Phrase & Stable Key
+  // MARK: - Nested Phrases Retain Outer Phrase & Stable Key
 
   func testF29NestedPhrasesPreserveOuterExpressionAndAssignStableKeys() {
     let page = TEIPage(
@@ -151,7 +151,7 @@ final class Wave54TEISearchPhrasesLangAndMathMLTests: XCTestCase {
     XCTAssertEqual(Set(phrases.map(\.stableKey)).count, 5)
   }
 
-  // MARK: - F58: Root xml:lang Inheritance, Explicit Reset & Header-Only langUsage
+  // MARK: - Root xml:lang Inheritance, Explicit Reset & Header-Only langUsage
 
   func testF58DocumentLanguageInheritsRootResetsExplicitlyAndIgnoresBodyLangUsage() {
     let rootInherited = #"""
@@ -181,7 +181,7 @@ final class Wave54TEISearchPhrasesLangAndMathMLTests: XCTestCase {
     XCTAssertEqual(TEIRenderer.documentLanguage(of: bodyLangUsageIgnored, fallback: "eng"), "eng")
   }
 
-  // MARK: - F87: MathML Root & Descendant Presentation Attributes
+  // MARK: - MathML Root & Descendant Presentation Attributes
 
   func testF87MathMLPreservesRootAndDescendantPresentationAttributes() throws {
     let xml = #"""

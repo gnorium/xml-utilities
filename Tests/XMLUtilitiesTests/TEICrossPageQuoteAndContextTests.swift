@@ -1,10 +1,10 @@
 import XCTest
 import XMLUtilities
 
-/// Regression tests for P1 and P2 findings in XMLUtilities (Section 2 audit).
-final class AstraXMLAuditTests: XCTestCase {
+/// Regression tests for cross-page broken-word quotes, context inheritance, and TEI parallel assembly in XMLUtilities.
+final class TEICrossPageQuoteAndContextTests: XCTestCase {
 
-  // MARK: - P1 #1: Broken-word quote round-trip across pages
+  // MARK: - Broken-word quote round-trip across pages
 
   func testBrokenWordQuoteRoundTripAcrossPagesHighlightsEveryParticipatingPage() throws {
     let xml = """
@@ -82,7 +82,7 @@ final class AstraXMLAuditTests: XCTestCase {
     XCTAssertEqual(marks["https://example.org/iiif/p3"]?.filter { $0.kind == .title }.map(\.range), [0..<5])
   }
 
-  // MARK: - P1 #2: Intervening notes keep independent broken-word state
+  // MARK: - Intervening notes keep independent broken-word state
 
   func testInterveningNotesKeepIndependentBrokenWordState() {
     let splitInNote = """
@@ -113,7 +113,7 @@ final class AstraXMLAuditTests: XCTestCase {
     XCTAssertEqual(words3.map(\.surface), ["abkl", "cdij", "efgh"])
   }
 
-  // MARK: - P1 #3: Broken-word highlights & containment exclude intervening text
+  // MARK: - Broken-word highlights & containment exclude intervening text
 
   func testBrokenWordHighlightsAndContainmentExcludeInterveningNote() throws {
     let xml = """
@@ -172,7 +172,7 @@ final class AstraXMLAuditTests: XCTestCase {
     XCTAssertFalse(multiTitled.contains("gloss"))
   }
 
-  // MARK: - P1 #4: Continuation detection and exclusion parity
+  // MARK: - Continuation detection and exclusion parity
 
   func testContinuationOwnershipParityAcrossHeaderAndLeadingPunctuation() throws {
     let xml = """
@@ -205,7 +205,7 @@ final class AstraXMLAuditTests: XCTestCase {
       "Before “ here.")
   }
 
-  // MARK: - P1 #5 & P2 root-tag discovery: PIs, comments, and qualified <tei:pb>
+  // MARK: - Root-tag discovery: PIs, comments, and qualified <tei:pb>
 
   func testProcessingInstructionsAndQualifiedTEIPageBreaksAgreeAcrossAPIs() throws {
     let xml = """
@@ -256,7 +256,7 @@ final class AstraXMLAuditTests: XCTestCase {
     XCTAssertNil(foreignSide.tag)
   }
 
-  // MARK: - P1 #6: Inherited xml:lang and xml:space context on page rendering
+  // MARK: - Inherited xml:lang and xml:space context on page rendering
 
   func testInheritedXMLLangAndSpaceContextPreservedWithoutShiftingEditOffsets() throws {
     let xml = """
@@ -299,7 +299,7 @@ final class AstraXMLAuditTests: XCTestCase {
     XCTAssertEqual(TEIRenderer.phrases(of: scopedPage).first?.language, "eng")
   }
 
-  // MARK: - P1 #7: Quote-aware facs extraction when folding <pb>
+  // MARK: - Quote-aware facs extraction when folding <pb>
 
   func testLayingPageCopiesRealFacsAttributeIgnoringQuotedFacsInOtherAttributes() throws {
     let xml = """
@@ -317,7 +317,7 @@ final class AstraXMLAuditTests: XCTestCase {
       "https://example.org/iiif/right/full/max/0/default.jpg")
   }
 
-  // MARK: - P1 #8: TEIParallel placeholder boundaries, pageIndex validation, and ID reservation
+  // MARK: - TEIParallel placeholder boundaries, pageIndex validation, and ID reservation
 
   func testTEIParallelRejectsCombiningMarkOnPlaceholderBoundaryAndOutOfBoundsPageIndex() throws {
     let source = """
@@ -386,7 +386,7 @@ final class AstraXMLAuditTests: XCTestCase {
     XCTAssertTrue(page2.contains(##"<hi corresp="#p1.e4">"##))
   }
 
-  // MARK: - P2 fixes
+  // MARK: - Rendering, normalization, and scaling edge cases
 
   func testLineEndingsNormalizeConsistentlyAcrossRenderModes() {
     let markup = "<p xml:space=\"preserve\">a\r\nb\rc</p>"

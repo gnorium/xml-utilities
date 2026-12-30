@@ -63,13 +63,13 @@
     }
 
     /// UTF-8 byte-exact equality (never Unicode canonically normalized), preserving
-    /// NFC vs NFD editorial edits across whole-page, surface, and batch gates (`F07`).
+    /// NFC vs NFD editorial edits across whole-page, surface, and batch gates.
     public static func bytesEqual(_ lhs: String, _ rhs: String) -> Bool {
       lhs.utf8.elementsEqual(rhs.utf8)
     }
 
     /// True when `lhs` and `rhs` match byte-for-byte either raw or after
-    /// `XMLFormatter.formatted(_:)` layout normalization (`F07`).
+    /// `XMLFormatter.formatted(_:)` layout normalization.
     public static func equalsFormattedOrRaw(_ lhs: String, _ rhs: String) -> Bool {
       bytesEqual(lhs, rhs) || bytesEqual(formatted(lhs), formatted(rhs))
     }
@@ -105,7 +105,7 @@
       TEIMarkup.attributes(in: tag)[name] ?? ""
     }
 
-    /// XML 1.0 character validation error thrown by strict escaping helpers (`F44`).
+    /// XML 1.0 character validation error thrown by strict escaping helpers.
     public struct XMLCharacterError: Error, Sendable, Equatable {
       public let scalarValue: UInt32
       public let byteOffset: Int
@@ -174,15 +174,15 @@
     /// `&lt;`, combining marks following `;` (e.g. `&#101;\u{0301}`) never fuse
     /// with the terminator, arbitrarily zero-padded numeric references decode
     /// without artificial length cutoffs, and numeric references outside the
-    /// XML 1.0 `Char` production are left undecoded (`F44`).
+    /// XML 1.0 `Char` production are left undecoded.
     public static func decodingEntities(_ text: String) -> String {
       decodeEntities(text, normalizeAttributeWhitespace: false)
     }
 
-    /// Decodes an XML attribute value per XML 1.0 §2.11 and §3.3.3 (`F43`):
+    /// Decodes an XML attribute value per XML 1.0 §2.11 and §3.3.3:
     /// literal `\r\n`, `\r`, `\n`, and `\t` normalize to single `0x20` spaces
     /// while numeric character references (`&#9;`, `&#10;`, `&#13;`) preserve
-    /// their referenced scalars, and illegal XML 1.0 numeric refs are rejected (`F44`).
+    /// their referenced scalars, and illegal XML 1.0 numeric refs are rejected.
     static func decodingAttributeValue(_ text: String) -> String {
       decodeEntities(text, normalizeAttributeWhitespace: true)
     }
@@ -658,7 +658,7 @@
     /// True when parsing stopped because element nesting (including repeated
     /// unmatched closing tags) exceeded `TEIMarkup.maxNestingDepth`.
     var exceededNestingLimit = false
-    /// Cached bottom-up subtree metrics (`F42`): eliminates O(2^depth) edge recursion.
+    /// Cached bottom-up subtree metrics: eliminates O(2^depth) edge recursion.
     private var cachedPrintsText: Bool?
     private var cachedEdges: (PrettyItem.Projection, PrettyItem.Projection)?
 
@@ -681,7 +681,7 @@
     }
 
     /// Computes and caches `printsText` and `edges` for this node and all
-    /// descendants in one iterative bottom-up post-order pass (`O(N)` visits, `F42`).
+    /// descendants in one iterative bottom-up post-order pass (`O(N)` visits).
     func computeSubtreeMetrics() {
       var stack: [(node: PrettyNode, expanded: Bool)] = [(self, false)]
       while let entry = stack.popLast() {
@@ -1021,7 +1021,7 @@
     }
 
     /// What stands at each edge of this node kept whole, for the
-    /// projection: cached in one bottom-up post-order pass (`F42`).
+    /// projection: cached in one bottom-up post-order pass.
     var edges: (PrettyItem.Projection, PrettyItem.Projection) {
       if let cachedEdges { return cachedEdges }
       computeSubtreeMetrics()

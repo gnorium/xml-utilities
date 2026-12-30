@@ -3,27 +3,27 @@ import XCTest
 
 @testable import XMLUtilities
 
-/// Wave 50 `WP-50A` unit tests for `XMLUtilities`:
-/// - `F06`: `ThreeWayMerge` preserves mixed-content indentation & trailing whitespace
+/// Unit tests for `XMLUtilities` merge, parallel assembly, and MathML normalization:
+/// - `ThreeWayMerge` preserves mixed-content indentation & trailing whitespace
 ///   under both default (`exact: true`) and decoupled-key (`exact: false`) modes.
-/// - `F07`: `XMLFormatter.bytesEqual` and `XMLFormatter.equalsFormattedOrRaw`
+/// - `XMLFormatter.bytesEqual` and `XMLFormatter.equalsFormattedOrRaw`
 ///   distinguish canonically equivalent NFC vs NFD UTF-8 spellings.
-/// - `F08`: `TEIParallel` preserves inherited `xmlns:*` bindings onto `<TEI>` and
+/// - `TEIParallel` preserves inherited `xmlns:*` bindings onto `<TEI>` and
 ///   enforces namespace-aware XML validation (`validateWellFormedXML`, `check`).
-/// - `F09`: `TEIParallel.assembleDocument(includedPages:...)` keeps enclosing
+/// - `TEIParallel.assembleDocument(includedPages:...)` keeps enclosing
 ///   ancestors balanced across omitted pages (only A, only B, middle omitted, empty).
-/// - `F22`: CDATA sections are classified as literal character data in `TEIParallel`.
-/// - `F23`: Interior inline spaces inserted or removed by translations are honored
+/// - CDATA sections are classified as literal character data in `TEIParallel`.
+/// - Interior inline spaces inserted or removed by translations are honored
 ///   without corrupting outer formatting whitespace or `xml:space="preserve"` blocks.
-/// - `F24`: Injective `⟦` → `⟦⟦` placeholder escaping survives literal `⟦1⟧` notation.
-/// - `F25`: `<mfenced>` lowers to MathML Core `<mrow>`/`<mo>` and `<menclose>`
+/// - Injective `⟦` → `⟦⟦` placeholder escaping survives literal `⟦1⟧` notation.
+/// - `<mfenced>` lowers to MathML Core `<mrow>`/`<mo>` and `<menclose>`
 ///   preserves radical (`<msqrt>`) and enclosure notations with synchronized policy.
-final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
+final class XMLMergeParallelAndMathMLTests: XCTestCase {
   private let resp = TEIParallel.Responsibility(
     language: "en", languageName: "English", translator: "gnorium serenade s1",
     model: "deepseek/test", source: "madrigal m1")
 
-  // MARK: - F06: Byte-Exact Mixed-Content Whitespace Preservation
+  // MARK: - Byte-Exact Mixed-Content Whitespace Preservation
 
   func testF06ThreeWayMergePreservesSignificantMixedContentWhitespace() {
     let base = "<p xml:space=\"preserve\">A\n  B  \nC</p>"
@@ -59,7 +59,7 @@ final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
     }
   }
 
-  // MARK: - F07: Byte-Exact Equality Helpers
+  // MARK: - Byte-Exact Equality Helpers
 
   func testF07XMLFormatterByteEqualityDistinguishesNFCAndNFD() {
     let nfc = "<p>caf\u{E9}</p>"
@@ -72,7 +72,7 @@ final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
     XCTAssertFalse(XMLFormatter.equalsFormattedOrRaw("<div><p>caf\u{E9}</p></div>", "<div>\n  <p>cafe\u{301}</p>\n</div>"))
   }
 
-  // MARK: - F08: Inherited XML Namespace Bindings & Namespace-Aware Validation
+  // MARK: - Inherited XML Namespace Bindings & Namespace-Aware Validation
 
   func testF08PrefixedTEISourcePreservesInheritedNamespacesAndValidates() throws {
     let source = """
@@ -104,7 +104,7 @@ final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
     XCTAssertFalse(TEIParallel.check(translation: unbound, of: source).isEmpty)
   }
 
-  // MARK: - F09: Ancestor-Balanced Partial Translation Assembly
+  // MARK: - Ancestor-Balanced Partial Translation Assembly
 
   func testF09PartialTranslationBalancesEnclosingAncestorsAcrossOmittedPages() throws {
     let source = """
@@ -178,7 +178,7 @@ final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
     XCTAssertEqual(idOccurrences, 1, "Shared ancestor xml:id must not be duplicated across omitted middle page")
   }
 
-  // MARK: - F22: CDATA as Literal Character Data
+  // MARK: - CDATA as Literal Character Data
 
   func testF22CDATAOnlyPageProducesTranslatableSegmentWithoutEntityDecoding() throws {
     let source = """
@@ -203,7 +203,7 @@ final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
     XCTAssertEqual(rendered.first?.lines.map(\.text), ["Hello", "<literal> &lt; translated"])
   }
 
-  // MARK: - F23: Semantic Inline Whitespace Preservation
+  // MARK: - Semantic Inline Whitespace Preservation
 
   func testF23InlineWhitespaceInsertionRemovalAndOuterFormatting() throws {
     // 1. Inserting a space where the source had adjacent inline tags.
@@ -262,7 +262,7 @@ final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
     XCTAssertTrue(presOut.contains("</hi>  </p>"), presOut)
   }
 
-  // MARK: - F24: Injective Placeholder Escaping
+  // MARK: - Injective Placeholder Escaping
 
   func testF24LiteralEditorialPlaceholderNotationRoundTripsInjectively() throws {
     let source = """
@@ -317,7 +317,7 @@ final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
       ["Liste ⟦1⟧", "X ⟦⟦1⟧ Y ⟦2⟧", "Bord ⟦Z"])
   }
 
-  // MARK: - F25: MathML <mfenced> & <menclose> Normalization & Policy Synchronization
+  // MARK: - MathML <mfenced> & <menclose> Normalization & Policy Synchronization
 
   func testF25MathMLMencloseAndMfencedNormalizeWithoutLosingSemantics() throws {
     let mathNS = #"xmlns="http://www.w3.org/1998/Math/MathML""#

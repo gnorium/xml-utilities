@@ -24,7 +24,7 @@
 
     /// Stable unique identity for this phrase: its non-empty `xml:id`, or its
     /// full member range plus occurrence ordinal (`firstLine:firstWord-lastLine:lastWord#ordinal`).
-    /// Prevents nested expressions `(A B) C` sharing a first word from colliding (`F29`).
+    /// Prevents nested expressions `(A B) C` sharing a first word from colliding.
     public var stableKey: String {
       if !id.isEmpty { return id }
       guard let first = words.first, let last = words.last else {
@@ -53,7 +53,7 @@
     /// A page's phrases, each with the words it holds (a TEI `<w>` or `<m>`
     /// with a non-empty counted projection span inside a TEI `<phr>`, its
     /// first part on this page); a phrase none of whose words is counted on
-    /// the page is left out. Nested phrases are each listed (`F69`).
+    /// the page is left out. Nested phrases are each listed.
     public static func phrases(of page: TEIPage) -> [TEIPhrase] {
       let root = page.parsedRoot()
       guard !root.exceededNestingLimit else { return [] }

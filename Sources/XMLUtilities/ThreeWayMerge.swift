@@ -28,7 +28,7 @@
     /// Detailed outcome of a three-way merge including exact UTF-8 byte-level
     /// mutation indicators so overlapping identical edits (`A` and `B` both
     /// `X -> Y`) record empty deltas instead of falsely reversing `A` when `B`
-    /// is reverted (`F56`).
+    /// is reverted.
     public struct DetailedOutcome: Sendable, Equatable {
       public let outcome: Outcome
       /// `true` iff merged UTF-8 bytes differ from normalized `ours`.
@@ -89,9 +89,9 @@
     /// preserving all leading/trailing whitespace and mixed-content formatting.
     /// When `exact` is `false`, trimmed lines are used solely as alignment keys
     /// while merged output is always emitted from the original untrimmed lines,
-    /// so authoritative XML is never reconstructed from stripped strings (`F06`).
+    /// so authoritative XML is never reconstructed from stripped strings.
     /// All comparisons are UTF-8 byte-exact (never Unicode canonically normalized)
-    /// so NFC/NFD edits are preserved rather than silently dropped (`F07`).
+    /// so NFC/NFD edits are preserved rather than silently dropped.
     public static func merge(base: String, ours: String, theirs: String, exact: Bool = true) -> Outcome {
       merge(base: base, ours: ours, theirs: theirs, exact: exact, workBudget: maxWorkUnits)
     }

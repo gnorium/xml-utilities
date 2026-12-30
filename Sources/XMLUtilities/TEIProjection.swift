@@ -45,7 +45,7 @@
   public struct TEIProjection: Sendable {
     /// Reusable page-local index mapping word keys (`xml:id`, else first `@facs`
     /// zone ID), `(line, word)` positions, morpheme-containing units, sorted
-    /// sentence intervals, and non-body note/furniture spans once per page (`F09`).
+    /// sentence intervals, and non-body note/furniture spans once per page.
     public struct PageWordIndex: Sendable {
       /// Words of the page in reading order (matching `TEIRenderer.words(of:)`).
       public let words: [TEIWord]
@@ -298,7 +298,7 @@
 
       /// O(log N + k) lookup of non-body spans overlapping `envelope` that do
       /// not belong to (or enclose) `stream` and do not enclose any protected
-      /// endpoint range (`F68`).
+      /// endpoint range.
       func excludedSpans(
         for stream: TEIProjection.StreamKey,
         in envelope: Range<Int>,
@@ -1247,7 +1247,7 @@
     /// The stretch of the projection each element's counted text covers;
     /// none for an element the projection leaves out. Iterative post-order
     /// traversal bounded by `TEIMarkup.maxNestingDepth`. Shared by
-    /// `TEIPhrases` (`F69`) and `TEIEncoding` (`F79`).
+    /// `TEIPhrases` and `TEIEncoding`.
     static func measureElementSpans(_ root: TEIMarkup.Element, into spans: inout [ObjectIdentifier: Range<Int>]) {
       guard !root.exceededNestingLimit else { return }
       var stack: [(element: TEIMarkup.Element, depth: Int, visited: Bool)] = [(root, 0, false)]
@@ -1963,7 +1963,7 @@
           let nextWordIndex = pages[at + 1].wordIndex
           // Apply stream-specific span subtraction to every participating page,
           // following only the explicit sentence-part chain when one links both
-          // endpoints (`F68`).
+          // endpoints.
           var highlights: [String: [TEIHighlight]] = [:]
           let firstAnchor = first.unit.ranges[0]
           let firstStart = firstAnchor.lowerBound

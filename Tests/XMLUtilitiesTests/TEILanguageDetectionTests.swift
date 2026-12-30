@@ -1,10 +1,10 @@
 import XCTest
 import XMLUtilities
 
-/// Regression tests for Wave 11 WP-11J (Audit #16 Finding #25):
+/// Regression tests for TEI language detection:
 /// comment-safe, token-aware TEI language detection across `<text xml:lang>`
 /// and `<langUsage>` → `<language ident>`.
-final class Wave11LanguageDetectionTests: XCTestCase {
+final class TEILanguageDetectionTests: XCTestCase {
 
   func testCommentedOutLanguageBeforeActualLanguageDoesNotHijackDetection() {
     let xml = """

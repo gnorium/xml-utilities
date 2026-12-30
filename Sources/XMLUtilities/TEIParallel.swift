@@ -48,7 +48,7 @@
       public internal(set) var pointer = ""
       /// Its block's opening tag's token; nil for the page itself.
       var opening: Int?
-      /// Whether `xml:space="preserve"` is active on this segment's block (`F23`).
+      /// Whether `xml:space="preserve"` is active on this segment's block.
       var preserveSpace = false
     }
 
@@ -118,7 +118,7 @@
         case close(String)
         case empty(String)
         /// A CDATA section (`<![CDATA[...]]>`): literal character data,
-        /// never XML-entity-decoded (`F22`).
+        /// never XML-entity-decoded.
         case cdata(String)
         /// A comment, processing instruction, or declaration: kept whole.
         case other
@@ -132,23 +132,23 @@
       /// The n-th element of the body in document order, for an opening or
       /// empty tag; 0 otherwise.
       let ordinal: Int
-      /// UTF-8 byte offsets of this token within the original source XML string (`F62`).
+      /// UTF-8 byte offsets of this token within the original source XML string.
       let byteRange: Range<Int>
     }
 
-    /// An open ancestor element tracked across page boundaries (`F09`).
+    /// An open ancestor element tracked across page boundaries.
     struct OpenElement: Sendable, Equatable {
       let tokenIndex: Int
       let rawName: String
     }
 
-    /// Origin of dictionary-profile translation eligibility (`F65`).
+    /// Origin of dictionary-profile translation eligibility.
     enum DictionaryOrigin: Sendable, Equatable {
       case def
       case noteOrEtym
     }
 
-    /// Inherited open-element context propagated across page breaks (`F63`, `F64`, `F65`).
+    /// Inherited open-element context propagated across page breaks.
     struct OpenContext: Sendable, Equatable {
       let rawName: String
       let localName: String
@@ -171,14 +171,14 @@
     let pointers: [Int: String]
     /// Reverse map from `@corresp` pointer back to the opening token index.
     let tokenIndexByPointer: [String: Int]
-    /// Inherited `xmlns:prefix="uri"` bindings active on the parsed root (`<body>` or `<text>`) (`F08`).
+    /// Inherited `xmlns:prefix="uri"` bindings active on the parsed root (`<body>` or `<text>`).
     let inheritedNamespaces: [(prefix: String, uri: String)]
     /// Whether `wrapDocument` emits a surrounding `<body>...</body>` wrapper
-    /// (`false` when outer `<text>` spans `<front>`, `<body>`, and/or `<back>`, `F62`).
+    /// (`false` when outer `<text>` spans `<front>`, `<body>`, and/or `<back>`).
     let wrapsBody: Bool
-    /// Open ancestor elements immediately before each page (`F09`).
+    /// Open ancestor elements immediately before each page.
     let openStackBefore: [[OpenElement]]
-    /// Open ancestor elements immediately after each page (`F09`).
+    /// Open ancestor elements immediately after each page.
     let openStackAfter: [[OpenElement]]
     public let pages: [Page]
     /// What the root container holds before its first page: tags opened before the
@@ -291,7 +291,7 @@
       }
 
       // Resolve page-break token ranges canonically via `TEIRenderer.outerTextPageSpans(in:)`
-      // whenever the document has an outer `<text>` container (`F62`), guaranteeing
+      // whenever the document has an outer `<text>` container, guaranteeing
       // `parallel.pages.count == TEIRenderer.pages(in: teiXml).count` across `<front>`,
       // `<body>`, and `<back>`. Bare fragments without `<text>` fall back to a local scan.
       var breakRanges: [Range<Int>] = []
@@ -353,7 +353,7 @@
       }
 
       // Compute exact inherited context stacks (`isOpaque`, `spacePreserve`, `effectiveLang`,
-      // `dictionaryEligible`) immediately before each page break (`F63`, `F64`, `F65`).
+      // `dictionaryEligible`) immediately before each page break.
       var contextByBreakStart: [Int: [OpenContext]] = [:]
       contextByBreakStart.reserveCapacity(breakRanges.count)
       let breakStarts = Set(breakRanges.map(\.lowerBound))
@@ -419,7 +419,7 @@
       prelude = 0..<(breakRanges.first?.lowerBound ?? 0)
 
       // Compute exact open-element stacks before and after each page so partial
-      // translations can close and reopen enclosing structural ancestors cleanly (`F09`).
+      // translations can close and reopen enclosing structural ancestors cleanly.
       var stackBefore: [[OpenElement]] = []
       var stackAfter: [[OpenElement]] = []
       stackBefore.reserveCapacity(pages.count)
@@ -725,7 +725,7 @@
     }
 
     /// Literal text content of a `.text` or `.cdata` token: CDATA is never
-    /// XML-entity-decoded (`F22`).
+    /// XML-entity-decoded.
     private static func decodedTextValue(of token: Token) -> String {
       switch token.kind {
       case .cdata(let content): return content
@@ -734,7 +734,7 @@
       }
     }
 
-    /// Raw text payload of a `.text` or `.cdata` token for whitespace checks (`F22`, `F23`).
+    /// Raw text payload of a `.text` or `.cdata` token for whitespace checks.
     private static func rawTextValue(of token: Token) -> String {
       switch token.kind {
       case .cdata(let content): return content
@@ -745,7 +745,7 @@
 
     /// Escapes literal `⟦` (`U+27E6`) characters in source text as `⟦⟦` so
     /// structural placeholders `⟦1⟧`, `⟦2⟧`, … are unambiguously distinct from
-    /// literal editorial notation (`F24`).
+    /// literal editorial notation.
     static func escapePlaceholders(_ text: String) -> String {
       guard text.unicodeScalars.contains("\u{27E6}") else { return text }
       var out = ""
@@ -760,7 +760,7 @@
     }
 
     /// Reverses `escapePlaceholders(_:)` left-to-right on a translated text
-    /// slot, collapsing each `⟦⟦` pair back to a single literal `⟦` (`F24`).
+    /// slot, collapsing each `⟦⟦` pair back to a single literal `⟦`.
     static func unescapePlaceholders(_ text: String) -> String {
       guard text.unicodeScalars.contains("\u{27E6}") else { return text }
       let scalars = text.unicodeScalars
@@ -803,7 +803,7 @@
     /// A page's segments and their flows: one flow a block, the page itself
     /// the first, each holding its text and, as placeholders, every element
     /// inside it; a block with text in it is a segment.
-    /// Seeded with the full inherited ancestor context stack (`F63`, `F64`, `F65`)
+    /// Seeded with the full inherited ancestor context stack
     /// so opaque elements, `xml:space`, `xml:lang`, and dictionary eligibility
     /// propagate and unwind accurately across page breaks.
     static func segments(
@@ -1023,7 +1023,7 @@
 
     /// Scans `⟦[0-9]+⟧` placeholders once in Unicode scalar coordinates so
     /// validation and replacement always observe identical token boundaries.
-    /// Escaped `⟦⟦` pairs are skipped left-to-right as literal `⟦` text (`F24`).
+    /// Escaped `⟦⟦` pairs are skipped left-to-right as literal `⟦` text.
     static func tokenizePlaceholders(in text: String) -> [PlaceholderToken] {
       let scalars = text.unicodeScalars
       var tokens: [PlaceholderToken] = []
@@ -1114,7 +1114,7 @@
     }
 
     /// Strictly validates an ordered list of segment translations against
-    /// `segments` (`F41`): rejects empty lists when the source page carries
+    /// `segments`: rejects empty lists when the source page carries
     /// segments, duplicate keys, missing/extra keys, empty translations for
     /// non-empty source segments, and placeholder mismatches.
     public static func strictPageSegments(
@@ -1140,7 +1140,7 @@
     }
 
     /// Reads a translated page's segments together with each block element's
-    /// `@corresp` attribute in document order (`F68`).
+    /// `@corresp` attribute in document order.
     public static func translatedPageSegments(
       ofPage markup: String,
       label: String,
@@ -1166,7 +1166,7 @@
 
     /// Verifies that proposed translated segments preserve exact count, key,
     /// element name, order, `@corresp` pointer, and placeholder sequence
-    /// against `standing` (and optionally `source`) (`F68`).
+    /// against `standing` (and optionally `source`).
     public static func segmentParityViolations(
       proposed: [(segment: Segment, corresp: String)],
       standing: [(segment: Segment, corresp: String)],
@@ -1223,7 +1223,7 @@
 
     /// Validates well-formedness and segment/pointer/placeholder parity of an
     /// edited translated page against its standing translated segments and
-    /// optional source page segments (`F68`).
+    /// optional source page segments.
     public static func validateTranslatedPageParity(
       proposedMarkup: String,
       label: String,
@@ -1246,7 +1246,7 @@
 
     /// Validates well-formedness and segment/pointer/placeholder parity of an
     /// edited translated page against its standing translated markup and
-    /// optional source page segments (`F68`).
+    /// optional source page segments.
     public static func validateTranslatedPageParity(
       proposedMarkup: String,
       label: String,
@@ -1272,7 +1272,7 @@
     /// A tag as cloned into the translation: the source's, with `@corresp`
     /// naming the element it clones (replacing any prior `@corresp`, quote-aware),
     /// inserted BEFORE any preserved pre-closing whitespace so skeleton checks
-    /// round-trip byte-for-byte (`F61`).
+    /// round-trip byte-for-byte.
     func cloned(_ index: Int) -> String {
       let token = tokens[index]
       guard let corresp = pointers[index] else { return token.raw }
@@ -1293,7 +1293,7 @@
     }
 
     /// Text as XML carries it: escaped with `XMLFormatter.escapingText` so it
-    /// can add no element and preserves `\r` as `&#13;` (`F66`).
+    /// can add no element and preserves `\r` as `&#13;`.
     static func escaped(_ text: String) -> String {
       XMLFormatter.escapingText(text)
     }
@@ -1507,16 +1507,16 @@
     /// The translation as a TEI document of its own: a header saying what it
     /// is in, who made it and from what, and a body that clones the source's—what
     /// stands before the first page, then every page, in order, each
-    /// page's text the one given. Preserves all inherited `xmlns:*` bindings (`F08`).
+    /// page's text the one given. Preserves all inherited `xmlns:*` bindings.
     public func document(pages translated: [String], title: String, responsibility: Responsibility) -> String {
       wrapDocument(body: clonedPrelude() + translated.joined(), title: title, responsibility: responsibility)
     }
 
     /// Assembles a full or partial translation TEI document for the specified
-    /// `(pageIndex, content)` pairs sorted by ascending source page index (`F67`),
+    /// `(pageIndex, content)` pairs sorted by ascending source page index,
     /// keeping all enclosing structural ancestor tags (e.g. `<front>`, `<body>`,
     /// `<back>`, `<div>`, `<lg>`, `<sp>`) balanced across omitted untranslated pages
-    /// and emitting all inherited `xmlns:*` bindings from the source document onto `<TEI>` (`F08`, `F09`, `F62`).
+    /// and emitting all inherited `xmlns:*` bindings from the source document onto `<TEI>`.
     public func assembleDocument(
       includedPages: [(index: Int, content: String)],
       title: String,
@@ -1532,7 +1532,7 @@
 
     /// Checked throwing variant of `assembleDocument(includedPages:title:responsibility:)`
     /// that rejects out-of-bounds or duplicate page indices with `Broken` before
-    /// sorting by ascending source page index (`F67`).
+    /// sorting by ascending source page index.
     public func assembleDocument(
       validatingIncludedPages includedPages: [(index: Int, content: String)],
       title: String,
@@ -1641,7 +1641,7 @@
 
     /// Validates XML well-formedness AND strict XML namespace binding resolution
     /// (`XMLParser` with `shouldProcessNamespaces = true` + `shouldReportNamespacePrefixes = true`,
-    /// rejecting any unbound prefix on any element or attribute). Returns `[]` when valid (`F08`, `F09`).
+    /// rejecting any unbound prefix on any element or attribute). Returns `[]` when valid.
     public static func validateWellFormedXML(_ xml: String) -> [String] {
       guard !xml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         return ["translation XML is empty"]

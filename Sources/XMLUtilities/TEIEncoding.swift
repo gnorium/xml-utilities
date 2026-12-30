@@ -104,7 +104,7 @@
 
     /// Reusable single-pass document index answering bulk sibling encoding
     /// queries in O(log E + depth + subtree) without per-word document scans
-    /// or full-document intermediate arrays (`F79`).
+    /// or full-document intermediate arrays.
     private struct DocumentIndex {
       let all: [ElementEntry]
       let subtreeEnds: [Int]

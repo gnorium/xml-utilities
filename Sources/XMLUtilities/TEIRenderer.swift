@@ -896,7 +896,7 @@ public enum TEIRenderer {
     /// IIIF service locator (`serviceID`).
     public let pageIndex: Int?
     /// Normalized IIIF service locator for this page's facsimile URL, kept
-    /// separate from the page's unique ordinal `pageIndex` (`F19`).
+    /// separate from the page's unique ordinal `pageIndex`.
     public var serviceID: String { TEIRenderer.serviceID(ofFacsimile: facsimileURL) }
     /// Zone IDs belonging to this page's own `<surface>` (plus any referenced
     /// in its markup) when parsed from a multi-page document; `nil` when all
@@ -916,7 +916,7 @@ public enum TEIRenderer {
     var units: [TEIProjection.Unit] { analysis.units }
     var leadingContinuation: TEIProjection.LeadingContinuation { analysis.leadingContinuation }
 
-    /// Cached page-local word, position, and sentence index (`F09`).
+    /// Cached page-local word, position, and sentence index.
     public var wordIndex: TEIProjection.PageWordIndex {
       structure.wordIndex.value { TEIProjection.PageWordIndex(projection: projection, units: units) }
     }
@@ -1135,10 +1135,10 @@ public enum TEIRenderer {
       let recto = textBlock?.recto ?? true
       var inner = work.inner
       var outer = work.outer
-      // When a page places marks into its left margin via negative
+      // When a page places marks into its left or right margin via hanging
       // `margin-inline-start` (e.g. pothi marginal abbreviations or folio
-      // numerals riding on a body row), widen the page's left margin up to
-      // its own measured leaf's left margin so `.tei-page-text` (`overflow-x:
+      // numerals riding on a body row), widen the corresponding page margin up
+      // to its own measured leaf's margin so `.tei-page-text` (`overflow-x:
       // auto`) never clips authentic marginal ink that sits inside the leaf.
       let neededLeft = hangingLeftMargin(in: lines)
       if neededLeft > 0, let block = textBlock, !block.derived, let margins = block.margins, work.body > 0 {
@@ -1147,6 +1147,15 @@ public enum TEIRenderer {
         let widened = min(neededLeft + 0.5, leafLeft)
         if widened > currentLeft {
           if recto { inner = widened } else { outer = widened }
+        }
+      }
+      let neededRight = hangingRightMargin(in: lines, measure: work.measure)
+      if neededRight > 0, let block = textBlock, !block.derived, let margins = block.margins, work.body > 0 {
+        let leafRight = margins.right / work.body
+        let currentRight = recto ? outer : inner
+        let widened = min(neededRight + 0.5, leafRight)
+        if widened > currentRight {
+          if recto { outer = widened } else { inner = widened }
         }
       }
       return TEIPageTypeArea(
@@ -1170,6 +1179,43 @@ public enum TEIRenderer {
           continue
         }
         if ems > deepest { deepest = ems }
+      }
+      return deepest
+    }
+
+    private static func hangingRightMargin(in lines: [TEILine], measure: Double) -> Double {
+      guard measure > 0 else { return 0 }
+      var deepest = 0.0
+      for line in lines {
+        let setting = TEIRendition.Setting(line.rend)
+        guard let length = setting.length("margin-inline-start") ?? setting.length("margin-left"),
+          length.value > 0
+        else { continue }
+        let scale = TEIRendition.fontSize(of: line.rend) ?? 1.0
+        let startEms: Double
+        if length.unit == "rem" {
+          startEms = length.value
+        } else if length.unit == "em" {
+          startEms = length.value * scale
+        } else {
+          continue
+        }
+        guard startEms >= measure else { continue }
+        let widthEms: Double
+        if let inlineSize = setting.length("inline-size") ?? setting.length("width"), inlineSize.value > 0 {
+          if inlineSize.unit == "rem" {
+            widthEms = inlineSize.value
+          } else if inlineSize.unit == "em" {
+            widthEms = inlineSize.value * scale
+          } else {
+            widthEms = 1.0
+          }
+        } else {
+          let chars = max(1, line.text.filter { !$0.isWhitespace }.count)
+          widthEms = max(1.0, Double(chars) * 0.6 * scale)
+        }
+        let past = (startEms - measure) + widthEms
+        if past > deepest { deepest = past }
       }
       return deepest
     }
@@ -1707,7 +1753,7 @@ public enum TEIRenderer {
       /// Nothing was read there; no word.
       case gap(reason: String)
       /// A `<menclose notation="...">` enclosure preserved for lossless MathML
-      /// serialization and pure-CSS MathML Core rendering (`F25`).
+      /// serialization and pure-CSS MathML Core rendering.
       case enclose(notations: [String], attributes: [(name: String, value: String)], children: [Node])
 
       public static func == (lhs: Node, rhs: Node) -> Bool {
@@ -2226,7 +2272,7 @@ public enum TEIRenderer {
 
     /// Reusable single-pass structural index of a TEI document: `<teiHeader>`,
     /// ordered `<pb>` page ranges, IIIF service map, and selective `<surface>`
-    /// ranges (`F04`, `F05`).
+    /// ranges.
     public struct PageRangeIndex: Sendable {
       /// The document's `<teiHeader>...</teiHeader>` block as written (`""` if absent).
       public let header: String
@@ -3905,7 +3951,7 @@ public enum TEIRenderer {
     }
 
     /// Precomputed sorted disjoint highlight spans built via an `O(H log H)`
-    /// endpoint sweep preserving `.title` precedence over `.sentence` (`F09`).
+    /// endpoint sweep preserving `.title` precedence over `.sentence`.
     /// Maintains both half-open point membership (`spans`) and strict-interior
     /// membership (`interiorSpans`, using `(lowerBound + 1)..<upperBound` so
     /// uncounted elements such as `<supplied>` bordering adjacent highlights
@@ -4885,9 +4931,14 @@ public enum TEIRenderer {
             // A marginal `<fw facs>` set on a text line's row (`base_tei._rows`)
             // stays on that row as a shared `.forme` mate without breaking the
             // enclosing block (unlike a standalone `<fw>` or pure furniture row).
+            // Check the row's opener (`!$0.sharesLine`) rather than `lines.last`
+            // so multiple marginals on the same text row (e.g. left `<fw>` +
+            // right `<fw>` or `<seg>` + `<fw>`) stay together on that row.
             let sharesTextRow: Bool
-            if element.name == "fw", !element.attribute("facs").isEmpty, !lineBroken, let last = lines.last {
-              switch last.kind {
+            if element.name == "fw", !element.attribute("facs").isEmpty, !lineBroken,
+              let opener = lines.last(where: { !$0.sharesLine })
+            {
+              switch opener.kind {
               case .text, .heading, .speaker, .stage: sharesTextRow = true
               default: sharesTextRow = false
               }
@@ -5671,7 +5722,7 @@ public enum TEIRenderer {
     /// `<choice>` selection logic (`orig`/`sic`/`abbr`, else first TEI child),
     /// decoding named and numeric character references, respecting spaced
     /// `break = "no"` attributes, stripping at most one trailing line-break
-    /// hyphen before joining, and distinguishing `</p>` from `</pc>` (`F15`).
+    /// hyphen before joining, and distinguishing `</p>` from `</pc>`.
     public static func searchablePageText(of teiFragment: String) -> String {
       let root = TEIMarkup.document(teiFragment)
       guard !root.exceededNestingLimit else { return "" }
@@ -5791,7 +5842,7 @@ public enum TEIRenderer {
     /// tracking inherited `xml:lang` from `<TEI>` through `<text>` (including
     /// explicit `xml:lang=""` resets) and restricting `<langUsage>` fallback
     /// strictly to `<teiHeader>`. Returns `fallback` (trimmed, if non-empty)
-    /// when the document declares no effective language (`F58`).
+    /// when the document declares no effective language.
     public static func documentLanguage(of teiXML: String, fallback: String? = nil) -> String? {
       if let found = language(in: teiXML) { return found }
       guard let fallback else { return nil }
@@ -5858,7 +5909,7 @@ public enum TEIRenderer {
             if let raw = parsedAttrs?["xml:lang"] {
               let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
               if !trimmed.isEmpty { return trimmed }
-              // Explicit `xml:lang=""` resets an inherited ancestor language (`F58`).
+              // Explicit `xml:lang=""` resets an inherited ancestor language.
               if ancestor.value != nil { return nil }
               return headerLanguage
             }

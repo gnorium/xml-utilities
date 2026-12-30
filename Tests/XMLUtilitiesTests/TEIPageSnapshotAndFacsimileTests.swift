@@ -2,31 +2,31 @@
   import XCTest
   @testable import XMLUtilities
 
-  /// Regression tests for Wave 58 WP-58D (`F45`–`F60`, `F62`, `F78` & Contract C3):
-  /// - `F45`: UTF-8 byte-based CDATA recognition preserving combining marks after `[`
-  /// - `F46`: Paired empty `<pb ...></pb>` (including qualified `<t:pb></t:pb>`) treated as one atomic marker
-  /// - `F47`: Ancestor-stack terminal page boundary excluding closing containers and trailing comments/PIs
-  /// - `F48`: Snapshot v2 token hashing inherited `xml:lang`, `xml:space`, namespace bindings, ancestor context, and header context
-  /// - `F49`: Exact normalized-zero IEEE-754 hex `bitPattern` coordinates in snapshot v2 token
-  /// - `F50`: Exact UTF-8 byte equality in `TEIFacsimile.replacingSurface` compare-and-replace
-  /// - `F51`: Inherited TEI namespace bindings preserved across facsimile/layout/header extraction
-  /// - `F52`: Injective `xml:id` prefixing across all retained document IDs and pointer-bearing attributes
-  /// - `F53`: Service-first unique-label surface resolution refusing ambiguous mutation targets
-  /// - `F54`: Final-page `xml:space="preserve"` captured before closing container pop & XML 4-byte whitespace trimming
-  /// - `F55`: Local `#id` `facs` on `<pb>` resolved and deduplicated in standalone page documents
-  /// - `F56`: Implicit `fill` zones restricted strictly to `ownZoneIDs` in UTF-8 byte order
-  /// - `F57`: Mutually exclusive zone partitioning preventing duplicate rectangular word zone emission
-  /// - `F58`: Raw `1r` and expanded `1 recto` parity across individual, batch, and mutation surface lookups
-  /// - `F59`: Exact unchanged-document fast path and `(service, occurrence)` matching in `formattingPages`
-  /// - `F60`: Positive 1-based position guard before subtraction in `TEIFacsimile.laying` (incl. `Int.min`)
-  /// - `F62`: `TEIRenderer.outerTextPageSpans(in:)` partitioning `<front>`, `<body>`, and `<back>` identically to `pages(in:)`
-  /// - `F78`: Monotonic linear-time facsimile replacement across many single-surface `<facsimile>` blocks
-  final class Wave58TEIPageSnapshotAndFacsimileTests: XCTestCase {
+  /// Regression tests for TEI page snapshots, page spans, and facsimile extraction:
+  /// - UTF-8 byte-based CDATA recognition preserving combining marks after `[`
+  /// - Paired empty `<pb ...></pb>` (including qualified `<t:pb></t:pb>`) treated as one atomic marker
+  /// - Ancestor-stack terminal page boundary excluding closing containers and trailing comments/PIs
+  /// - Snapshot v2 token hashing inherited `xml:lang`, `xml:space`, namespace bindings, ancestor context, and header context
+  /// - Exact normalized-zero IEEE-754 hex `bitPattern` coordinates in snapshot v2 token
+  /// - Exact UTF-8 byte equality in `TEIFacsimile.replacingSurface` compare-and-replace
+  /// - Inherited TEI namespace bindings preserved across facsimile/layout/header extraction
+  /// - Injective `xml:id` prefixing across all retained document IDs and pointer-bearing attributes
+  /// - Service-first unique-label surface resolution refusing ambiguous mutation targets
+  /// - Final-page `xml:space="preserve"` captured before closing container pop & XML 4-byte whitespace trimming
+  /// - Local `#id` `facs` on `<pb>` resolved and deduplicated in standalone page documents
+  /// - Implicit `fill` zones restricted strictly to `ownZoneIDs` in UTF-8 byte order
+  /// - Mutually exclusive zone partitioning preventing duplicate rectangular word zone emission
+  /// - Raw `1r` and expanded `1 recto` parity across individual, batch, and mutation surface lookups
+  /// - Exact unchanged-document fast path and `(service, occurrence)` matching in `formattingPages`
+  /// - Positive 1-based position guard before subtraction in `TEIFacsimile.laying` (incl. `Int.min`)
+  /// - `TEIRenderer.outerTextPageSpans(in:)` partitioning `<front>`, `<body>`, and `<back>` identically to `pages(in:)`
+  /// - Monotonic linear-time facsimile replacement across many single-surface `<facsimile>` blocks
+  final class TEIPageSnapshotAndFacsimileTests: XCTestCase {
     private static let serviceA = "https://example.org/iiif/p1"
     private static let serviceB = "https://example.org/iiif/p2"
     private static let serviceC = "https://example.org/iiif/p3"
 
-    // MARK: - F45: CDATA UTF-8 byte recognition
+    // MARK: - CDATA UTF-8 byte recognition
 
     func testHasMarkupRecognizesCDATAStartingWithCombiningMark() {
       let cdataWithMark = "<![CDATA[\u{0301}]]>"
@@ -35,7 +35,7 @@
       XCTAssertTrue(TEIRenderer.hasMarkup("<![CDATA[\u{00A0}]]>"))
     }
 
-    // MARK: - F46: Paired empty <pb></pb> atomic marker
+    // MARK: - Paired empty <pb></pb> atomic marker
 
     func testPairedEmptyPageBreakRemainsClosedAcrossIndexingExtractionAndReplacement() throws {
       let xml = #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><pb facs="\#(Self.serviceA)"></pb><p>x</p></body></text></TEI>"#
@@ -71,7 +71,7 @@
       XCTAssertFalse(laid.contains("</t:pb facs="))
     }
 
-    // MARK: - F47: Trailing comment does not expand editable range into </body>
+    // MARK: - Trailing comment does not expand editable range into </body>
 
     func testTrailingCommentAfterClosingContainerExcludedFromEditableRange() throws {
       let xml = #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><pb facs="\#(Self.serviceA)"/><p>x</p></body><!--end--></text></TEI>"#
@@ -86,7 +86,7 @@
       XCTAssertEqual(TEIRenderer.withoutTrailingStructure("<p>a</p><!--keep-->"), "<p>a</p><!--keep-->")
     }
 
-    // MARK: - F48: Snapshot v2 hashes inherited semantics and header context
+    // MARK: - Snapshot v2 hashes inherited semantics and header context
 
     func testSnapshotTokenV2DetectsInheritedLangSpaceNamespacesAncestorsAndHeader() throws {
       func makeDoc(
@@ -148,7 +148,7 @@
       XCTAssertNotEqual(TEIPageSnapshot.token(of: withPrefix, header: base.header), baseToken)
     }
 
-    // MARK: - F49: Exact hex bitPattern coordinates without %.6f rounding loss
+    // MARK: - Exact hex bitPattern coordinates without %.6f rounding loss
 
     func testSnapshotTokenDistinguishesSubMicroCoordinatesAndNormalizesNegativeZero() {
       let zoneA = TEIZone(
@@ -168,7 +168,7 @@
       XCTAssertEqual(TEIPageSnapshot.token(of: pageA), TEIPageSnapshot.token(of: pageNegZero))
     }
 
-    // MARK: - F50: Facsimile compare-and-replace rejects stale NFC vs NFD UTF-8 bytes
+    // MARK: - Facsimile compare-and-replace rejects stale NFC vs NFD UTF-8 bytes
 
     func testReplacingSurfaceComparesExactUTF8Bytes() throws {
       let precomposed = "\u{00E9}"  // é
@@ -181,7 +181,7 @@
       XCTAssertNotNil(TEIFacsimile.replacingSurface(liveSurface, with: "", of: page, in: doc))
     }
 
-    // MARK: - F51: Inherited TEI namespace bindings preserved in facsimile & header extraction
+    // MARK: - Inherited TEI namespace bindings preserved in facsimile & header extraction
 
     func testInheritedPrefixedTEINamespacesSurviveFacsimileExtraction() throws {
       let xml = """
@@ -213,7 +213,7 @@
       XCTAssertNotEqual(TEIPageSnapshot.token(of: page, header: xml), TEIPageSnapshot.token(of: page, header: changedHeaderXML))
     }
 
-    // MARK: - F52: Injective xml:id prefixing & full pointer rewriting
+    // MARK: - Injective xml:id prefixing & full pointer rewriting
 
     func testLayingBuildsInjectiveIDMapAndRewritesAllPointerAttributes() throws {
       let document = """
@@ -247,7 +247,7 @@
       XCTAssertTrue(laid.contains(##"target="#p1-2-existing""##))
     }
 
-    // MARK: - F53 & F58: Service-first unique-label resolution & 1r / 1 recto parity
+    // MARK: - Service-first unique-label resolution & 1r / 1 recto parity
 
     func testServiceFirstResolverDoesNotRemoveSharedLabelSurfaceAndMatchesExpandedLabels() throws {
       let doc = """
@@ -296,7 +296,7 @@
       XCTAssertEqual(ambReplaced, ambiguous)
     }
 
-    // MARK: - F54: Final-page xml:space="preserve" & XML 4-byte whitespace
+    // MARK: - Final-page xml:space="preserve" & XML 4-byte whitespace
 
     func testFinalPagePreservesTrailingSpacesAndNBSP() throws {
       let xml = #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body xml:space="preserve"><pb facs="\#(Self.serviceA)"/>x  </body></text></TEI>"#
@@ -310,7 +310,7 @@
       XCTAssertEqual(nbspPage.markup, "\u{00A0}x\u{00A0}")
     }
 
-    // MARK: - F55: Local #id facs on <pb> resolved in standalone page documents
+    // MARK: - Local #id facs on <pb> resolved in standalone page documents
 
     func testStandalonePageDocumentResolvesLocalPageBreakSurfaceReference() {
       let xml = """
@@ -328,7 +328,7 @@
       XCTAssertTrue(docs[0].xml.contains(#"xml:id="B49r""#))
     }
 
-    // MARK: - F56: Implicit fills restricted to ownZoneIDs
+    // MARK: - Implicit fills restricted to ownZoneIDs
 
     func testPageBlockExcludesImplicitFillsFromOtherPages() {
       let xml = """
@@ -359,7 +359,7 @@
       XCTAssertFalse(block2.contains("fill-b"))
     }
 
-    // MARK: - F57: Word zone with both ulx/lry and points emitted once
+    // MARK: - Word zone with both ulx/lry and points emitted once
 
     func testRectangularWordZoneIsNeverEmittedTwice() throws {
       let xml = """
@@ -382,7 +382,7 @@
       XCTAssertEqual(laid.components(separatedBy: #"xml:id="p1-w""#).count - 1, 1)
     }
 
-    // MARK: - F59: formattingPages fast path and repeated-service occurrence matching
+    // MARK: - formattingPages fast path and repeated-service occurrence matching
 
     func testFormattingPagesKeepsRepeatedServiceUnchangedPagesUntouched() {
       let xml = """
@@ -400,7 +400,7 @@
       XCTAssertEqual(result, headerChanged)
     }
 
-    // MARK: - F60: Int.min position guard in TEIFacsimile.laying
+    // MARK: - Int.min position guard in TEIFacsimile.laying
 
     func testLayingRejectsExtremeNonPositivePositionsWithoutTrapping() {
       let xml = #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><pb n="1" facs="\#(Self.serviceA)"/></body></text></TEI>"#
@@ -419,7 +419,7 @@
       XCTAssertEqual(TEISearchNormalization.searchSpaceUTF8Length(in: [0x20], at: -1), 0)
     }
 
-    // MARK: - F62: outerTextPageSpans across front, body, and back matter
+    // MARK: - outerTextPageSpans across front, body, and back matter
 
     func testOuterTextPageSpansCoversFrontBodyAndBackMatchingPages() {
       let xml = """
@@ -441,7 +441,7 @@
       XCTAssertEqual(spans.map(\.inheritedLang), ["fr", "fr", "fr"])
     }
 
-    // MARK: - F78: Linear scaling of replacingSurfaces across many single-surface facsimile blocks
+    // MARK: - Linear scaling of replacingSurfaces across many single-surface facsimile blocks
 
     func testReplacingSurfacesHandlesManySingleSurfaceFacsimileBlocks() {
       let count = 600

@@ -2,14 +2,14 @@ import XCTest
 
 @testable import XMLUtilities
 
-/// Wave 42 WP-42A unit tests covering Audit #42 findings F16, F19, F20, F22, and F23:
-/// - `TEIEncoding.choiceID` ancestry for sibling, asymmetric, and nested `<choice>` elements (F22)
+/// Unit tests covering TEI encoding choice IDs, element zones, facsimile normalization, and page snapshots:
+/// - `TEIEncoding.choiceID` ancestry for sibling, asymmetric, and nested `<choice>` elements
 /// - Multi-polygon `TEIElementZone` and `TEIRenderer.elementZones(of:)` for copy evidence,
-///   glossable `<figure>`, and directly `@facs`-anchored non-word elements (F19)
-/// - `TEIFacsimile` noncanonical surface extent normalization and degenerate-extent rejection (F23)
+///   glossable `<figure>`, and directly `@facs`-anchored non-word elements
+/// - `TEIFacsimile` noncanonical surface extent normalization and degenerate-extent rejection
 /// - `TEIPageSnapshot.token(of:header:)` pure-Swift RFC 6234 SHA-256 determinism, multi-page
-///   parity, and sensitivity to markup/geometry/rendition/header changes (F16, F20)
-final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
+///   parity, and sensitivity to markup/geometry/rendition/header changes
+final class TEIEncodingElementZonesAndFacsimileTests: XCTestCase {
   private static let serviceA = "https://example.org/iiif/p1"
   private static let serviceB = "https://example.org/iiif/p2"
 
@@ -32,7 +32,7 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
     }
   }
 
-  // MARK: - F22: TEIEncoding.choiceID
+  // MARK: - TEIEncoding.choiceID
 
   func testMultipleSiblingChoicesInsideWordReceiveDistinctChoiceIDs() throws {
     let tei = """
@@ -133,7 +133,7 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
     XCTAssertNil(direct.choiceID)
   }
 
-  // MARK: - F19: Multi-Polygon TEIElementZone
+  // MARK: - Multi-Polygon TEIElementZone
 
   func testProvenanceNoteWithDisjointZonesReturnsIndependentPolygonsWithoutUnioning() throws {
     let tei = """
@@ -254,7 +254,7 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
       [[0.1, 0.1, 0.3, 0.12, 0.29, 0.17, 0.09, 0.15]])
   }
 
-  // MARK: - F23: Noncanonical Surface Extent Normalization & Degenerate Guards
+  // MARK: - Noncanonical Surface Extent Normalization & Degenerate Guards
 
   func testNoncanonicalSurfaceNormalizesBoxAndPolygonZonesIdentically() throws {
     // Surface extends from (100, 200) to (2100, 1200): width = 2000, height = 1000.
@@ -376,7 +376,7 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
       zones: ["bad": eqXZone])).isEmpty)
   }
 
-  // MARK: - F16 / F20: TEIPageSnapshot & Pure-Swift RFC 6234 SHA-256
+  // MARK: - TEIPageSnapshot & Pure-Swift RFC 6234 SHA-256
 
   func testPureSwiftSHA256MatchesOfficialRFC6234Vectors() {
     XCTAssertEqual(
@@ -442,7 +442,7 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
       TEIRenderer.pages(in: makeDoc(facsimileURL: "\(Self.serviceA)/full/1300,/0/default.jpg")).first)
     XCTAssertEqual(TEIPageSnapshot.token(of: resizedIIIF), baseToken)
 
-    // F16 reproducer: removing the first line must invalidate the snapshot token.
+    // Removing the first line must invalidate the snapshot token.
     let removedLine = try XCTUnwrap(
       TEIRenderer.pages(in: makeDoc(markup: ##"<ab><lb facs="#z2"/><w>B</w><lb facs="#z3"/><w>C</w></ab>"##)).first)
     XCTAssertNotEqual(TEIPageSnapshot.token(of: removedLine), baseToken)

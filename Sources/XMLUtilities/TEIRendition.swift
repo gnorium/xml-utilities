@@ -284,7 +284,7 @@ public enum TEIRendition {
 
   /// Renders validated CSS declarations from `rend`; set `applyingCompensation`
   /// to `false` when serializing source headers so letter-spacing compensation
-  /// is applied strictly once during final rendering (`F72`).
+  /// is applied strictly once during final rendering.
   public static func renderedCSS(
     from rend: String, only: Set<String>? = nil, excluding: Set<String> = [],
     applyingCompensation: Bool = true
@@ -389,7 +389,7 @@ public enum TEIRendition {
 
   /// Serializes validated original (uncompensated) rendition declarations as
   /// a `<teiHeader><encodingDesc><tagsDecl>...</tagsDecl></encodingDesc></teiHeader>`
-  /// block (`F72`). Final rendering applies letter-spacing compensation once via
+  /// block. Final rendering applies letter-spacing compensation once via
   /// `renderedCSS(from:applyingCompensation: true)` / `css(from:)`.
   public static func serializeHeader(_ definitions: [String: String]) -> String {
     guard !definitions.isEmpty else { return "" }
@@ -454,7 +454,7 @@ public enum TEIRendition {
 
   /// Each `<rendition>` element in `markup`, as written, carrying any
   /// inherited namespace prefix declarations needed for it to remain valid
-  /// standalone (`F73`).
+  /// standalone.
   static func renditionElements(in markup: String, initialBindings: [String: String] = [:]) -> [String] {
     TEIMarkup.elementSpans(named: "rendition", in: markup, teiOnly: true, initialBindings: initialBindings)
       .map { preservingBindings(String(markup[$0.full]), openTag: String(markup[$0.openTag]), bindings: $0.outerBindings) }
@@ -462,7 +462,7 @@ public enum TEIRendition {
 
   /// Injects missing `xmlns:<prefix>="..."` declarations onto `element`'s
   /// opening tag for every non-`"xml"` prefix referenced within `element` that
-  /// was inherited from `bindings` (`F73`).
+  /// was inherited from `bindings`.
   private static func preservingBindings(
     _ element: String, openTag: String, bindings: [String: String]
   ) -> String {
@@ -498,7 +498,7 @@ public enum TEIRendition {
 
   /// Ensures each unprefixed `<rendition>` inserted under a non-TEI default
   /// namespace `inScope` declares `xmlns="http://www.tei-c.org/ns/1.0"` so it
-  /// remains in the TEI namespace (`F73`).
+  /// remains in the TEI namespace.
   private static func adaptingBindings(_ renditions: String, to inScope: [String: String]) -> String {
     let spans = TEIMarkup.elementSpans(
       named: "rendition", in: renditions, teiOnly: true, initialBindings: inScope)
@@ -721,7 +721,7 @@ public enum TEIRendition {
     let preservedIndices = tagsDeclSpans.indices.filter { shouldPreserveTagsDecl(tagsDeclSpans[$0], in: text) }
     if let targetIdx = preservedIndices.first {
       // Preserve wrapper attributes and non-rendition children, replacing only
-      // `<rendition>` elements (`F73`).
+      // `<rendition>` elements.
       for i in tagsDeclSpans.indices.reversed() {
         let span = tagsDeclSpans[i]
         if preservedIndices.contains(i) {
@@ -859,7 +859,7 @@ public enum TEIRendition {
 
   /// Whether `id` is owned by measured scale/type-area operations (`text-block`
   /// or `size-N` / `leading-N` / `indent-N` / `gap-N`) rather than independent
-  /// declarations such as `#emphasis` (`F66`).
+  /// declarations such as `#emphasis`.
   public static func isScaleOrTypeAreaID(_ id: String) -> Bool {
     id == typeAreaID || isStep(id)
   }
@@ -877,7 +877,7 @@ public enum TEIRendition {
     }
   }
 
-  /// Reversible byte-exact delta for one `<rendition xml:id="...">` declaration (`F65`, `F66`).
+  /// Reversible byte-exact delta for one `<rendition xml:id="...">` declaration.
   public struct DeclarationDelta: Codable, Sendable, Equatable {
     public let id: String
     public let before: String?
@@ -898,7 +898,7 @@ public enum TEIRendition {
     }
   }
 
-  /// Result of merging per-ID `<rendition>` deltas into a standing `<tagsDecl>` (`F65`, `F66`).
+  /// Result of merging per-ID `<rendition>` deltas into a standing `<tagsDecl>`.
   public enum MergeResult: Sendable, Equatable {
     case merged(String, applied: [DeclarationDelta])
     case conflict(ids: [String])
@@ -917,7 +917,7 @@ public enum TEIRendition {
     return out
   }
 
-  /// Map of `xml:id` to its `<rendition>` declaration (`F65`, `F66`).
+  /// Map of `xml:id` to its `<rendition>` declaration.
   public static func declarationMap(of renditions: String) -> [String: Declaration] {
     var out: [String: Declaration] = [:]
     for decl in orderedDeclarations(of: renditions) where out[decl.id] == nil {
@@ -928,7 +928,7 @@ public enum TEIRendition {
 
   /// Computes exact per-ID deltas between `before` and `after`, optionally
   /// restricting comparisons to `ownedIDs` so unrelated declarations (such as
-  /// `#emphasis`) are never touched (`F65`, `F66`).
+  /// `#emphasis`) are never touched.
   public static func diffDeclarations(
     from before: String,
     to after: String,
@@ -953,7 +953,7 @@ public enum TEIRendition {
   /// Applies per-ID deltas (forwards or backwards) onto `standing`, preserving
   /// every untouched declaration in place and reporting conflicts when an ID
   /// diverged from its expected preimage or carries conflicting intra-revision
-  /// edits (`F65`, `F66`). No-op deltas already matching the target state are
+  /// edits. No-op deltas already matching the target state are
   /// omitted from `applied`.
   public static func mergeDeclarations(
     deltas: [DeclarationDelta],
@@ -1033,7 +1033,7 @@ public enum TEIRendition {
     return .merged(merged, applied: applied)
   }
 
-  /// Three-way per-ID merge of `base -> theirs` into `ours` (`F65`, `F66`).
+  /// Three-way per-ID merge of `base -> theirs` into `ours`.
   public static func mergeDeclarations(
     base: String,
     ours: String,
@@ -1045,7 +1045,7 @@ public enum TEIRendition {
   }
 
   /// Returns sorted unique rendition IDs (without leading `#`) referenced by
-  /// `rendition="..."` attributes in `markup` that are absent from `declared` (`F66`).
+  /// `rendition="..."` attributes in `markup` that are absent from `declared`.
   public static func unresolvedReferences(in markup: String, declared renditions: String) -> [String] {
     let known = Set(declarationMap(of: renditions).keys)
     var missing: Set<String> = []
@@ -1299,7 +1299,7 @@ public enum TEIRendition {
     return nil
   }
 
-  /// Deterministic tie-breaker for `bodyLeading`: `(distance, numericSuffix, utf8Key)` (`F77`).
+  /// Deterministic tie-breaker for `bodyLeading`: `(distance, numericSuffix, utf8Key)`.
   private static func isBetterSizeCandidate(
     _ lhs: (distance: Double, id: String), than rhs: (distance: Double, id: String)
   ) -> Bool {
@@ -1416,7 +1416,7 @@ public enum TEIRendition {
       }
     }
 
-    /// CSS2 §8.3.1 margin collapsing across an adjoining margin chain (`F74`):
+    /// CSS2 §8.3.1 margin collapsing across an adjoining margin chain:
     /// tracks the largest positive margin and most negative margin separately
     /// after unit conversion, returning their sum.
     static func collapseMargins(_ margins: [Length]) -> Length? {
@@ -1443,7 +1443,7 @@ public enum TEIRendition {
   /// A rend read as its tokens, each keyed by what it sets: a later token
   /// of the same key sets it again. Margin overrides move after competing
   /// logical/physical declarations in the same side group so source precedence
-  /// stays deterministic (`F76`).
+  /// stays deterministic.
   struct Setting {
     var entries: [(key: String, token: String)] = []
 
@@ -1612,7 +1612,7 @@ public enum TEIRendition {
     }
     func inheritLineHeight(_ length: Length) -> Length {
       // Preserve unitless multipliers as multipliers; resolve percentages and
-      // relative lengths in the parent's coordinate system before inheritance (`F75`).
+      // relative lengths in the parent's coordinate system before inheritance.
       if length.unit == "" { return length }
       let resolved = length.unit == "%" ? Length(value: length.value / 100, unit: "em") : length
       if resolved.unit == "em", effectiveFactor.isFinite, effectiveFactor > 0 {
@@ -1637,7 +1637,7 @@ public enum TEIRendition {
       // margin before it unless this is its first block.
       result.remove(boxProperties.union(endMargins).union(["column-gap"]))
       if !first { result.remove(startMargins) }
-      // Walk in source order so logical/physical margin order never shifts (`F76`).
+      // Walk in source order so logical/physical margin order never shifts.
       for entry in result.entries where entry.key.hasPrefix("css:") {
         let property = String(entry.key.dropFirst(4))
         guard property != "font-size",
@@ -1733,9 +1733,9 @@ public enum TEIRendition {
   }
 
   /// A block's rend at the end of `parent`, the last of its blocks: the
-  /// parent's margin after it collapses with the block's own (CSS2 §8.3.1,
-  /// `F74`), counted in the block's font. Declaration order is preserved from
-  /// `parent` followed by `inner`'s overrides (`F76`).
+  /// parent's margin after it collapses with the block's own (CSS2 §8.3.1),
+  /// counted in the block's font. Declaration order is preserved from
+  /// `parent` followed by `inner`'s overrides.
   public static func closing(_ rend: String, within parent: String) -> String {
     let outer = Setting(parent)
     let inner = Setting(rend)

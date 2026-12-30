@@ -3,24 +3,24 @@ import XCTest
 
 @testable import XMLUtilities
 
-/// Wave 58 `WP-58E` unit tests covering `F42`–`F45`, `F61`–`F67`, and Contract C3:
-/// - `F42`: Bottom-up cached `PrettyNode` metrics eliminate exponential `2^depth` edge recursion.
-/// - `F43`: XML 1.0 §2.11 / §3.3.3 literal attribute whitespace normalization preserves numeric refs.
-/// - `F44`: XML 1.0 Fifth Edition `Char` production enforced in decoding and strict escaping.
-/// - `F45`: UTF-8 byte-based CDATA and tag-delimiter handling preserves combining marks after `[`.
-/// - `F61`: Preserved trailing whitespace inside self-closing `<pb ... />` round-trips skeleton checks.
-/// - `F62`: `<front>`, `<body>`, and `<back>` page correspondence via `TEIRenderer.outerTextPageSpans(in:)`.
-/// - `F63`: Opaque elements (e.g. `<figure>`) stay untranslatable across page breaks until closed.
-/// - `F64`: Inherited `xml:space="preserve"` unwinds cleanly at `</div>` and honors inner `xml:space="default"`.
-/// - `F65`: Dictionary profile respects `xml:lang`, propagates English `<note>`/`<etym>` into `<p>`, keeps `<title>` opaque.
-/// - `F66`: `A&#13;B` under `xml:space="preserve"` preserves `&#13;` through `escapeXMLTextStrict`.
-/// - `F67`: Partial assembly sorts out-of-order pages and rejects out-of-bounds or duplicate indices.
-final class Wave58XMLFormatterAndParallelTests: XCTestCase {
+/// Unit tests for XML formatting, XML 1.0 escaping, and TEI parallel assembly:
+/// - Bottom-up cached `PrettyNode` metrics eliminate exponential `2^depth` edge recursion.
+/// - XML 1.0 §2.11 / §3.3.3 literal attribute whitespace normalization preserves numeric refs.
+/// - XML 1.0 Fifth Edition `Char` production enforced in decoding and strict escaping.
+/// - UTF-8 byte-based CDATA and tag-delimiter handling preserves combining marks after `[`.
+/// - Preserved trailing whitespace inside self-closing `<pb ... />` round-trips skeleton checks.
+/// - `<front>`, `<body>`, and `<back>` page correspondence via `TEIRenderer.outerTextPageSpans(in:)`.
+/// - Opaque elements (e.g. `<figure>`) stay untranslatable across page breaks until closed.
+/// - Inherited `xml:space="preserve"` unwinds cleanly at `</div>` and honors inner `xml:space="default"`.
+/// - Dictionary profile respects `xml:lang`, propagates English `<note>`/`<etym>` into `<p>`, keeps `<title>` opaque.
+/// - `A&#13;B` under `xml:space="preserve"` preserves `&#13;` through `escapeXMLTextStrict`.
+/// - Partial assembly sorts out-of-order pages and rejects out-of-bounds or duplicate indices.
+final class XMLFormatterAndParallelTests: XCTestCase {
   private let resp = TEIParallel.Responsibility(
     language: "en", languageName: "English", translator: "gnorium madrigal m1",
     model: "deepseek/test", source: "proposal p1")
 
-  // MARK: - F42: Linear-Time Nested Inline Formatting
+  // MARK: - Linear-Time Nested Inline Formatting
 
   func testF42ThirtyNestedInlineElementsFormatInLinearTime() {
     let depth = 30
@@ -40,7 +40,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     XCTAssertEqual(XMLFormatter.prettified(markup), expected)
   }
 
-  // MARK: - F43: XML 1.0 Attribute Whitespace Normalization
+  // MARK: - XML 1.0 Attribute Whitespace Normalization
 
   func testF43AttributeNormalizationCollapsesLiteralWhitespaceAndPreservesNumericRefs() {
     let tag = "<p a=\"x\ty\nz\r\nw\rv\" b=\"x&#9;y&#10;z&#13;w\" c=\"\r\n&#9;\">"
@@ -56,7 +56,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     XCTAssertEqual(String(tag[ranges[0]]), "x\ty\nz\r\nw\rv")
   }
 
-  // MARK: - F44: XML 1.0 Char Production & Strict Escaping
+  // MARK: - XML 1.0 Char Production & Strict Escaping
 
   func testF44XML10CharValidationRejectsIllegalScalarsInDecodingAndStrictEscaping() throws {
     XCTAssertFalse(XMLFormatter.isValidXML10Scalar(Unicode.Scalar(0x00)!))
@@ -109,7 +109,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     }
   }
 
-  // MARK: - F45: UTF-8 Byte-Based CDATA Handling
+  // MARK: - UTF-8 Byte-Based CDATA Handling
 
   func testF45CDATAWithLeadingCombiningMarkPreservesBytes() throws {
     let source =
@@ -128,7 +128,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     XCTAssertEqual(TEIParallel.check(translation: doc, of: source), [])
   }
 
-  // MARK: - F61: Self-Closing Marker Whitespace Preservation
+  // MARK: - Self-Closing Marker Whitespace Preservation
 
   func testF61SelfClosingMarkerTrailingWhitespacePreservedInCloneAndSkeleton() throws {
     let source = """
@@ -146,7 +146,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     XCTAssertEqual(TEIParallel.skeleton(of: doc), TEIParallel.skeleton(of: source))
   }
 
-  // MARK: - F62: Front, Body, and Back Page Correspondence
+  // MARK: - Front, Body, and Back Page Correspondence
 
   func testF62FrontBodyAndBackPagesStayAlignedWithTEIRenderer() throws {
     let source = """
@@ -170,7 +170,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     XCTAssertEqual(TEIRenderer.pages(in: doc).count, 3)
   }
 
-  // MARK: - F63: Cross-Page Opaque Elements
+  // MARK: - Cross-Page Opaque Elements
 
   func testF63OpaqueFigureSuppressesFigDescAcrossPageBreak() throws {
     let source = """
@@ -195,7 +195,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     XCTAssertTrue(doc.contains("A map of London"), doc)
   }
 
-  // MARK: - F64: Inherited xml:space Unwinding & Override
+  // MARK: - Inherited xml:space Unwinding & Override
 
   func testF64InheritedXMLSpaceUnwindsAtCloseAndHonorsDefaultOverride() throws {
     let source = """
@@ -213,7 +213,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     XCTAssertEqual(parallel.pages[1].segments.map(\.text), ["C  D", "E F", "G  ⟦1⟧H I⟦2⟧  J"])
   }
 
-  // MARK: - F65: Dictionary Eligibility, Language & Opaque Title
+  // MARK: - Dictionary Eligibility, Language & Opaque Title
 
   func testF65DictionaryProfileFiltersLanguagePropagatesNestedParagraphsAndKeepsTitleOpaque() throws {
     let entry = """
@@ -246,7 +246,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     XCTAssertTrue(doc.contains(">OED</title>"), doc)
   }
 
-  // MARK: - F66: Carriage Return Reference Preservation
+  // MARK: - Carriage Return Reference Preservation
 
   func testF66IdentityTranslationPreservesCarriageReturnReferenceUnderPreserveSpace() throws {
     let source = """
@@ -265,7 +265,7 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
     }
   }
 
-  // MARK: - F67: Ordered & Validated Partial Document Assembly
+  // MARK: - Ordered & Validated Partial Document Assembly
 
   func testF67PartialAssemblySortsOutOfOrderAndRejectsDuplicatesAndOutOfBounds() throws {
     let source = """

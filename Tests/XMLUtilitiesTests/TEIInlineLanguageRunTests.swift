@@ -2,12 +2,12 @@ import XCTest
 
 @testable import XMLUtilities
 
-/// Regression tests for Wave 23 WP-23C (Audit #28 Finding #23):
+/// Regression tests for inline TEI language runs:
 /// inline TEI `xml:lang` inheritance, explicit `xml:lang=""` resets to the
 /// document root language, and `TEILine.Run.language` propagation across text,
 /// `<supplied>` brackets, horizontal `<space/>`, `<formula>`, `<table>`, and
 /// `<choice>` runs.
-final class Wave23InlineLanguageRunTests: XCTestCase {
+final class TEIInlineLanguageRunTests: XCTestCase {
 
   func testInlineForeignLanguageAndEmptyXmlLangResetToDocumentRoot() throws {
     let xml = #"""

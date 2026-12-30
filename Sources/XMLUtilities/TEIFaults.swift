@@ -137,8 +137,8 @@
       }
       // A reading that is one short word and nothing else is a statement about
       // the page rather than a transcription of it. Require precisely one
-      // qualifying projected body reading token and no additional reading lines
-      // (`F71`). Faults concern what was transcribed, before the viewer's
+      // qualifying projected body reading token and no additional reading lines.
+      // Faults concern what was transcribed, before the viewer's
       // supplied lines, highlights or rendition.
       let transcript = lines(in: markup)
       let reading = textWeight(of: transcript)
@@ -436,7 +436,7 @@
     /// Stack-based tag balance: tracks ordered leading unmatched closes,
     /// trailing unclosed opens, and crossed or stray internal closing tags.
     /// Every non-self-closing opening tag (including `<lb>` or `<gap>`) must
-    /// have a matching closing tag (`F70`); self-closing tags and paired empty
+    /// have a matching closing tag; self-closing tags and paired empty
     /// elements such as `<gap></gap>` remain balanced.
     static func tagBalance(of markup: String, tags: [Range<String.Index>]? = nil) -> TagBalance {
       var openStack: [String] = []
