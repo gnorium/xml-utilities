@@ -381,7 +381,11 @@ public enum TEIRendition {
       let name = pair[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       guard let unit = units[name] else { return nil }
-      if name == "margin" { return marginSides(value) == nil ? nil : "css:\(name)=\(value.replacingOccurrences(of: " ", with: ","))" }
+      if name == "margin" {
+        return marginSides(value) == nil
+          ? nil
+          : "css:\(name)=\(value.split { $0.isWhitespace || $0 == "," }.joined(separator: ","))"
+      }
       guard let length = Length(value), length.unit == unit, length.value >= 0 else { return nil }
       return "css:\(name)=\(value)"
     }.joined(separator: " ")

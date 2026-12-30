@@ -459,7 +459,7 @@ public enum TEISearchNormalization {
     case 0x1FB6: return mark == 0x0345 ? 0x1FB7 : nil
     case 0x1FC6: return mark == 0x0345 ? 0x1FC7 : nil
     case 0x1FF6: return mark == 0x0345 ? 0x1FF7 : nil
-    case 0x1F00...0x1F01, 0x1F20...0x1F21, 0x1F30...0x1F31, 0x1F60...0x1F61:
+    case 0x1F00...0x1F01:
       switch mark {
       case 0x0300: return base + 2
       case 0x0301: return base + 4
@@ -467,8 +467,35 @@ public enum TEISearchNormalization {
       case 0x0345: return base + 0x80
       default: return nil
       }
-    case 0x1F02...0x1F07, 0x1F22...0x1F27, 0x1F62...0x1F67:
+    case 0x1F02...0x1F07:
       return mark == 0x0345 ? base + 0x80 : nil
+    case 0x1F20...0x1F21:
+      switch mark {
+      case 0x0300: return base + 2
+      case 0x0301: return base + 4
+      case 0x0342: return base + 6
+      case 0x0345: return base + 0x70
+      default: return nil
+      }
+    case 0x1F22...0x1F27:
+      return mark == 0x0345 ? base + 0x70 : nil
+    case 0x1F30...0x1F31:
+      switch mark {
+      case 0x0300: return base + 2
+      case 0x0301: return base + 4
+      case 0x0342: return base + 6
+      default: return nil
+      }
+    case 0x1F60...0x1F61:
+      switch mark {
+      case 0x0300: return base + 2
+      case 0x0301: return base + 4
+      case 0x0342: return base + 6
+      case 0x0345: return base + 0x40
+      default: return nil
+      }
+    case 0x1F62...0x1F67:
+      return mark == 0x0345 ? base + 0x40 : nil
     case 0x1F10...0x1F11, 0x1F40...0x1F41:
       switch mark {
       case 0x0300: return base + 2
@@ -1136,24 +1163,25 @@ public enum TEIRenderer {
       var inner = work.inner
       var outer = work.outer
       // When a page places marks into its left or right margin via hanging
-      // `margin-inline-start` (e.g. pothi marginal abbreviations or folio
-      // numerals riding on a body row), widen the corresponding page margin up
-      // to its own measured leaf's margin so `.tei-page-text` (`overflow-x:
-      // auto`) never clips authentic marginal ink that sits inside the leaf.
-      let neededLeft = hangingLeftMargin(in: lines)
-      if neededLeft > 0, let block = textBlock, !block.derived, let margins = block.margins, work.body > 0 {
+      // `margin-inline-start` or `margin-left` (e.g. pothi marginal
+      // abbreviations or folio numerals riding on a body row), widen the
+      // corresponding physical page margin up to its own measured leaf's
+      // margin so `.tei-page-text` (`overflow-x: auto`) never clips authentic
+      // marginal ink that sits inside the leaf.
+      let isRTL = TEIRenderer.isFirstStrongRTL(lines)
+      let hanging = hangingMargins(in: lines, measure: work.measure, isRTL: isRTL)
+      if hanging.left > 0, let block = textBlock, !block.derived, let margins = block.margins, work.body > 0 {
         let leafLeft = margins.left / work.body
         let currentLeft = recto ? inner : outer
-        let widened = min(neededLeft + 0.5, leafLeft)
+        let widened = min(hanging.left + 0.5, leafLeft)
         if widened > currentLeft {
           if recto { inner = widened } else { outer = widened }
         }
       }
-      let neededRight = hangingRightMargin(in: lines, measure: work.measure)
-      if neededRight > 0, let block = textBlock, !block.derived, let margins = block.margins, work.body > 0 {
+      if hanging.right > 0, let block = textBlock, !block.derived, let margins = block.margins, work.body > 0 {
         let leafRight = margins.right / work.body
         let currentRight = recto ? outer : inner
-        let widened = min(neededRight + 0.5, leafRight)
+        let widened = min(hanging.right + 0.5, leafRight)
         if widened > currentRight {
           if recto { outer = widened } else { inner = widened }
         }
@@ -1163,61 +1191,65 @@ public enum TEIRenderer {
         outer: outer, recto: recto, pageWidth: page?.width ?? 0, pageHeight: page?.height ?? 0)
     }
 
-    private static func hangingLeftMargin(in lines: [TEILine]) -> Double {
-      var deepest = 0.0
+    private static func hangingMargins(
+      in lines: [TEILine], measure: Double, isRTL: Bool
+    ) -> (left: Double, right: Double) {
+      var deepestLeft = 0.0
+      var deepestRight = 0.0
       for line in lines {
         let setting = TEIRendition.Setting(line.rend)
-        guard let length = setting.length("margin-inline-start") ?? setting.length("margin-left"),
-          length.value < 0
-        else { continue }
-        let ems: Double
-        if length.unit == "rem" {
-          ems = -length.value
-        } else if length.unit == "em" {
-          ems = -length.value * (TEIRendition.fontSize(of: line.rend) ?? 1.0)
+        let entry: (length: TEIRendition.Length, isLogical: Bool)?
+        if let logical = setting.length("margin-inline-start") {
+          entry = (logical, true)
+        } else if let physical = setting.length("margin-left") {
+          entry = (physical, false)
         } else {
-          continue
+          entry = nil
         }
-        if ems > deepest { deepest = ems }
-      }
-      return deepest
-    }
-
-    private static func hangingRightMargin(in lines: [TEILine], measure: Double) -> Double {
-      guard measure > 0 else { return 0 }
-      var deepest = 0.0
-      for line in lines {
-        let setting = TEIRendition.Setting(line.rend)
-        guard let length = setting.length("margin-inline-start") ?? setting.length("margin-left"),
-          length.value > 0
-        else { continue }
+        guard let entry else { continue }
         let scale = TEIRendition.fontSize(of: line.rend) ?? 1.0
         let startEms: Double
-        if length.unit == "rem" {
-          startEms = length.value
-        } else if length.unit == "em" {
-          startEms = length.value * scale
+        if entry.length.unit == "rem" {
+          startEms = entry.length.value
+        } else if entry.length.unit == "em" {
+          startEms = entry.length.value * scale
         } else {
           continue
         }
-        guard startEms >= measure else { continue }
-        let widthEms: Double
-        if let inlineSize = setting.length("inline-size") ?? setting.length("width"), inlineSize.value > 0 {
-          if inlineSize.unit == "rem" {
-            widthEms = inlineSize.value
-          } else if inlineSize.unit == "em" {
-            widthEms = inlineSize.value * scale
+        // Logical `margin-inline-start` maps to physical right on RTL pages
+        // (`< 0` overhangs right, `>= measure` overhangs left); physical
+        // `margin-left` always maps to physical left regardless of direction.
+        let mapsToRTL = entry.isLogical && isRTL
+        if startEms < 0 {
+          let overhang = -startEms
+          if mapsToRTL {
+            if overhang > deepestRight { deepestRight = overhang }
           } else {
-            widthEms = 1.0
+            if overhang > deepestLeft { deepestLeft = overhang }
           }
-        } else {
-          let chars = max(1, line.text.filter { !$0.isWhitespace }.count)
-          widthEms = max(1.0, Double(chars) * 0.6 * scale)
+        } else if measure > 0, startEms >= measure {
+          let widthEms: Double
+          if let inlineSize = setting.length("inline-size") ?? setting.length("width"), inlineSize.value > 0 {
+            if inlineSize.unit == "rem" {
+              widthEms = inlineSize.value
+            } else if inlineSize.unit == "em" {
+              widthEms = inlineSize.value * scale
+            } else {
+              widthEms = 1.0
+            }
+          } else {
+            let chars = max(1, line.text.filter { !$0.isWhitespace }.count)
+            widthEms = max(1.0, Double(chars) * 0.6 * scale)
+          }
+          let overhang = (startEms - measure) + widthEms
+          if mapsToRTL {
+            if overhang > deepestLeft { deepestLeft = overhang }
+          } else {
+            if overhang > deepestRight { deepestRight = overhang }
+          }
         }
-        let past = (startEms - measure) + widthEms
-        if past > deepest { deepest = past }
       }
-      return deepest
+      return (deepestLeft, deepestRight)
     }
 
     /// A short text block may start well below the usual first
@@ -4524,7 +4556,12 @@ public enum TEIRenderer {
                   }
                 }
                 if child.name == "seg" && !child.attribute("facs").isEmpty { continue }
-                if child.name == "gap" { continue }
+                if child.name == "gap" || child.name == "figDesc" || child.name == "desc"
+                  || child.name == "facsimile" || child.name == "teiHeader" || child.name == "tagsDecl"
+                  || child.name == "rendition"
+                {
+                  continue
+                }
               }
               if depth < maxNestingDepth {
                 work.append((child, 0, depth + 1))
@@ -4616,7 +4653,7 @@ public enum TEIRenderer {
               zone: initialZone, gloss: glossing(element), opened: opened)
             continue
           }
-          if owner.isTEI && owner.name == "figure", element.name == "figDesc" || element.name == "desc" { continue }
+          if element.name == "figDesc" || element.name == "desc" { continue }
           let ownRend = setting(of: element)
           // Its setting as a block in the one around it (CSS's cascade,
           // `TEIRendition.cascade`), read once the text before it is set:

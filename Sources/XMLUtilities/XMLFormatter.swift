@@ -616,7 +616,7 @@
       "teiHeader", "facsimile", "standOff", "supplied", "reg", "expan", "corr", "ex", "figDesc", "desc",
     ]
     /// Elements the parser takes as empty even without `/>` (`TEIMarkup`).
-    static let empty: Set<String> = ["pb", "cb", "lb", "gap", "milestone", "graphic"]
+    static let empty: Set<String> = ["pb", "cb", "lb", "milestone", "graphic"]
     /// Elements whose content model in the TEI P5 Guidelines holds no text
     /// (no `textNode` in it, directly or through `macro.paraContent`,
     /// `macro.phraseSeq` or `macro.specialPara`): their white space is
@@ -1034,30 +1034,62 @@
     static func tree(of markup: String) -> PrettyNode {
       let root = PrettyNode(kind: .element, raw: "")
       var stack = [root]
-      var cursor = markup.startIndex
-      func until(_ end: String, from start: String.Index) -> String.Index {
-        markup.range(of: end, range: start..<markup.endIndex)?.upperBound ?? markup.endIndex
+      let utf8 = markup.utf8
+      let endIdx = utf8.endIndex
+      var cursor = utf8.startIndex
+
+      func hasPrefix(_ bytes: [UInt8], at pos: String.UTF8View.Index) -> Bool {
+        var cur = pos
+        for byte in bytes {
+          guard cur < endIdx, utf8[cur] == byte else { return false }
+          utf8.formIndex(after: &cur)
+        }
+        return true
       }
-      while cursor < markup.endIndex {
+
+      func until(_ needle: [UInt8], from start: String.UTF8View.Index) -> String.UTF8View.Index {
+        guard let first = needle.first else { return start }
+        var cur = start
+        while cur < endIdx {
+          if utf8[cur] == first && hasPrefix(needle, at: cur) {
+            return utf8.index(cur, offsetBy: needle.count)
+          }
+          utf8.formIndex(after: &cur)
+        }
+        return endIdx
+      }
+
+      let commentOpen: [UInt8] = [0x3C, 0x21, 0x2D, 0x2D]  // <!--
+      let commentClose: [UInt8] = [0x2D, 0x2D, 0x3E]       // -->
+      let piOpen: [UInt8] = [0x3C, 0x3F]                   // <?
+      let piClose: [UInt8] = [0x3F, 0x3E]                  // ?>
+      let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]  // <![CDATA[
+      let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]         // ]]>
+      let bangOpen: [UInt8] = [0x3C, 0x21]                 // <!
+      let closeOpen: [UInt8] = [0x3C, 0x2F]                // </
+
+      while cursor < endIdx {
         let parent = stack[stack.count - 1]
-        guard markup[cursor] == "<" else {
-          let end = markup[cursor...].firstIndex(of: "<") ?? markup.endIndex
+        guard utf8[cursor] == 0x3C else {  // '<'
+          var end = cursor
+          while end < endIdx && utf8[end] != 0x3C {
+            utf8.formIndex(after: &end)
+          }
           parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor..<end])))
           cursor = end
           continue
         }
-        let rest = markup[cursor...]
-        if rest.hasPrefix("<!--") || rest.hasPrefix("<?") || rest.hasPrefix("<![CDATA[") {
-          let isComment = rest.hasPrefix("<!--")
-          let isCDATA = rest.hasPrefix("<![CDATA[")
+        if hasPrefix(commentOpen, at: cursor) || hasPrefix(piOpen, at: cursor) || hasPrefix(cdataOpen, at: cursor) {
+          let isComment = hasPrefix(commentOpen, at: cursor)
+          let isCDATA = hasPrefix(cdataOpen, at: cursor)
           let openCount = isComment ? 4 : (isCDATA ? 9 : 2)
-          let searchStart = markup.index(cursor, offsetBy: openCount)
-          let end = until(isComment ? "-->" : (isCDATA ? "]]>" : "?>"), from: searchStart)
+          let searchStart = utf8.index(cursor, offsetBy: openCount)
+          let end = until(isComment ? commentClose : (isCDATA ? cdataClose : piClose), from: searchStart)
           parent.children.append(PrettyNode(kind: isCDATA ? .cdata : .other, raw: String(markup[cursor..<end])))
           cursor = end
           continue
         }
-        if rest.hasPrefix("<!") {
+        if hasPrefix(bangOpen, at: cursor) {
           let scan = TEIMarkup.scanDoctype(in: markup, from: cursor)
           if case .closed(let afterDoctype) = scan {
             parent.children.append(PrettyNode(kind: .other, raw: String(markup[cursor..<afterDoctype])))
@@ -1065,38 +1097,51 @@
             continue
           }
           if case .unclosed = scan {
-            parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor...])))
+            parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor..<endIdx])))
             break
           }
         }
-        // A tag runs to the first `>` outside a quoted value.
-        var end = markup.index(after: cursor)
-        var quote: Character?
-        while end < markup.endIndex {
-          let character = markup[end]
+        // A tag runs to the first `>` outside a quoted value (raw UTF-8 bytes so
+        // combining marks or matras after `>`, `"`, or `'` never fuse delimiters).
+        var end = utf8.index(after: cursor)
+        var quote: UInt8?
+        while end < endIdx {
+          let byte = utf8[end]
           if let open = quote {
-            if character == open { quote = nil }
-          } else if character == "\"" || character == "'" {
-            quote = character
-          } else if character == ">" {
+            if byte == open { quote = nil }
+          } else if byte == 0x22 || byte == 0x27 {  // '"' or '\''
+            quote = byte
+          } else if byte == 0x3E {  // '>'
             break
           }
-          end = markup.index(after: end)
+          utf8.formIndex(after: &end)
         }
-        guard end < markup.endIndex else {
+        guard end < endIdx else {
           // An unfinished tag is text, as written.
-          parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor...])))
+          parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor..<endIdx])))
           break
         }
-        end = markup.index(after: end)
+        let closeGT = end
+        end = utf8.index(after: end)
         let tag = String(markup[cursor..<end])
+        let isDeclaration = hasPrefix(bangOpen, at: cursor)
+        let closing = hasPrefix(closeOpen, at: cursor)
+        let selfClosingBySlash = !closing && closeGT > cursor && utf8[utf8.index(before: closeGT)] == 0x2F
+        let nameStart = utf8.index(cursor, offsetBy: closing ? 2 : 1)
+        var nameEnd = nameStart
+        while nameEnd < closeGT {
+          let b = utf8[nameEnd]
+          if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x2F || b == 0x3E {
+            break
+          }
+          utf8.formIndex(after: &nameEnd)
+        }
+        let name = String(markup[nameStart..<nameEnd])
         cursor = end
-        if tag.hasPrefix("<!") {
+        if isDeclaration {
           parent.children.append(PrettyNode(kind: .other, raw: tag))
           continue
         }
-        let closing = tag.hasPrefix("</")
-        let name = String(tag.dropFirst(closing ? 2 : 1).prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" })
         if closing {
           if let index = stack.lastIndex(where: { $0.name == name }), index > 0 {
             stack[index].close = tag
@@ -1128,8 +1173,13 @@
           root.children = []
           return root
         }
-        let local = name.split(separator: ":").last.map(String.init) ?? name
-        let selfClosing = tag.hasSuffix("/>") || PrettyNode.empty.contains(local)
+        let local: String
+        if let colon = name.utf8.lastIndex(of: 0x3A) {
+          local = String(name[name.utf8.index(after: colon)...])
+        } else {
+          local = name
+        }
+        let selfClosing = selfClosingBySlash || PrettyNode.empty.contains(local)
         let element = PrettyNode(kind: .element, name: name, raw: tag, selfClosing: selfClosing)
         parent.children.append(element)
         if selfClosing {

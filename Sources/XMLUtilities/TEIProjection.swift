@@ -1210,7 +1210,7 @@
             continue
           }
         }
-        if let openIdx = openByStream[stream], item.word != nil || !item.isPunctuationOnly {
+        if let openIdx = openByStream[stream], !item.isPunctuationOnly {
           found[openIdx].runsOn = false
           openByStream[stream] = nil
         }

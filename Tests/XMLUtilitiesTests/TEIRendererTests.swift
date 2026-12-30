@@ -2168,5 +2168,50 @@ final class TEIRendererTests: XCTestCase {
     XCTAssertEqual(lines[4].kind, .forme(.catchword))
     XCTAssertTrue(lines[4].sharesLine)
   }
+
+  func testDescOutsideFigureAndNestedInsideGapAreNeverRenderedAsVisibleText() {
+    // `<desc>` inside `<incident>` or bare `<p>` must stay hidden while `<figure><desc>` still feeds alt text.
+    let markup = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+      <pb n="1" facs="https://example.org/p1"/>
+      <p>Before <incident><desc>a cough</desc></incident> after</p>
+      <p><gap reason="illegible"><desc>two lines torn away</desc></gap></p>
+      <p>Word <gap reason="damaged"><desc>smudge</desc></gap> next</p>
+      <figure><desc>A woodcut crest.</desc><head>Plate I</head></figure>
+      </body></text></TEI>
+      """
+    let page = TEIRenderer.pages(in: markup)[0]
+    let lines = page.lines
+    XCTAssertEqual(lines.count, 5, "Unexpected lines: \(lines.map(\.text))")
+    XCTAssertEqual(lines[0].text, "Before after")
+    if case .gap(let reason) = lines[1].kind {
+      XCTAssertEqual(reason, "illegible")
+    } else {
+      XCTFail("Expected .gap line for <gap><desc>...</desc></gap>, got \(lines[1].kind)")
+    }
+    XCTAssertEqual(lines[2].text, "Word next")
+    if case .figure = lines[3].kind {
+      XCTAssertEqual(lines[3].text, "A woodcut crest.")
+    } else {
+      XCTFail("Expected .figure line with alt description, got \(lines[3].kind)")
+    }
+    XCTAssertEqual(lines[4].text, "Plate I")
+
+    // Neither `<desc>` nor `<gap><desc>` leaks into projected words or parallel translation segments.
+    XCTAssertEqual(TEIRenderer.words(of: page).map(\.surface), ["Before", "after", "Word", "next", "Plate", "I"])
+    let parallel = TEIParallel(source: markup)
+    XCTAssertEqual(parallel.pages[0].segments.map(\.element), ["p", "p"])
+    XCTAssertFalse(parallel.pages[0].segments.map(\.text).joined().contains("torn"))
+    XCTAssertFalse(parallel.pages[0].segments.map(\.text).joined().contains("cough"))
+
+    // `<gap><desc>` nests properly under XMLFormatter while self-closing `<gap/>` stays untouched.
+    let nestedFormatted = XMLFormatter.formatted(
+      #"<div><gap reason="illegible"><desc>torn</desc></gap><p>after</p></div>"#)
+    XCTAssertEqual(
+      nestedFormatted,
+      "<div>\n  <gap reason=\"illegible\"><desc>torn</desc></gap>\n  <p>after</p>\n</div>")
+    let selfClosingFormatted = XMLFormatter.formatted(#"<div><p><gap reason="illegible"/>ok</p></div>"#)
+    XCTAssertTrue(selfClosingFormatted.contains(#"<gap reason="illegible"/>ok"#), selfClosingFormatted)
+  }
 }
 

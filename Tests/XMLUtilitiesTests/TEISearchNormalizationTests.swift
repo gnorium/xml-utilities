@@ -181,4 +181,44 @@ final class TEISearchNormalizationTests: XCTestCase {
     let nonBMP = " \u{20000}\u{00A0}\u{FB01}nd "
     XCTAssertEqual(TEISearchNormalization.foldSearchText(nonBMP), "\u{20000} find")
   }
+
+  func testPolytonicGreekYpogegrammeniComposesToCorrectVowelAndLeavesIotaUncomposed() {
+    // NFD alpha, eta, and omega with breathing (+ optional tone) + U+0345 ypogegrammeni
+    // must compose to their exact Unicode NFC code points (U+1F80..1F87, U+1F90..1F97, U+1FA0..1FA7).
+    let pairs: [(nfd: String, nfc: String)] = [
+      ("\u{03B1}\u{0313}\u{0345}", "\u{1F80}"),                  // ἀ + ͅ -> ᾀ
+      ("\u{03B1}\u{0314}\u{0342}\u{0345}", "\u{1F87}"),          // ἇ + ͅ -> ᾇ
+      ("\u{03B7}\u{0313}\u{0345}", "\u{1F90}"),                  // ἠ + ͅ -> ᾐ
+      ("\u{03B7}\u{0314}\u{0300}\u{0345}", "\u{1F93}"),          // ἣ + ͅ -> ᾓ
+      ("\u{03B7}\u{0313}\u{0301}\u{0345}", "\u{1F94}"),          // ἤ + ͅ -> ᾔ
+      ("\u{03B7}\u{0313}\u{0342}\u{0345}", "\u{1F96}"),          // ἦ + ͅ -> ᾖ
+      ("\u{03B7}\u{0314}\u{0342}\u{0345}", "\u{1F97}"),          // ἧ + ͅ -> ᾗ
+      ("\u{03C9}\u{0313}\u{0345}", "\u{1FA0}"),                  // ὠ + ͅ -> ᾠ
+      ("\u{03C9}\u{0314}\u{0301}\u{0345}", "\u{1FA5}"),          // ὥ + ͅ -> ᾥ
+      ("\u{03C9}\u{0313}\u{0342}\u{0345}", "\u{1FA6}"),          // ὦ + ͅ -> ᾦ
+      ("\u{03C9}\u{0314}\u{0342}\u{0345}", "\u{1FA7}"),          // ὧ + ͅ -> ᾧ
+    ]
+    for entry in pairs {
+      let foldedNFD = TEISearchNormalization.foldSearchText(entry.nfd)
+      let foldedNFC = TEISearchNormalization.foldSearchText(entry.nfc)
+      XCTAssertEqual(Array(foldedNFD.utf8), Array(entry.nfc.utf8), "NFD mismatch for \(entry.nfc)")
+      XCTAssertEqual(Array(foldedNFD.utf8), Array(foldedNFC.utf8))
+      let unitsNFD = TEISearchNormalization.normalizeSearchUnits(Array(entry.nfd.utf16))
+      XCTAssertEqual(unitsNFD, Array(entry.nfc.utf16))
+    }
+
+    // Iota with breathing (U+1F30 / U+1F31) has no precomposed ypogegrammeni form and must not
+    // corrupt into alpha with vrachy (U+1FB0 / U+1FB1).
+    let iotaPsiliWithSubscript = "\u{1F30}\u{0345}"
+    let iotaDasiaWithSubscript = "\u{1F31}\u{0345}"
+    XCTAssertEqual(
+      TEISearchNormalization.normalizeSearchUnits(Array(iotaPsiliWithSubscript.utf16)),
+      [0x1F30, 0x0345])
+    XCTAssertEqual(
+      TEISearchNormalization.normalizeSearchUnits(Array(iotaDasiaWithSubscript.utf16)),
+      [0x1F31, 0x0345])
+    XCTAssertEqual(
+      Array(TEISearchNormalization.foldSearchText(iotaPsiliWithSubscript).utf8),
+      Array(iotaPsiliWithSubscript.utf8))
+  }
 }

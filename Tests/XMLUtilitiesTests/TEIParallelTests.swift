@@ -148,4 +148,51 @@ final class TEIParallelTests: XCTestCase {
       responsibility: .init(language: "en", languageName: "English", translator: "t", model: "m", source: "s"))
     XCTAssertEqual(TEIParallel.check(translation: translation, of: colliding), [])
   }
+
+  func testValidateTranslatedPageParityWithStandingSegmentsUsesCorrespRatherThanSyntheticPointer() throws {
+    let sourceDoc = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>\
+      <pb n="1r" facs="https://example.org/iiif/p1/full/1300,/0/default.jpg"/>\
+      <head>Titolo</head>\
+      <p xml:id="src-p1">Testo <hi rend="italic">uno</hi>.</p>\
+      </body></text></TEI>
+      """
+    let sourceParallel = TEIParallel(source: sourceDoc)
+    let sourceSegments = sourceParallel.pages[0].segments
+    let translatedPage = try sourceParallel.translatedPage(
+      0, texts: ["s1": "Title", "s2": "Text ⟦1⟧one⟦2⟧."])
+    let translatedDoc = sourceParallel.document(
+      pages: [translatedPage], title: "T",
+      responsibility: .init(language: "en", languageName: "English", translator: "t", model: "m", source: "s"))
+
+    // Extract standing segments from the translated document; their `@corresp` points at source elements
+    // (e.g. `#src-p1`), which can differ from a block's synthetic positional pointer (`#p1.e3`).
+    let standingWithoutXMLID = translatedDoc.replacingOccurrences(of: #" xml:id="src-p1""#, with: "")
+    let standingParallel = TEIParallel(source: standingWithoutXMLID)
+    let standingSegments = standingParallel.pages[0].segments
+    XCTAssertEqual(standingSegments.count, 2)
+    XCTAssertEqual(standingSegments[1].corresp, "#src-p1")
+    XCTAssertNotEqual(standingSegments[1].pointer, standingSegments[1].corresp)
+
+    let standingPageMarkup = translatedPage.replacingOccurrences(of: #" xml:id="src-p1""#, with: "")
+    let validEdit = standingPageMarkup.replacingOccurrences(of: "Text ", with: "Revised ")
+    XCTAssertEqual(
+      TEIParallel.validateTranslatedPageParity(
+        proposedMarkup: validEdit,
+        label: "1r",
+        facsimileURL: "https://example.org/iiif/p1/full/1300,/0/default.jpg",
+        standingSegments: standingSegments,
+        sourceSegments: sourceSegments),
+      [])
+
+    let mutatedCorresp = validEdit.replacingOccurrences(of: ##"corresp="#src-p1""##, with: ##"corresp="#wrong""##)
+    let violations = TEIParallel.validateTranslatedPageParity(
+      proposedMarkup: mutatedCorresp,
+      label: "1r",
+      facsimileURL: "https://example.org/iiif/p1/full/1300,/0/default.jpg",
+      standingSegments: standingSegments,
+      sourceSegments: nil)
+    XCTAssertFalse(violations.isEmpty)
+    XCTAssertTrue(violations.contains { $0.contains("#src-p1") && $0.contains("#wrong") }, "\(violations)")
+  }
 }

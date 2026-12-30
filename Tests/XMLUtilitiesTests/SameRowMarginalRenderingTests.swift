@@ -133,4 +133,51 @@ final class SameRowMarginalRenderingTests: XCTestCase {
     XCTAssertGreaterThan(area.outer, 5.0)
     XCTAssertLessThanOrEqual(area.outer, 20.0)
   }
+
+  /// On RTL pages, logical `margin-inline-start` overhangs widen the physical
+  /// right margin when `< 0` and physical left margin when `>= measure`, while
+  /// physical `margin-left` continues widening physical left.
+  func testRTLHangingMarginsMapLogicalInlineStartAndKeepPhysicalMarginLeft() throws {
+    let image = "https://example.org/rtl/full/max/0/default.jpg"
+    func makeDoc(marginalStyle: String) -> String {
+      ##"""
+        <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <teiHeader><encodingDesc><tagsDecl>
+          <rendition xml:id="text-block" scheme="css" selector="text">font-size:10px;inline-size:60em;block-size:70em;margin:10em 5em 10em 5em;max-inline-size:100em</rendition>
+        </tagsDecl></encodingDesc></teiHeader>
+        <facsimile>
+          <surface n="1r" ulx="0" uly="0" lrx="1000" lry="1000">
+            <graphic url="\##(image)" width="1000px" height="1000px"/>
+            <zone type="leaf" points="0,0 1000,0 1000,1000 0,1000"/>
+            <zone type="textblock" points="200,100 800,100 800,800 200,800" style="font-size:10px"/>
+            <zone xml:id="z-L1" ulx="200" uly="100" lrx="800" lry="120"/>
+            <zone xml:id="z-L2" ulx="860" uly="105" lrx="890" lry="118"/>
+          </surface>
+        </facsimile>
+        <text><body>
+          <pb n="1r" facs="\##(image)"/>
+          <ab>
+            <lb facs="#z-L1"/>مرحبا بالعالم
+            <fw type="pageNum" facs="#z-L2" style="\##(marginalStyle)">١</fw>
+          </ab>
+        </body></text></TEI>
+        """##
+    }
+
+    // Negative logical `margin-inline-start` on RTL widens physical right (`outer` on recto), not left.
+    let negLogical = try XCTUnwrap(TEIRenderer.pages(in: makeDoc(marginalStyle: "margin-inline-start:-8rem")).first?.typeArea)
+    XCTAssertEqual(negLogical.left, 5.0, accuracy: 1e-9)
+    XCTAssertEqual(negLogical.right, 8.5, accuracy: 1e-9)
+
+    // Logical `margin-inline-start >= measure` on RTL widens physical left (`inner` on recto), not right.
+    let posLogical = try XCTUnwrap(TEIRenderer.pages(in: makeDoc(marginalStyle: "margin-inline-start:66rem")).first?.typeArea)
+    XCTAssertGreaterThan(posLogical.left, 5.0)
+    XCTAssertLessThanOrEqual(posLogical.left, 20.0)
+    XCTAssertEqual(posLogical.right, 5.0, accuracy: 1e-9)
+
+    // Physical `margin-left` stays physical left even on RTL pages.
+    let negPhysical = try XCTUnwrap(TEIRenderer.pages(in: makeDoc(marginalStyle: "margin-left:-8rem")).first?.typeArea)
+    XCTAssertEqual(negPhysical.left, 8.5, accuracy: 1e-9)
+    XCTAssertEqual(negPhysical.right, 5.0, accuracy: 1e-9)
+  }
 }

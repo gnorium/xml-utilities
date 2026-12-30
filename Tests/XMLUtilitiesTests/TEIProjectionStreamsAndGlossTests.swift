@@ -417,4 +417,36 @@ final class TEIProjectionStreamsAndGlossTests: XCTestCase {
     let noteWords = TEIRenderer.quoteWords(in: pages, frameID: f1, start: wnSpan.start, end: wnSpan.end)
     XCTAssertEqual(noteWords.map(\.word.surface), ["dangling"])
   }
+
+  func testPunctuationMarkBetweenBrokenWordPartsDoesNotSeverWordIntraPageOrCrossPage() throws {
+    // Intra-page hyphen `<pc>-</pc>` between `<w part="I">` and `<w part="F">` keeps one joined word.
+    let intraPage = """
+      <TEI><text><body>\
+      <pb n="1" facs="https://example.org/iiif/p1/full/100,/0/default.jpg"/>\
+      <p><s><w xml:id="w1" part="I" facs="#z1">un</w><pc>-</pc><lb/><w part="F" facs="#z2">known</w> <w xml:id="w2">land</w></s></p>\
+      </body></text></TEI>
+      """
+    let intraPages = TEIRenderer.pages(in: intraPage)
+    let intraWords = TEIRenderer.words(of: intraPages[0])
+    XCTAssertEqual(intraWords.map(\.surface), ["unknown", "-", "land"])
+    let w1 = try XCTUnwrap(intraWords.first { $0.id == "w1" })
+    XCTAssertEqual(w1.surface, "unknown")
+    XCTAssertEqual(w1.zones, ["z1", "z2"])
+
+    // Cross-page hyphen `<pc>-</pc>` at the end of page 1 must not sever page 2's `<w part="F">`.
+    let crossPage = """
+      <TEI><text><body>\
+      <pb n="1" facs="https://example.org/iiif/c1/full/100,/0/default.jpg"/>\
+      <p><s part="I"><w xml:id="w1" part="I" facs="#z1">un</w><pc>-</pc></s></p>\
+      <pb n="2" facs="https://example.org/iiif/c2/full/100,/0/default.jpg"/>\
+      <p><s part="F"><w part="F" facs="#z2">known</w> <w xml:id="w2">land</w></s></p>\
+      </body></text></TEI>
+      """
+    let crossPages = TEIRenderer.pages(in: crossPage)
+    let span = try XCTUnwrap(TEIRenderer.quoteSpans(of: ["w1"], on: crossPages[0])?.first)
+    XCTAssertEqual(span.start.surface, "unknown")
+    let quoted = TEIRenderer.quoteWords(
+      in: crossPages, frameID: "https://example.org/iiif/c1", start: span.start, end: span.end)
+    XCTAssertEqual(quoted.map(\.word.surface), ["unknown", "-", "land"])
+  }
 }

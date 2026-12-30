@@ -46,6 +46,9 @@
       /// (`TEILine.Run.segment`): what a translator's note on it is kept
       /// and found by. "" for a page's text outside any block.
       public internal(set) var pointer = ""
+      /// The block element's own `@corresp` attribute as written in the input
+      /// markup (non-empty on translated pages pointing back at source blocks).
+      public internal(set) var corresp = ""
       /// Its block's opening tag's token; nil for the page itself.
       var opening: Int?
       /// Whether `xml:space="preserve"` is active on this segment's block.
@@ -69,7 +72,7 @@
         switch self {
         case .markup:
           switch name {
-          case "formula", "figure": return true
+          case "formula", "figure", "gap", "desc", "figDesc": return true
           case "fw":
             let type = XMLFormatter.attribute("type", in: tag).lowercased()
             return !["header", "head", "running-head", "runninghead"].contains(type)
@@ -79,7 +82,8 @@
           return [
             "form", "orth", "pron", "hyph", "syll", "stress", "hw", "cit", "quote", "bibl", "biblStruct", "date",
             "ref", "ptr", "idno", "usg", "gramGrp", "pos", "subc", "gen", "number", "case", "per", "tns", "mood",
-            "iType", "lang", "mentioned", "gloss", "xr", "lbl", "title", "formula", "figure",
+            "iType", "lang", "mentioned", "gloss", "xr", "lbl", "title", "formula", "figure", "gap", "desc",
+            "figDesc",
           ].contains(name)
         }
       }
@@ -987,6 +991,7 @@
           key: key, element: block.element,
           text: text, placeholders: placeholders,
           opening: block.opening)
+        segment.corresp = block.opening.map { XMLFormatter.attribute("corresp", in: tokens[$0].raw) } ?? ""
         segment.preserveSpace = block.preserveSpace
         segments.append(segment)
         flows[key] = block.items
@@ -1158,8 +1163,7 @@
       let parallel = TEIParallel(source: wrapped)
       return parallel.pages.flatMap { page in
         page.segments.map { segment in
-          let corresp = segment.opening.map { XMLFormatter.attribute("corresp", in: parallel.tokens[$0].raw) } ?? ""
-          return (segment: segment, corresp: corresp)
+          (segment: segment, corresp: segment.corresp)
         }
       }
     }
@@ -1240,7 +1244,7 @@
       let xmlFaults = validateWellFormedXML(wrapped)
       guard xmlFaults.isEmpty else { return xmlFaults }
       let proposed = translatedPageSegments(ofPage: proposedMarkup, label: label, facsimileURL: facsimileURL)
-      let standing = standingSegments.map { (segment: $0, corresp: $0.pointer) }
+      let standing = standingSegments.map { (segment: $0, corresp: $0.corresp) }
       return segmentParityViolations(proposed: proposed, standing: standing, source: sourceSegments)
     }
 

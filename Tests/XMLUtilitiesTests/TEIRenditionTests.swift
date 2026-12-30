@@ -412,4 +412,25 @@ final class TEIRenditionTests: XCTestCase {
       wrapped.renditions.contains(#"<rendition xml:id="size-1" scheme="css">font-size:1.25rem</rendition>"#),
       wrapped.renditions)
   }
+
+  /// Tabs, newlines, and runs of whitespace inside a type-area `margin:`
+  /// shorthand must normalize cleanly to comma-separated lengths without
+  /// truncating the four-sided margin token.
+  func testTypeAreaMarginHandlesTabsNewlinesAndRepeatedSpaces() throws {
+    let header = #"""
+      <TEI><teiHeader><encodingDesc><tagsDecl>
+        <rendition xml:id="text-block" scheme="css" selector="text">
+          font-size:20px; inline-size:40em; block-size:60em;
+          margin: 1.5em	2.5em
+          3.5em   4.5em
+        </rendition>
+      </tagsDecl></encodingDesc></teiHeader><text><body/></text></TEI>
+      """#
+    let declarations = TEIRendition.declarations(of: header)
+    let area = try XCTUnwrap(TEIRendition.typeArea(in: declarations))
+    XCTAssertEqual(area.head, 1.5, accuracy: 1e-9)
+    XCTAssertEqual(area.outer, 2.5, accuracy: 1e-9)
+    XCTAssertEqual(area.foot, 3.5, accuracy: 1e-9)
+    XCTAssertEqual(area.inner, 4.5, accuracy: 1e-9)
+  }
 }

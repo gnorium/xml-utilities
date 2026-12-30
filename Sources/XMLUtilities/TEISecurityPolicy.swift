@@ -511,8 +511,11 @@
         if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
           return "Disallowed control character in \(safeToken(name)) attribute."
         }
+        if scalar.properties.isWhitespace && v != 0x20 {
+          return "Disallowed whitespace character in \(safeToken(name)) attribute."
+        }
       }
-      let tokens = value.split(separator: " ", omittingEmptySubsequences: true)
+      let tokens = value.split(whereSeparator: \.isWhitespace)
       for rawToken in tokens {
         let token = String(rawToken)
         if token.contains("\\") {

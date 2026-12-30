@@ -256,6 +256,10 @@ final class TEISecurityPolicyTests: XCTestCase {
       #"<ref target="/\evil.example/payload">x</ref>"#,
       #"<graphic url="javascript:alert(1)"/>"#,
       #"<pb n="1" facs="https://example.org/ok javascript:alert(1)"/>"#,
+      ##"<ref target="#s1&#xA0;javascript:alert(1)">x</ref>"##,
+      ##"<ref target="#s1&#x2000;javascript:alert(1)">x</ref>"##,
+      ##"<ref target="#s1&#x3000;javascript:alert(1)">x</ref>"##,
+      ##"<pb n="1" facs="#z1&#xA0;#z2"/>"##,
       #"<note ana="javascript:alert(1)">x</note>"#,
     ]
     for payload in payloads {
@@ -263,6 +267,12 @@ final class TEISecurityPolicyTests: XCTestCase {
         TEISecurityPolicy.validate(payload, context: .page),
         "Expected rejection for URI payload: \(payload)")
     }
+
+    // Valid ASCII-space-separated multi-URI attributes remain permitted.
+    XCTAssertNil(TEISecurityPolicy.validate(##"<w facs="#z1 #z2">word</w>"##, context: .page))
+    XCTAssertNil(
+      TEISecurityPolicy.validate(
+        ##"<ref target="#s1 https://example.org/note">ref</ref>"##, context: .page))
   }
 
   func testRejectsDangerousCSSInStyleAttributeAndRenditionElement() {

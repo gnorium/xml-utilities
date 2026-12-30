@@ -345,4 +345,24 @@ final class XMLFormatterTests: XCTestCase {
     XCTAssertEqual(Array((p?.attribute("lemma") ?? "").utf8), Array("e\u{0301}".utf8))
     XCTAssertEqual(Array((p?.attribute("raw") ?? "").utf8), Array("e\u{0301}".utf8))
   }
+
+  func testPrettyFormatterPreservesTagQuoteAndCommentBoundariesBeforeCombiningMarksAndMatras() {
+    // Combining acute (U+0301) and Devanagari spacing vowel sign aa (U+093E) immediately after `>`.
+    let combiningAfterTag = "<div><p>\u{0301}a</p><p>\u{093E}ब</p></div>"
+    let formattedTags = XMLFormatter.formatted(combiningAfterTag)
+    XCTAssertEqual(formattedTags, "<div>\n  <p>\u{0301}a</p>\n  <p>\u{093E}ब</p>\n</div>")
+    XCTAssertEqual(XMLFormatter.prettified(combiningAfterTag), formattedTags)
+
+    // Combining marks immediately after `-->`, `]]>`, `?>`, and attribute quotes.
+    let commentAndPI = "<div><!--note-->\u{0301}<?pi x?>\u{093E}<p><![CDATA[c]]>\u{0301}</p></div>"
+    let formattedMisc = XMLFormatter.formatted(commentAndPI)
+    XCTAssertTrue(formattedMisc.contains("<!--note-->"), formattedMisc)
+    XCTAssertTrue(formattedMisc.contains("<?pi x?>"), formattedMisc)
+    XCTAssertTrue(formattedMisc.contains("<![CDATA[c]]>"), formattedMisc)
+    XCTAssertTrue(formattedMisc.contains("</p>"), formattedMisc)
+
+    let quotedAttrCombining = "<div><p rend=\"a\"\u{0301} n='1'\u{093E}>ok</p></div>"
+    let formattedAttr = XMLFormatter.formatted(quotedAttrCombining)
+    XCTAssertEqual(formattedAttr, "<div>\n  <p rend=\"a\"\u{0301} n='1'\u{093E}>ok</p>\n</div>")
+  }
 }

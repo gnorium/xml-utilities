@@ -13,7 +13,7 @@
     static let teiNamespace = "http://www.tei-c.org/ns/1.0"
     static let mathMLNamespace = "http://www.w3.org/1998/Math/MathML"
     static let maxNestingDepth = 512
-    static let emptyElements: Set<String> = ["pb", "cb", "lb", "gap", "milestone", "graphic"]
+    static let emptyElements: Set<String> = ["pb", "cb", "lb", "milestone", "graphic"]
 
     /// Structural span of a single top-level matched XML element, including
     /// its opening tag, inner content (nil if self-closing), closing tag (nil
