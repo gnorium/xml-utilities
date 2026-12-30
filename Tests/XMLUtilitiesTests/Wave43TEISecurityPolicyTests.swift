@@ -316,4 +316,42 @@ final class Wave43TEISecurityPolicyTests: XCTestCase {
     let tooDeep = String(repeating: "<div>", count: 257) + String(repeating: "</div>", count: 257)
     XCTAssertNotNil(TEISecurityPolicy.validate(tooDeep, context: .page))
   }
+
+  func testAcceptsPhysicalDimensionsAndRecordingHeaderElements() {
+    let header = """
+      <teiHeader xmlns="http://www.tei-c.org/ns/1.0">
+        <fileDesc>
+          <titleStmt><title>Hamlet Q1</title></titleStmt>
+          <publicationStmt><publisher>Gnorium</publisher></publicationStmt>
+          <sourceDesc>
+            <msDesc>
+              <msIdentifier>
+                <repository>huntington</repository>
+                <idno type="accession">69304</idno>
+              </msIdentifier>
+              <physDesc>
+                <objectDesc>
+                  <supportDesc>
+                    <extent><dimensions unit="in"><height>6.625</height><width>4.75</width></dimensions></extent>
+                  </supportDesc>
+                </objectDesc>
+              </physDesc>
+            </msDesc>
+            <recordingStmt><recording type="audio"/></recordingStmt>
+          </sourceDesc>
+        </fileDesc>
+      </teiHeader>
+      """
+    XCTAssertNil(TEISecurityPolicy.validate(header, context: .header))
+
+    let doc = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        \(header)
+        <text><body><p>Text</p></body></text>
+      </TEI>
+      """
+    XCTAssertNil(TEISecurityPolicy.validate(doc, context: .document))
+    XCTAssertNotNil(TEISecurityPolicy.validate("<dimensions><script>alert(1)</script></dimensions>", context: .page))
+    XCTAssertNotNil(TEISecurityPolicy.validate("<teiHeader><dimensions><script>alert(1)</script></dimensions></teiHeader>", context: .header))
+  }
 }
