@@ -75,8 +75,8 @@ final class Wave48MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
   func testThreeWayMergeEnforcesCumulativeWorkBudgetAndReturnsConflict() {
     let n = 400
     let base = (0..<n).map { "base_\($0)" }.joined(separator: "\n")
-    let ours = (0..<n).map { $0.isMultiple(of: 2) ? "ours_\($0)" : "base_\($0)" }.joined(separator: "\n")
-    let theirs = (0..<n).map { $0.isMultiple(of: 2) ? "base_\($0)" : "theirs_\($0)" }.joined(separator: "\n")
+    let ours = (0..<n).map { $0 % 4 == 0 ? "ours_\($0)" : "base_\($0)" }.joined(separator: "\n")
+    let theirs = (0..<n).map { $0 % 4 == 2 ? "theirs_\($0)" : "base_\($0)" }.joined(separator: "\n")
 
     // Generous budget succeeds cleanly.
     if case .merged(let text) = ThreeWayMerge.merge(
@@ -85,7 +85,9 @@ final class Wave48MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
       let mergedLines = ThreeWayMerge.lines(of: text, exact: true)
       XCTAssertEqual(mergedLines.count, n)
       XCTAssertEqual(mergedLines[0], "ours_0")
-      XCTAssertEqual(mergedLines[1], "theirs_1")
+      XCTAssertEqual(mergedLines[1], "base_1")
+      XCTAssertEqual(mergedLines[2], "theirs_2")
+      XCTAssertEqual(mergedLines[3], "base_3")
     } else {
       XCTFail("Expected merge to succeed within default workBudget")
     }
@@ -320,7 +322,7 @@ final class Wave48MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
       let id = "wz\(i)"
       named.insert(id)
       layout += #"<zone type="word" xml:id="\#(id)" points="1,1 2,1 2,2 1,2"/>"#
-      markup += #"<w xml:id="w\#(i)" facs="#\#(id)">word\#(i)</w> "#
+      markup += ##"<w xml:id="w\##(i)" facs="#\##(id)">word\##(i)</w> "##
     }
     markup += "</p>"
 
@@ -330,9 +332,9 @@ final class Wave48MergeLazyFacsimileSpliceAndHighlightTests: XCTestCase {
     XCTAssertTrue(renamedLayout.contains(#"xml:id="p7-wz1""#))
     XCTAssertTrue(renamedLayout.contains(#"xml:id="p7-wz400""#))
     XCTAssertFalse(renamedLayout.contains(#"xml:id="wz1""#))
-    XCTAssertTrue(renamedMarkup.contains(#"facs="#p7-wz1""#))
-    XCTAssertTrue(renamedMarkup.contains(#"facs="#p7-wz400""#))
-    XCTAssertFalse(renamedMarkup.contains(#"facs="#wz1""#))
+    XCTAssertTrue(renamedMarkup.contains(##"facs="#p7-wz1""##))
+    XCTAssertTrue(renamedMarkup.contains(##"facs="#p7-wz400""##))
+    XCTAssertFalse(renamedMarkup.contains(##"facs="#wz1""##))
   }
 
   // MARK: - F09: PageWordIndex & Sorted-Interval Endpoint-Sweep Highlighting

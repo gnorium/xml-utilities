@@ -2015,8 +2015,14 @@
               highlights[endFrameID, default: []].append(.init(range, kind: .title))
             }
           } else {
-            let opening = openingIdx.map { here[$0].range } ?? (firstStart..<projection.size)
-            let closing = closingIdx.map { nextWordIndex.orderedSentences[$0].range } ?? (0..<lastEnd)
+            let firstFrom =
+              first.unit.line >= 2 && first.unit.line - 2 < projection.breaks.count
+              ? projection.breaks[first.unit.line - 2] : 0
+            let opening = openingIdx.map { here[$0].range } ?? (min(firstFrom, firstStart)..<projection.size)
+            let lastLine = next.line(at: max(lastEnd - 1, lastStart))
+            let lastTo =
+              lastLine - 1 < next.breaks.count ? next.breaks[lastLine - 1] : next.size
+            let closing = closingIdx.map { nextWordIndex.orderedSentences[$0].range } ?? (0..<max(lastTo, lastEnd))
             let openingStream = openingIdx.map { here[$0].stream } ?? first.unit.stream
             let closingStream = closingIdx.map { nextWordIndex.orderedSentences[$0].stream } ?? last.unit.stream
             let firstSentenceEnv = min(opening.lowerBound, firstStart)..<projection.size
@@ -2093,17 +2099,21 @@
         var usedExplicitSentence = false
         let holdingAll = pageWordIndex.smallestSentenceIndex(enclosingAll: titleRanges)
         var chain: [(page: Int, sentence: TEIProjection.Sentence)]?
-        if let own = holdingAll {
+        if let own = holdingAll, here[own].stream == first.unit.stream {
           chain = sentenceChain(startingAt: own, on: at)
         } else if first.unit == last.unit {
-          if let own = pageWordIndex.smallestSentenceIndex(enclosing: firstTitle) {
+          if let own = pageWordIndex.smallestSentenceIndex(enclosing: firstTitle),
+            here[own].stream == first.unit.stream
+          {
             chain = sentenceChain(startingAt: own, on: at)
           }
         } else {
           let firstAnchor = first.unit.ranges[0]
           let lastAnchor = last.unit.ranges[last.unit.ranges.count - 1]
           if let startOwn = pageWordIndex.smallestSentenceIndex(enclosing: firstAnchor),
-            let endOwn = pageWordIndex.smallestSentenceIndex(enclosing: lastAnchor)
+            let endOwn = pageWordIndex.smallestSentenceIndex(enclosing: lastAnchor),
+            here[startOwn].stream == first.unit.stream,
+            here[endOwn].stream == last.unit.stream
           {
             let candidate = sentenceChain(startingAt: startOwn, on: at)
             if candidate.contains(where: { $0.page == at && $0.sentence == here[endOwn] }) {

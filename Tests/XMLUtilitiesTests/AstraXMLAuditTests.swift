@@ -138,18 +138,18 @@ final class AstraXMLAuditTests: XCTestCase {
     XCTAssertEqual(titledRuns, ["ser", "uants"])
     XCTAssertFalse(titledRuns.contains("gloss"))
 
-    // quoteWords classification checks component ranges, not the enclosing envelope.
+    // quoteWords classification checks component ranges, excluding inline <note> text.
     let qWordsForW1 = TEIRenderer.quoteWords(
       in: pages, frameID: "https://example.org/iiif/s1", start: w1Spans[0].start, end: w1Spans[0].end)
     XCTAssertEqual(qWordsForW1.filter(\.isTitle).map(\.word.surface), ["seruants"])
-    XCTAssertTrue(qWordsForW1.contains { $0.word.surface == "gloss" && !$0.isTitle })
+    XCTAssertFalse(qWordsForW1.contains { $0.word.surface == "gloss" })
 
-    // Selecting "gloss" must not classify "seruants" as a title.
+    // Selecting "gloss" inside <note> excludes surrounding body word "seruants".
     let n1Spans = try XCTUnwrap(TEIRenderer.quoteSpans(of: ["n1"], on: pages[0]))
     let qWordsForN1 = TEIRenderer.quoteWords(
       in: pages, frameID: "https://example.org/iiif/s1", start: n1Spans[0].start, end: n1Spans[0].end)
     XCTAssertEqual(qWordsForN1.filter(\.isTitle).map(\.word.surface), ["gloss"])
-    XCTAssertTrue(qWordsForN1.contains { $0.word.surface == "seruants" && !$0.isTitle })
+    XCTAssertFalse(qWordsForN1.contains { $0.word.surface == "seruants" })
 
     // Morpheme containment checks individual components: m1 belongs to n1, not w1.
     let m1Spans = try XCTUnwrap(TEIRenderer.quoteSpans(of: ["m1"], on: pages[0]))

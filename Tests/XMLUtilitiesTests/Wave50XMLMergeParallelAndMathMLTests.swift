@@ -129,7 +129,7 @@ final class Wave50XMLMergeParallelAndMathMLTests: XCTestCase {
     // Only B included: enclosing `<div xml:id="d1">` must be reopened before B.
     let onlyB = parallel.assembleDocument(includedPages: [(index: 1, content: pageB)], title: "T", responsibility: resp)
     XCTAssertEqual(TEIParallel.validateWellFormedXML(onlyB), [], onlyB)
-    XCTAssertTrue(onlyB.contains(#"<div xml:id="d1" corresp="#d1"><pb n="B""#), onlyB)
+    XCTAssertTrue(onlyB.contains(##"<div xml:id="d1" corresp="#d1"><pb n="B""##), onlyB)
     XCTAssertTrue(onlyB.contains(">Two</p></div>"), onlyB)
     XCTAssertFalse(onlyB.contains("One"), onlyB)
 

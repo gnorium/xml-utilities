@@ -367,12 +367,12 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
     let validBlock = TEITextBlock(id: "tb", points: [100, 100, 900, 100, 900, 900, 100, 900])
     let pageWithDegenerateZone = TEIPage(
       label: "1", facsimileURL: Self.serviceA, lines: [],
-      markup: #"<p><lb facs="#bad"/>Hello</p>"#,
+      markup: ##"<p><lb facs="#bad"/>Hello</p>"##,
       zones: ["bad": eqXZone], textBlock: validBlock)
     XCTAssertTrue(TEIFacsimile.layout(of: pageWithDegenerateZone).isEmpty)
     XCTAssertTrue(TEIRenderer.elementZones(of: TEIPage(
       label: "1", facsimileURL: Self.serviceA, lines: [],
-      markup: #"<figure facs="#bad"/>"#,
+      markup: ##"<figure facs="#bad"/>"##,
       zones: ["bad": eqXZone])).isEmpty)
   }
 
@@ -405,7 +405,7 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
   func testSnapshotTokenFormatDeterminismAndSensitivity() throws {
     func makeDoc(
       facsimileURL: String = "\(Self.serviceA)/full/max/0/default.jpg",
-      markup: String = #"<ab><lb facs="#z1"/><w>A</w><lb facs="#z2"/><w>B</w><lb facs="#z3"/><w>C</w></ab>"#,
+      markup: String = ##"<ab><lb facs="#z1"/><w>A</w><lb facs="#z2"/><w>B</w><lb facs="#z3"/><w>C</w></ab>"##,
       z2ULY: Int = 200,
       wordPolygon: String = "100,200 300,200 300,250 100,250",
       rendition: String = "font-size:1rem"
@@ -444,7 +444,7 @@ final class Wave42EncodingElementZonesAndFacsimileTests: XCTestCase {
 
     // F16 reproducer: removing the first line must invalidate the snapshot token.
     let removedLine = try XCTUnwrap(
-      TEIRenderer.pages(in: makeDoc(markup: #"<ab><lb facs="#z2"/><w>B</w><lb facs="#z3"/><w>C</w></ab>"#)).first)
+      TEIRenderer.pages(in: makeDoc(markup: ##"<ab><lb facs="#z2"/><w>B</w><lb facs="#z3"/><w>C</w></ab>"##)).first)
     XCTAssertNotEqual(TEIPageSnapshot.token(of: removedLine), baseToken)
 
     // Moving a box zone must invalidate the snapshot token.

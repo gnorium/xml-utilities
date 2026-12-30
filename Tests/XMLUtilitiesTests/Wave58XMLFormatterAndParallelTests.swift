@@ -139,8 +139,8 @@ final class Wave58XMLFormatterAndParallelTests: XCTestCase {
       """
     let parallel = TEIParallel(source: source)
     let page = try parallel.translatedPage(0, texts: ["s1": "Bonjour⟦1⟧"])
-    XCTAssertTrue(page.contains(#"<pb facs="https://example.org/iiif/A" corresp="#A.e1" />"#), page)
-    XCTAssertTrue(page.contains(#"<lb corresp="#A.e3" />"#), page)
+    XCTAssertTrue(page.contains(##"<pb facs="https://example.org/iiif/A" corresp="#A.e1" />"##), page)
+    XCTAssertTrue(page.contains(##"<lb corresp="#A.e3" />"##), page)
     let doc = parallel.document(pages: [page], title: "T", responsibility: resp)
     XCTAssertEqual(TEIParallel.check(translation: doc, of: source), [], doc)
     XCTAssertEqual(TEIParallel.skeleton(of: doc), TEIParallel.skeleton(of: source))

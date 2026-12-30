@@ -206,7 +206,7 @@ final class Wave54TEISearchPhrasesLangAndMathMLTests: XCTestCase {
 
     XCTAssertTrue(formula.markup.contains(#"dir="rtl""#), formula.markup)
     XCTAssertTrue(formula.markup.contains(#"displaystyle="false""#), formula.markup)
-    XCTAssertTrue(formula.markup.contains(#"mathcolor="#112233""#), formula.markup)
+    XCTAssertTrue(formula.markup.contains(##"mathcolor="#112233""##), formula.markup)
     XCTAssertTrue(formula.markup.contains(#"xml:lang="ara""#), formula.markup)
 
     let roundTripped = try XCTUnwrap(TEIRenderer.math(markup: formula.markup))

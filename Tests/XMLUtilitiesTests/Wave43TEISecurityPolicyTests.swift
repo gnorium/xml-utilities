@@ -117,7 +117,7 @@ final class Wave43TEISecurityPolicyTests: XCTestCase {
       """
     XCTAssertNil(TEISecurityPolicy.validate(fragment, context: .page))
 
-    let sense = #"<sense xml:id="s-1" corresp="urn:uuid:11111111-2222-3333-4444-555555555555"><def>A unit of speech.</def><def xml:lang="fr">Unité.</def><note type="usage">See <ptr target="#s-2"/>.</note></sense>"#
+    let sense = ##"<sense xml:id="s-1" corresp="urn:uuid:11111111-2222-3333-4444-555555555555"><def>A unit of speech.</def><def xml:lang="fr">Unité.</def><note type="usage">See <ptr target="#s-2"/>.</note></sense>"##
     XCTAssertNil(TEISecurityPolicy.validate(sense, context: .sense))
     XCTAssertNil(TEISecurityPolicy.validate(sense, context: .page))
 

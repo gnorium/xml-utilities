@@ -232,7 +232,7 @@
           <text><body><pb n="1" facs="\(Self.serviceA)"/></body></text>
         </TEI>
         """
-      let fragment = #"<p><w facs="#z1" corresp="#p1-z1" sameAs="#existing" next="#z1" prev="#p1-z1" target="#existing">A</w></p>"#
+      let fragment = ##"<p><w facs="#z1" corresp="#p1-z1" sameAs="#existing" next="#z1" prev="#p1-z1" target="#existing">A</w></p>"##
       let oldPage = try XCTUnwrap(TEIRenderer.pages(in: document).first)
       let laid = try XCTUnwrap(TEIFacsimile.laying(page: pageXML, fragment: fragment, over: oldPage, position: 1, in: document))
       let zones = TEIFacsimile.orderedZones(in: laid)
@@ -240,11 +240,11 @@
       XCTAssertEqual(Set(zones.map(\.id)).count, 3, "all generated zone IDs must be distinct")
       XCTAssertFalse(zones.map(\.id).contains("p1-existing"), "must not collide with non-facsimile document xml:id")
       XCTAssertFalse(zones.map(\.id).contains(""))
-      XCTAssertTrue(laid.contains(#"corresp="#p1-2-z1""#))
-      XCTAssertTrue(laid.contains(#"sameAs="#p1-2-existing""#))
-      XCTAssertTrue(laid.contains(#"next="#p1-z1""#))
-      XCTAssertTrue(laid.contains(#"prev="#p1-2-z1""#))
-      XCTAssertTrue(laid.contains(#"target="#p1-2-existing""#))
+      XCTAssertTrue(laid.contains(##"corresp="#p1-2-z1""##))
+      XCTAssertTrue(laid.contains(##"sameAs="#p1-2-existing""##))
+      XCTAssertTrue(laid.contains(##"next="#p1-z1""##))
+      XCTAssertTrue(laid.contains(##"prev="#p1-2-z1""##))
+      XCTAssertTrue(laid.contains(##"target="#p1-2-existing""##))
     }
 
     // MARK: - F53 & F58: Service-first unique-label resolution & 1r / 1 recto parity
@@ -378,7 +378,7 @@
       let pageBlock = TEIFacsimile.block(for: page)
       XCTAssertEqual(pageBlock.components(separatedBy: #"xml:id="w""#).count - 1, 1)
       let laid = try XCTUnwrap(
-        TEIFacsimile.laying(page: xml, fragment: #"<p><w facs="#w">Word</w></p>"#, over: page, position: 1, in: xml))
+        TEIFacsimile.laying(page: xml, fragment: ##"<p><w facs="#w">Word</w></p>"##, over: page, position: 1, in: xml))
       XCTAssertEqual(laid.components(separatedBy: #"xml:id="p1-w""#).count - 1, 1)
     }
 

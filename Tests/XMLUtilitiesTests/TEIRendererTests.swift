@@ -1,5 +1,5 @@
 import XCTest
-import XMLUtilities
+@testable import XMLUtilities
 
 final class TEIRendererTests: XCTestCase {
   /// A divisional heading can start well below the work's normal top line.
@@ -118,19 +118,25 @@ final class TEIRendererTests: XCTestCase {
     for document in [excerpt, String(repeating: " ", count: 275_000) + excerpt] {
       let pages = TEIRenderer.pages(in: document)
       let first = try XCTUnwrap(pages.first)
-      XCTAssertEqual(TEIFacsimile.surface(of: first, in: document), labelOnly)
+      let secondPage = try XCTUnwrap(pages.dropFirst().first)
+      XCTAssertEqual(TEIFacsimile.surface(of: first, in: document), image)
+      XCTAssertEqual(TEIFacsimile.surface(of: secondPage, in: document), second)
       XCTAssertEqual(TEIFacsimile.surfaces(of: pages, in: document), [image, second])
       XCTAssertEqual(TEIRenderer.language(in: document), "eng")
       XCTAssertEqual(TEIRenderer.printedPage(of: document), "p. 8–p. 9")
       XCTAssertNil(TEIRenderer.declaredHeader(of: document))
 
       let revision = document.replacingOccurrences(of: "eng", with: "heb")
-        .replacingOccurrences(of: "recto", with: "front").replacingOccurrences(of: "p. 9", with: "p. X")
-      let revised = try XCTUnwrap(TEIRenderer.pages(in: revision, marksWords: true).first)
+        .replacingOccurrences(of: "verso", with: "back").replacingOccurrences(of: "p. 9", with: "p. X")
+      let revisedPages = TEIRenderer.pages(in: revision, marksWords: true)
+      let revisedFirst = try XCTUnwrap(revisedPages.first)
+      let revisedSecond = try XCTUnwrap(revisedPages.dropFirst().first)
       XCTAssertEqual(TEIRenderer.language(in: revision), "heb")
       XCTAssertEqual(TEIRenderer.printedPage(of: revision), "p. 8–p. X")
-      XCTAssertTrue(TEIFacsimile.surface(of: revised, in: revision).contains("front"))
-      XCTAssertEqual(TEIFacsimile.surface(of: first, in: document), labelOnly)
+      XCTAssertEqual(TEIFacsimile.surface(of: revisedFirst, in: revision), image)
+      XCTAssertTrue(TEIFacsimile.surface(of: revisedSecond, in: revision).contains("back"))
+      XCTAssertEqual(TEIFacsimile.surface(of: first, in: document), image)
+      XCTAssertEqual(TEIFacsimile.surface(of: secondPage, in: document), second)
     }
   }
 
