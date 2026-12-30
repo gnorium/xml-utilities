@@ -51,7 +51,9 @@
       public let words: [TEIWord]
       /// First word slot (index into `words`) for each non-empty `word.key`
       /// (`xml:id`, else first `@facs` zone ID).
+      /// Swift dictionary keys compare canonically. Use index(forID:) for XML identity.
       public let slotByID: [String: Int]
+      private let distinctSpellings: [[UInt8]: Int]
       /// Word slot for each `(line, word)` place on the page.
       public let slotByPlace: [TEIWordPlace: Int]
       /// Sorted sentence spans (`lowerBound` ascending, `upperBound` descending on ties).
@@ -83,6 +85,7 @@
         words.reserveCapacity(units.count)
         var slotByID: [String: Int] = [:]
         slotByID.reserveCapacity(units.count)
+        var distinctSpellings: [[UInt8]: Int] = [:]
         var slotByPlace: [TEIWordPlace: Int] = [:]
         slotByPlace.reserveCapacity(units.count)
         var unitRanges: [(range: Range<Int>, unitIndex: Int)] = []
@@ -99,8 +102,15 @@
             slotByPlace[place] = i
           }
           let key = word.key
-          if !key.isEmpty, slotByID[key] == nil {
-            slotByID[key] = i
+          if !key.isEmpty {
+            if let first = slotByID[key] {
+              if !XMLFormatter.bytesEqual(words[first].key, key) {
+                let bytes = Array(key.utf8)
+                if distinctSpellings[bytes] == nil { distinctSpellings[bytes] = i }
+              }
+            } else {
+              slotByID[key] = i
+            }
           }
           for part in unit.ranges where !part.isEmpty {
             unitRanges.append((part, i))
@@ -108,6 +118,7 @@
         }
         self.words = words
         self.slotByID = slotByID
+        self.distinctSpellings = distinctSpellings
         self.slotByPlace = slotByPlace
 
         unitRanges.sort {
@@ -197,10 +208,14 @@
       }
 
       /// O(1) lookup of word slot by `xml:id` (or first `@facs` zone fallback `TEIWord.key`).
-      public func index(forID id: String) -> Int? { slotByID[id] }
+      public func index(forID id: String) -> Int? {
+        guard let first = slotByID[id] else { return nil }
+        if XMLFormatter.bytesEqual(words[first].key, id) { return first }
+        return distinctSpellings[Array(id.utf8)]
+      }
 
       /// O(1) lookup of `TEIWord` by `xml:id` (or first `@facs` zone fallback `TEIWord.key`).
-      public func word(forID id: String) -> TEIWord? { slotByID[id].map { words[$0] } }
+      public func word(forID id: String) -> TEIWord? { index(forID: id).map { words[$0] } }
 
       /// O(1) lookup of word slot by `(line, word)` place.
       public func index(at place: TEIWordPlace) -> Int? { slotByPlace[place] }
@@ -467,7 +482,7 @@
     }
 
     private static let excluded: Set<String> = [
-      "teiHeader", "facsimile", "standOff", "supplied", "reg", "expan", "corr", "ex",
+      "teiHeader", "facsimile", "standOff", "tagsDecl", "rendition", "supplied", "reg", "expan", "corr", "ex",
       // What the encoder writes about the page, never on it: a figure's
       // description, a sound's or an event's. Never a word of an anchor.
       "figDesc", "desc",
@@ -493,7 +508,7 @@
     private static let mathSources: Set<String> = ["annotation", "annotation-xml"]
     /// Operators that print nothing (function application, invisible times,
     /// separator, plus): no word (gnorium-python `INVISIBLE`).
-    private static let invisible: Set<Unicode.Scalar> = ["\u{2061}", "\u{2062}", "\u{2063}", "\u{2064}"]
+    static let invisible: Set<Unicode.Scalar> = ["\u{2061}", "\u{2062}", "\u{2063}", "\u{2064}"]
 
     /// Whether a MathML `<semantics>` is a mark of a formula that could not
     /// be read: its `annotation-xml` holds TEI's `<gap>` (gnorium-python
@@ -516,7 +531,7 @@
     private(set) var words: [Word] = []
     /// A named part of a printed word is selectable without taking a
     /// separate word number. Its range counts the same scalars as the word.
-    private(set) var morphemes: [String: Range<Int>] = [:]
+    private(set) var morphemes: [[UInt8]: Range<Int>] = [:]
     /// Each `<formula>`'s span: its text is its symbols, one space between
     /// two (gnorium-python `Projection.formulas`).
     private(set) var formulas: [Range<Int>] = []
@@ -538,6 +553,8 @@
     /// and first child of an `<sp>`, once text has been read since the last
     /// start, so an `<lb/>` at a block's start is the same line.
     private(set) var breaks: [Int] = []
+    /// Structural edges that separate loose tokens without adding a projected scalar.
+    private var tokenBoundaries: Set<Int> = []
     /// Whether text has been read since the last line start.
     private var read = false
     /// The `xml:lang` of each element being visited that specifies one.
@@ -638,6 +655,10 @@
         return
       }
       if element.isSynthetic {
+        if element.isTEI && Self.excluded.contains(element.name) {
+          leaveOut(element, depth: depth)
+          return
+        }
         let langAttr = element.attributes["xml:lang"]
         if let langAttr { languages.append(langAttr) }
         defer { if langAttr != nil { languages.removeLast() } }
@@ -669,7 +690,10 @@
           }
         }
         if size > start {
-          if isFurn { furniture.append(start..<size) }
+          if isFurn {
+            furniture.append(start..<size)
+            tokenBoundaries.insert(size)
+          }
           if let noteID = pushedNoteID {
             noteSpans.append(NoteSpan(id: noteID, range: start..<size, depth: noteStack.count))
           }
@@ -711,6 +735,7 @@
       if (element.isTEI && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name)))
         || firstOfSpeech
       {
+        tokenBoundaries.insert(size)
         startLine()
       }
       let langAttr = element.attributes["xml:lang"]
@@ -738,9 +763,16 @@
       case "gap" where element.isTEI:
         append("\u{FFFC}")
         element.projectedSynthetic = start..<size
-      case "space" where element.isTEI && element.attribute("dim") != "vertical" && element.attribute("unit") != "lines":
-        append(" ")
-        element.projectedSynthetic = start..<size
+      case "space" where element.isTEI:
+        switch TEIRenderer.spaceMeasure(of: element) {
+        case .lines, .length(_, vertical: true):
+          tokenBoundaries.insert(size)
+        case .characters, .length(_, vertical: false):
+          append(" ")
+          element.projectedSynthetic = start..<size
+        }
+      case "cb" where element.isTEI:
+        if element.attribute("break") != "no" { tokenBoundaries.insert(size) }
       case "semantics" where inMath && Self.isMathGap(element):
         separate()
         start = size
@@ -752,17 +784,16 @@
         if element.name == "lb" { startLine() }
         if element.attribute("break") != "no" { append("\n") }
       case "choice" where element.isTEI:
-        let children = element.elements.filter(\.isTEI)
-        let chosen =
-          ["orig", "sic", "abbr"].lazy.compactMap { name in children.first { $0.name == name } }.first
-          ?? children.first
-        if let chosen {
+        if let chosen = element.choiceReading {
           visit(chosen, canStayOpen: staysOpen, depth: depth + 1)
         } else {
           for (index, node) in element.children.enumerated() {
-            if case .text(let text) = node {
+            switch node {
+            case .text(let text):
               element.projected[index] = .init(start: size, counted: true)
               append(text)
+            case .element(let child):
+              visit(child, canStayOpen: staysOpen, depth: depth + 1)
             }
           }
         }
@@ -797,6 +828,8 @@
       }
       if size > start, isFurn {
         furniture.append(start..<size)
+        tokenBoundaries.insert(start)
+        tokenBoundaries.insert(size)
       }
       if let noteID = pushedNoteID, size > start {
         noteSpans.append(NoteSpan(id: noteID, range: start..<size, depth: noteStack.count))
@@ -805,16 +838,17 @@
         formulas.append(start..<size)
       }
       if inMath, element.isMathML, Self.mathTokens.contains(element.name), size > start {
-        symbols += mathWords(
+        let printed = mathWords(
           element.name, in: start..<size, isFurniture: furnitureDepth > 0, noteID: noteStack.last)
+        element.projectedSymbols = printed.map(\.range)
+        symbols += printed
       }
       if element.isTEI && (element.name == "w" || element.name == "m"), size > start {
         let word = Word(
           range: start..<size, part: element.attribute("part"), element: element.name,
           lemma: element.attribute("lemma"), msd: element.attribute("msd"), language: languages.last ?? "",
           wordClass: element.attribute("class"),
-          zones: element.attribute("facs").split(whereSeparator: \.isWhitespace).filter { $0.hasPrefix("#") }
-            .map { String($0.dropFirst()) }, id: element.attribute("xml:id"),
+          zones: element.zonePointers, id: element.attribute("xml:id"),
           isFurniture: furnitureDepth > 0, noteID: noteStack.last)
         if element.name == "w" {
           // Descendants close immediately before their word. Take just
@@ -823,7 +857,8 @@
             words.removeLast()
             if !part.id.isEmpty {
               // An ambiguous ID must never resolve to an arbitrary occurrence.
-              morphemes[part.id] = morphemes[part.id] == nil ? part.range : 0..<0
+              let key = Array(part.id.utf8)
+              morphemes[key] = morphemes[key] == nil ? part.range : 0..<0
             }
           }
           while let mark = marks.last, word.range.contains(mark.range.lowerBound) {
@@ -839,8 +874,7 @@
           Word(
             range: start..<size, part: "", element: "pc", lemma: element.attribute("lemma"),
             msd: element.attribute("msd"), language: languages.last ?? "", wordClass: element.attribute("class"),
-            zones: element.attribute("facs").split(whereSeparator: \.isWhitespace).filter { $0.hasPrefix("#") }
-              .map { String($0.dropFirst()) }, id: element.attribute("xml:id"),
+            zones: element.zonePointers, id: element.attribute("xml:id"),
             isFurniture: furnitureDepth > 0, noteID: noteStack.last))
       }
       // A line-starting element (and a speech's first child) ends its line,
@@ -874,7 +908,10 @@
       if let start = begun { runs.append(start..<range.upperBound) }
       guard let firstRun = runs.first, let lastRun = runs.last else { return [] }
       if name == "mtext" {
-        return runs.map { Word(range: $0, part: "", element: name, isFurniture: isFurniture, noteID: noteID) }
+        return runs.compactMap { run in
+          guard !scalars[run].allSatisfy({ Self.invisible.contains($0) }) else { return nil }
+          return Word(range: run, part: "", element: name, isFurniture: isFurniture, noteID: noteID)
+        }
       }
       let printed = firstRun.lowerBound..<lastRun.upperBound
       if scalars[printed].allSatisfy({ Self.invisible.contains($0) }) { return [] }
@@ -953,6 +990,7 @@
         }
       }
       for index in range {
+        if tokenBoundaries.contains(index) { flush(index) }
         let scalar = scalars[index]
         if Self.isMarkScalar(scalar) {
           if start == nil {
@@ -972,12 +1010,12 @@
             mode = .number
           }
         } else if (scalar == "'" || scalar == "\u{2019}" || scalar == "\u{200C}" || scalar == "\u{200D}")
-          && mode == .letter && index + 1 < range.upperBound
+          && mode == .letter && index + 1 < range.upperBound && !tokenBoundaries.contains(index + 1)
           && (Self.isLetterScalar(scalars[index + 1]) || Self.isMarkScalar(scalars[index + 1]))
         {
           continue
         } else if (scalar == "." || scalar == "," || scalar == "\u{066B}" || scalar == "\u{066C}")
-          && mode == .number && index + 1 < range.upperBound
+          && mode == .number && index + 1 < range.upperBound && !tokenBoundaries.contains(index + 1)
           && Self.isNumberScalar(scalars[index + 1])
         {
           continue
@@ -1488,28 +1526,29 @@
       func member(_ place: TEIWordPlace) -> TEIProjection.Unit? {
         wordIndex.slotByPlace[place].map { wordIndex.units[$0] }
       }
-      var phrasesByID: [String: TEIPhrase]? = nil
+      var phrasesByID: [[UInt8]: TEIPhrase]? = nil
       func phrase(for id: String) -> TEIPhrase? {
         if phrasesByID == nil {
-          var map: [String: TEIPhrase] = [:]
-          for item in Self.phrases(of: page) where !item.id.isEmpty && map[item.id] == nil {
-            map[item.id] = item
+          var map: [[UInt8]: TEIPhrase] = [:]
+          for item in Self.phrases(of: page) where !item.id.isEmpty {
+            let key = Array(item.id.utf8)
+            if map[key] == nil { map[key] = item }
           }
           phrasesByID = map
         }
-        return phrasesByID?[id]
+        return phrasesByID?[Array(id.utf8)]
       }
       var spans: [(start: TEIWordPosition, end: TEIWordPosition)] = []
       spans.reserveCapacity(ids.count)
       for id in ids {
         guard !id.isEmpty else { return nil }
-        if let part = projection.morphemes[id] {
+        if let part = projection.morphemes[Array(id.utf8)] {
           guard !part.isEmpty, let word = wordIndex.unit(containing: part),
             word.element == "w"
           else { return nil }
           let at = position(word, part: id)
           spans.append((at, at))
-        } else if let slot = wordIndex.slotByID[id] {
+        } else if let slot = wordIndex.index(forID: id) {
           let at = position(wordIndex.units[slot])
           spans.append((at, at))
         } else if let phrase = phrase(for: id),
@@ -2075,7 +2114,7 @@
         let titleRanges: [Range<Int>]
         let continuationPages: [(pageOffset: Int, ranges: [Range<Int>])]
         if let id = start.morphemeID {
-          guard let part = projection.morphemes[id], !part.isEmpty, first.unit.element == "w",
+          guard let part = projection.morphemes[Array(id.utf8)], !part.isEmpty, first.unit.element == "w",
             first.unit.contains(part)
           else { return nil }
           titleRanges = [part]

@@ -1880,8 +1880,12 @@ public enum TEIRendition {
   public static func columnMargins(of rend: String) -> String {
     let setting = Setting(rend)
     let factor = setting.relativeFont.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 1
-    return inlineMargins.sorted().compactMap { property -> String? in
-      guard let raw = setting.value(property), valid(property: property, value: raw),
+    // Logical and physical sides can refer to the same edge in either direction.
+    // Keep cascade order when converting the container's margins to padding.
+    return setting.entries.compactMap { entry -> String? in
+      guard entry.key.hasPrefix("css:") else { return nil }
+      let property = String(entry.key.dropFirst(4))
+      guard inlineMargins.contains(property), let raw = setting.value(property), valid(property: property, value: raw),
         let length = Length(raw)
       else { return nil }
       let scaled = length.unit == "em" ? length.value * factor : length.value

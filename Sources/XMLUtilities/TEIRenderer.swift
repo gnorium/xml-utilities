@@ -44,15 +44,12 @@ public enum TEISearchNormalization {
     }
   }
 
-  /// Whether a BMP UTF-16 code unit counts as a search space (folded to ASCII `0x20`):
-  /// ASCII controls/space (`<= U+0020`), `U+00A0` (NBSP), `U+2000...U+200A`,
-  /// `U+202F` (narrow NBSP), and `U+3000` (ideographic space).
+  /// Unicode White_Space plus ASCII control units fold to a single space.
   public static func isSearchSpace(_ unit: UInt16) -> Bool {
-    unit <= 0x20
-      || unit == 0xA0
-      || (unit >= 0x2000 && unit <= 0x200A)
-      || unit == 0x202F
-      || unit == 0x3000
+    switch unit {
+    case 0...0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000: return true
+    default: return false
+    }
   }
 
   /// Returns the UTF-8 byte length of a search-space scalar starting at `index`
@@ -61,17 +58,15 @@ public enum TEISearchNormalization {
     guard index >= 0 && index < utf8.count else { return 0 }
     let b0 = utf8[index]
     if b0 <= 0x20 { return 1 }
-    if b0 == 0xC2, index + 1 < utf8.count, utf8[index + 1] == 0xA0 {
+    if b0 == 0xC2, index + 1 < utf8.count, utf8[index + 1] == 0x85 || utf8[index + 1] == 0xA0 {
       return 2
     }
-    if b0 == 0xE2, index + 2 < utf8.count, utf8[index + 1] == 0x80 {
-      let b2 = utf8[index + 2]
-      if (b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xAF {
-        return 3
+    if b0 >= 0xE1 && b0 <= 0xE3, index + 2 < utf8.count {
+      switch (b0, utf8[index + 1], utf8[index + 2]) {
+      case (0xE1, 0x9A, 0x80), (0xE2, 0x80, 0x80...0x8A), (0xE2, 0x80, 0xA8...0xA9),
+        (0xE2, 0x80, 0xAF), (0xE2, 0x81, 0x9F), (0xE3, 0x80, 0x80): return 3
+      default: break
       }
-    }
-    if b0 == 0xE3, index + 2 < utf8.count, utf8[index + 1] == 0x80, utf8[index + 2] == 0x80 {
-      return 3
     }
     return 0
   }
@@ -116,10 +111,13 @@ public enum TEISearchNormalization {
     case 0x038E: return 0x03CD
     case 0x038F: return 0x03CE
     case 0x0391...0x03A9 where unit != 0x03A2: return unit + 0x20
+    case 0x03C2: return 0x03C3  // final sigma
     case 0x03AA: return 0x03CA
     case 0x03AB: return 0x03CB
     case 0x0400...0x040F: return unit + 0x50
     case 0x0410...0x042F: return unit + 0x20
+    case 0x1E00...0x1E94 where (unit & 1) == 0: return unit + 1
+    case 0x1EA0...0x1EFE where (unit & 1) == 0: return unit + 1
     case 0x1F08...0x1F0F: return unit - 8
     case 0x1F18...0x1F1D: return unit - 8
     case 0x1F28...0x1F2F: return unit - 8
@@ -144,6 +142,7 @@ public enum TEISearchNormalization {
     case 0x1FBA: return 0x1F70
     case 0x1FBB: return 0x03AC
     case 0x1FBC: return 0x1FB3
+    case 0x1FBE: return 0x03B9
     case 0x1FC8: return 0x1F72
     case 0x1FC9: return 0x03AD
     case 0x1FCA: return 0x1F74
@@ -167,21 +166,133 @@ public enum TEISearchNormalization {
     }
   }
 
-  /// Canonical combining class for common Latin, Greek, and Cyrillic marks.
-  /// Returns `0` for starters and unrecognized code units.
+  /// Canonical classes for combining diacritics, Hebrew, Arabic and Indic scripts.
   private static func combiningClass(_ unit: UInt16) -> UInt8 {
     switch unit {
-    case 0x0327, 0x0328: return 202
-    case 0x0323: return 220
-    case 0x0300...0x0304, 0x0306...0x030C, 0x0313, 0x0314, 0x0340...0x0344: return 230
+    case 0x0334...0x0338: return 1
+    case 0x0321...0x0322, 0x0327...0x0328: return 202
+    case 0x031B: return 216
+    case 0x0316...0x0319, 0x031C...0x0320, 0x0323...0x0326, 0x0329...0x0333, 0x0339...0x033C,
+      0x0347...0x0349, 0x034D...0x034E, 0x0353...0x0356, 0x0359...0x035A: return 220
+    case 0x0300...0x0314, 0x033D...0x0344, 0x0346, 0x034A...0x034C, 0x0350...0x0352, 0x0357, 0x035B,
+      0x0363...0x036F: return 230
+    case 0x0315, 0x031A, 0x0358: return 232
+    case 0x035C, 0x035F, 0x0362: return 233
+    case 0x035D...0x035E, 0x0360...0x0361: return 234
     case 0x0345: return 240
+    // Hebrew and Arabic
+    case 0x05B0: return 10
+    case 0x05B1: return 11
+    case 0x05B2: return 12
+    case 0x05B3: return 13
+    case 0x05B4: return 14
+    case 0x05B5: return 15
+    case 0x05B6: return 16
+    case 0x05B7: return 17
+    case 0x05B8, 0x05C7: return 18
+    case 0x05B9...0x05BA: return 19
+    case 0x05BB: return 20
+    case 0x05BC: return 21
+    case 0x05BD: return 22
+    case 0x05BF: return 23
+    case 0x05C1: return 24
+    case 0x05C2: return 25
+    case 0x064B: return 27
+    case 0x064C: return 28
+    case 0x064D: return 29
+    case 0x0618, 0x064E: return 30
+    case 0x0619, 0x064F: return 31
+    case 0x061A, 0x0650: return 32
+    case 0x0651: return 33
+    case 0x0652: return 34
+    case 0x0670: return 35
+    case 0x0591, 0x0596, 0x059B, 0x05A2...0x05A7, 0x05AA, 0x05C5, 0x0655...0x0656, 0x065C, 0x065F,
+      0x06E3, 0x06EA, 0x06ED: return 220
+    case 0x059A, 0x05AD: return 222
+    case 0x05AE: return 228
+    case 0x0592...0x0595, 0x0597...0x0599, 0x059C...0x05A1, 0x05A8...0x05A9, 0x05AB...0x05AC, 0x05AF,
+      0x05C4, 0x0610...0x0617, 0x0653...0x0654, 0x0657...0x065B, 0x065D...0x065E, 0x06D6...0x06DC,
+      0x06DF...0x06E2, 0x06E4, 0x06E7...0x06E8, 0x06EB...0x06EC: return 230
+    // Indic nukta, virama, length and tone marks
+    case 0x093C, 0x09BC, 0x0A3C, 0x0ABC, 0x0B3C, 0x0C3C, 0x0CBC: return 7
+    case 0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD, 0x0D3B...0x0D3C, 0x0D4D,
+      0x0DCA: return 9
+    case 0x0C55: return 84
+    case 0x0C56: return 91
+    case 0x0952: return 220
+    case 0x0951, 0x0953...0x0954, 0x09FE: return 230
     default: return 0
     }
   }
 
-  /// Expands Greek canonical combining singletons/equivalences before NFC composition.
-  private static func appendExpandedMark(_ mark: UInt16, to out: inout [UInt16]) {
-    switch mark {
+  /// Canonical Indic pairs include two spacing vowel signs (both class zero),
+  /// which must be combined before the nonzero combining-class pass.
+  private static func composeIndicPair(_ base: UInt16, _ mark: UInt16) -> UInt16? {
+    switch (base, mark) {
+    case (0x0928, 0x093C): return 0x0929
+    case (0x0930, 0x093C): return 0x0931
+    case (0x0933, 0x093C): return 0x0934
+    case (0x09C7, 0x09BE): return 0x09CB
+    case (0x09C7, 0x09D7): return 0x09CC
+    case (0x0B47, 0x0B56): return 0x0B48
+    case (0x0B47, 0x0B3E): return 0x0B4B
+    case (0x0B47, 0x0B57): return 0x0B4C
+    case (0x0B92, 0x0BD7): return 0x0B94
+    case (0x0BC6, 0x0BBE): return 0x0BCA
+    case (0x0BC7, 0x0BBE): return 0x0BCB
+    case (0x0BC6, 0x0BD7): return 0x0BCC
+    case (0x0C46, 0x0C56): return 0x0C48
+    case (0x0CBF, 0x0CD5): return 0x0CC0
+    case (0x0CC6, 0x0CD5): return 0x0CC7
+    case (0x0CC6, 0x0CD6): return 0x0CC8
+    case (0x0CC6, 0x0CC2): return 0x0CCA
+    case (0x0CCA, 0x0CD5): return 0x0CCB
+    case (0x0D46, 0x0D3E): return 0x0D4A
+    case (0x0D47, 0x0D3E): return 0x0D4B
+    case (0x0D46, 0x0D57): return 0x0D4C
+    case (0x0DD9, 0x0DCA): return 0x0DDA
+    case (0x0DD9, 0x0DCF): return 0x0DDC
+    case (0x0DDC, 0x0DCA): return 0x0DDD
+    case (0x0DD9, 0x0DDF): return 0x0DDE
+    default: return nil
+    }
+  }
+
+  private static func appendFoldedUnit(_ unit: UInt16, to out: inout [UInt16]) {
+    if unit >= 0x0900 && unit < 0x0E00, combiningClass(unit) == 0, let last = out.last,
+      let composed = composeIndicPair(last, unit)
+    {
+      out[out.count - 1] = composed
+      return
+    }
+    switch unit {
+    // Nukta letters excluded from NFC composition have decomposed search keys.
+    case 0x0958: out.append(0x0915); out.append(0x093C)
+    case 0x0959: out.append(0x0916); out.append(0x093C)
+    case 0x095A: out.append(0x0917); out.append(0x093C)
+    case 0x095B: out.append(0x091C); out.append(0x093C)
+    case 0x095C: out.append(0x0921); out.append(0x093C)
+    case 0x095D: out.append(0x0922); out.append(0x093C)
+    case 0x095E: out.append(0x092B); out.append(0x093C)
+    case 0x095F: out.append(0x092F); out.append(0x093C)
+    case 0x09DC: out.append(0x09A1); out.append(0x09BC)
+    case 0x09DD: out.append(0x09A2); out.append(0x09BC)
+    case 0x09DF: out.append(0x09AF); out.append(0x09BC)
+    case 0x0A33: out.append(0x0A32); out.append(0x0A3C)
+    case 0x0A36: out.append(0x0A38); out.append(0x0A3C)
+    case 0x0A59: out.append(0x0A16); out.append(0x0A3C)
+    case 0x0A5A: out.append(0x0A17); out.append(0x0A3C)
+    case 0x0A5B: out.append(0x0A1C); out.append(0x0A3C)
+    case 0x0A5E: out.append(0x0A2B); out.append(0x0A3C)
+    case 0x0B5C: out.append(0x0B21); out.append(0x0B3C)
+    case 0x0B5D: out.append(0x0B22); out.append(0x0B3C)
+    // Expose the subscript so a following breathing or tone sorts before it.
+    case 0x1F80...0x1F87: out.append(unit - 0x80); out.append(0x0345)
+    case 0x1F90...0x1F97: out.append(unit - 0x70); out.append(0x0345)
+    case 0x1FA0...0x1FA7: out.append(unit - 0x40); out.append(0x0345)
+    case 0x1FB3: out.append(0x03B1); out.append(0x0345)
+    case 0x1FC3: out.append(0x03B7); out.append(0x0345)
+    case 0x1FF3: out.append(0x03C9); out.append(0x0345)
     case 0x0340: out.append(0x0300)
     case 0x0341: out.append(0x0301)
     case 0x0343: out.append(0x0313)
@@ -189,13 +300,14 @@ public enum TEISearchNormalization {
       out.append(0x0308)
       out.append(0x0301)
     default:
-      out.append(mark)
+      out.append(unit)
     }
   }
 
   /// Pure WASI-safe NFC canonical composition for common folded lowercase
-  /// Latin, Greek (monotonic, dialytika, polytonic), and Cyrillic starter + mark pairs.
+  /// Latin, Greek, Cyrillic, Indic and Arabic starter + mark pairs.
   private static func composeFoldedPair(_ base: UInt16, _ mark: UInt16) -> UInt16? {
+    if base >= 0x0900 && base < 0x0E00 { return composeIndicPair(base, mark) }
     switch base {
     // Latin vowels & consonants
     case 0x0061:  // a
@@ -268,6 +380,8 @@ public enum TEISearchNormalization {
       }
     case 0x006A:  // j
       return mark == 0x0302 ? 0x0135 : nil
+    case 0x1E37: return mark == 0x0304 ? 0x1E39 : nil
+    case 0x1E5B: return mark == 0x0304 ? 0x1E5D : nil
     case 0x006B:  // k
       return mark == 0x0327 ? 0x0137 : nil
     case 0x006C:  // l
@@ -279,11 +393,13 @@ public enum TEISearchNormalization {
       default: return nil
       }
     case 0x006D:  // m
+      if mark == 0x0307 { return 0x1E41 }
       return mark == 0x0323 ? 0x1E43 : nil
     case 0x006E:  // n
       switch mark {
       case 0x0301: return 0x0144
       case 0x0303: return 0x00F1
+      case 0x0307: return 0x1E45
       case 0x030C: return 0x0148
       case 0x0323: return 0x1E47
       case 0x0327: return 0x0146
@@ -516,6 +632,19 @@ public enum TEISearchNormalization {
       case 0x0342: return 0x1F57
       default: return nil
       }
+    // Arabic alef, waw and yeh with madda or hamza.
+    case 0x0627:
+      switch mark {
+      case 0x0653: return 0x0622
+      case 0x0654: return 0x0623
+      case 0x0655: return 0x0625
+      default: return nil
+      }
+    case 0x0648: return mark == 0x0654 ? 0x0624 : nil
+    case 0x064A: return mark == 0x0654 ? 0x0626 : nil
+    case 0x06D5: return mark == 0x0654 ? 0x06C0 : nil
+    case 0x06C1: return mark == 0x0654 ? 0x06C2 : nil
+    case 0x06D2: return mark == 0x0654 ? 0x06D3 : nil
     // Cyrillic
     case 0x0433: return mark == 0x0301 ? 0x0453 : nil  // г -> ѓ
     case 0x0435:  // е
@@ -545,13 +674,8 @@ public enum TEISearchNormalization {
     let count = out.count
     while i < count {
       let starter = out[i]
-      if combiningClass(starter) != 0 {
-        out[write] = starter
-        write += 1
-        i += 1
-        continue
-      }
-      var markStart = i + 1
+      let hasStarter = combiningClass(starter) == 0
+      let markStart = hasStarter ? i + 1 : i
       var markEnd = markStart
       while markEnd < count && combiningClass(out[markEnd]) != 0 {
         markEnd += 1
@@ -562,36 +686,26 @@ public enum TEISearchNormalization {
         i += 1
         continue
       }
-      // Stable insertion sort of contiguous combining marks by CCC.
-      var marks: [UInt16] = []
-      marks.reserveCapacity(markEnd - markStart)
-      while markStart < markEnd {
-        let m = out[markStart]
-        let mc = combiningClass(m)
-        var pos = marks.count
-        while pos > 0 && combiningClass(marks[pos - 1]) > mc {
-          pos -= 1
-        }
-        marks.insert(m, at: pos)
-        markStart += 1
+      // Stable order also applies to marks at the start of a fragment.
+      if markEnd - markStart > 1 {
+        out[markStart..<markEnd].sort { combiningClass($0) < combiningClass($1) }
       }
-      var currentStarter = starter
+      let starterIndex = write
+      if hasStarter {
+        out[write] = starter
+        write += 1
+      }
       var lastCCC: UInt8 = 0
-      var keptMarks: [UInt16] = []
-      for mark in marks {
+      for index in markStart..<markEnd {
+        let mark = out[index]
         let mc = combiningClass(mark)
-        if lastCCC < mc, let composed = composeFoldedPair(currentStarter, mark) {
-          currentStarter = composed
+        if hasStarter, lastCCC < mc, let composed = composeFoldedPair(out[starterIndex], mark) {
+          out[starterIndex] = composed
         } else {
-          keptMarks.append(mark)
+          out[write] = mark
+          write += 1
           lastCCC = mc
         }
-      }
-      out[write] = currentStarter
-      write += 1
-      for mark in keptMarks {
-        out[write] = mark
-        write += 1
       }
       i = markEnd
     }
@@ -630,7 +744,7 @@ public enum TEISearchNormalization {
         }
       } else {
         let folded = fold(unit)
-        appendExpandedMark(folded, to: &out)
+        appendFoldedUnit(folded, to: &out)
       }
       index += 1
     }
@@ -647,6 +761,11 @@ public enum TEISearchNormalization {
     let needleCount = needleFolded.count
     let hayCount = haystack.count
     guard needleCount > 0, needleCount <= hayCount else { return 0 }
+    func splitsSurrogatePair(at index: Int) -> Bool {
+      index > 0 && index < hayCount
+        && haystack[index - 1] >= 0xD800 && haystack[index - 1] <= 0xDBFF
+        && haystack[index] >= 0xDC00 && haystack[index] <= 0xDFFF
+    }
     let limit = hayCount - needleCount
     let first = needleFolded[0]
     var count = 0
@@ -662,7 +781,8 @@ public enum TEISearchNormalization {
           }
           j += 1
         }
-        if matched {
+        // A truncated query must never match half of a supplementary scalar.
+        if matched, !splitsSurrogatePair(at: i), !splitsSurrogatePair(at: i + needleCount) {
           count += 1
           i += needleCount
           continue
@@ -866,7 +986,7 @@ public enum TEIRenderer {
     public var lines: [TEILine] { reading.lines }
     /// The roster, reader, and progress indicator all ask this of the
     /// same immutable page. Keep the result for the lifetime of that page.
-    public var hasMarkup: Bool { reading.hasMarkup(markup) }
+    public var hasMarkup: Bool { reading.hasMarkup(markup, ancestors: ancestors) }
 
     /// Faults depend on this exact page's label and zone IDs, as well as
     /// its markup. A different page always has a separate Reading.
@@ -1455,11 +1575,11 @@ public enum TEIRenderer {
 
       init(_ read: @escaping @Sendable () -> [TEILine]) { self.read = read }
 
-      func hasMarkup(_ markup: String) -> Bool {
+      func hasMarkup(_ markup: String, ancestors: [TEIMarkup.Ancestor]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if let marked { return marked }
-        let value = TEIRenderer.hasMarkup(markup)
+        let value = TEIRenderer.hasMarkup(markup, ancestors: ancestors)
         marked = value
         return value
       }
@@ -1958,12 +2078,12 @@ public enum TEIRenderer {
         var pages: [String] = []
         for fullRange in TEIMarkup.elementFullRanges(named: "biblScope", in: teiXml, teiOnly: true) {
           guard let openClose = TEIMarkup.tagCloseIndex(in: teiXml, from: fullRange.lowerBound) else { continue }
-          let openEnd = teiXml.index(after: openClose)
+          let openEnd = teiXml.utf8.index(after: openClose)
           let openTag = teiXml[fullRange.lowerBound..<openEnd]
           guard !openTag.hasSuffix("/>"),
             TEIMarkup.attributes(in: openTag)["unit"] == "page"
           else { continue }
-          guard let closeStart = teiXml[openEnd..<fullRange.upperBound].lastIndex(of: "<") else { continue }
+          guard let closeStart = teiXml.utf8[openEnd..<fullRange.upperBound].lastIndex(of: 0x3C) else { continue }
           let inner = String(teiXml[openEnd..<closeStart])
           let decoded = TEIMarkup.document(inner).textContent.trimmingCharacters(in: .whitespacesAndNewlines)
           if !decoded.isEmpty {
@@ -2200,12 +2320,12 @@ public enum TEIRenderer {
           ?? measured.boxIDsByLabel[item.span.rawLabel]
         if let surfaceIDs {
           var ids = surfaceIDs
-          ids.formUnion(TEIFacsimile.references(in: item.markup))
+          ids.formUnion(TEIFacsimile.references(in: item.markup[...], ancestors: item.span.ancestors))
           ownZoneIDs = ids
         } else if prepared.count == 1 && measured.boxIDsByService.isEmpty && measured.boxIDsByLabel.isEmpty {
           ownZoneIDs = nil
         } else {
-          ownZoneIDs = Set(TEIFacsimile.references(in: item.markup))
+          ownZoneIDs = Set(TEIFacsimile.references(in: item.markup[...], ancestors: item.span.ancestors))
         }
         let resolvedBlock = byService[id] ?? byLabel[item.span.label] ?? byLabel[item.span.rawLabel]
         let inheritedSpace = Self.inheritedSpaceValue(in: item.span.ancestors)
@@ -2294,6 +2414,7 @@ public enum TEIRenderer {
       public let range: Range<String.Index>
       /// Raw page slice range extending to the next `<pb>` or enclosing end boundary.
       let rawRange: Range<String.Index>
+      let ancestors: [TEIMarkup.Ancestor]
       /// Balanced opening ancestor tags inside `<text>` immediately before `tag`.
       let openPrefixBeforeTag: String
       /// Balanced opening ancestor tags inside `<text>` immediately after `tag`.
@@ -2369,6 +2490,7 @@ public enum TEIRenderer {
         let label: String
         let facsimileURL: String
         let serviceID: String
+        let ancestors: [TEIMarkup.Ancestor]
         let openPrefixBeforeTag: String
         let openPrefix: String
         var rawEnd: String.Index?
@@ -2631,6 +2753,7 @@ public enum TEIRenderer {
                   label: expandedLeafLabel(rawLabel),
                   facsimileURL: facs,
                   serviceID: serviceID(ofFacsimile: facs),
+                  ancestors: ns.ancestors,
                   openPrefixBeforeTag: beforePrefix,
                   openPrefix: beforePrefix))
               lastBreakFrameCount = ns.frames.count
@@ -2711,6 +2834,7 @@ public enum TEIRenderer {
             serviceID: item.serviceID,
             range: bodyRange,
             rawRange: start..<rawEnd,
+            ancestors: item.ancestors,
             openPrefixBeforeTag: item.openPrefixBeforeTag,
             openPrefix: item.openPrefix,
             closeSuffix: item.closeSuffix))
@@ -2748,7 +2872,7 @@ public enum TEIRenderer {
           matchedDirect = true
         }
         if !index.surfaceByID.isEmpty {
-          for ref in TEIFacsimile.references(in: xml[page.tag]) {
+          for ref in TEIFacsimile.references(in: xml[page.tag], ancestors: page.ancestors) {
             if let byID = index.surfaceByID[ref] {
               selectedByLower[byID.lowerBound] = byID
               matchedDirect = true
@@ -2763,7 +2887,7 @@ public enum TEIRenderer {
           }
         }
         if !index.surfaceByID.isEmpty {
-          for ref in TEIFacsimile.references(in: xml[page.rawRange]) {
+          for ref in TEIFacsimile.references(in: xml[page.rawRange], ancestors: page.ancestors) {
             if let byID = index.surfaceByID[ref] {
               selectedByLower[byID.lowerBound] = byID
             }
@@ -2823,7 +2947,7 @@ public enum TEIRenderer {
       guard !deduplicated.isEmpty else { return xml }
       let ordered = deduplicated.sorted { $0.key < $1.key }
       let formattedEdits: [(pageIndex: Int, formatted: String)] = ordered.map {
-        ($0.key, XMLFormatter.formatted($0.value))
+        ($0.key, XMLFormatter.formatted($0.value, ancestors: index.ranges[$0.key].ancestors))
       }
       var delta = 0
       for item in formattedEdits {
@@ -3066,6 +3190,7 @@ public enum TEIRenderer {
         if let language = ancestor.language { entry += "|lang=\(language)" }
         if let space = ancestor.space { entry += "|space=\(space)" }
         if let type = ancestor.type { entry += "|type=\(type)" }
+        if let place = ancestor.place { entry += "|place=\(place)" }
         return entry
       }
     }
@@ -3289,10 +3414,10 @@ public enum TEIRenderer {
     /// page break. Stored formatted (`XMLFormatter.formatted`, user
     /// 2026-11-05). Nil when there is no such page.
     public static func replacingPage(_ index: Int, with markup: String, in xml: String) -> String? {
-      let ranges = pageRanges(in: xml)
-      guard ranges.indices.contains(index) else { return nil }
-      let range = ranges[index]
-      let markup = XMLFormatter.formatted(markup)
+      let spans = pageSpans(in: xml)
+      guard spans.indices.contains(index) else { return nil }
+      let range = spans[index].range
+      let markup = XMLFormatter.formatted(markup, ancestors: spans[index].ancestors)
       var out = xml
       if let trimmed = trimmedXMLRange(range, in: xml) {
         out.replaceSubrange(trimmed, with: markup)
@@ -3308,19 +3433,25 @@ public enum TEIRenderer {
     /// `facs`, which the explication prompt has every side open with—and the
     /// markup after it; no tag where it opens with none.
     public static func openingSideBreak(of markup: String) -> (tag: String?, rest: String) {
+      openingSideBreak(of: markup, ancestors: [])
+    }
+
+    private static func openingSideBreak(
+      of markup: String, ancestors: [TEIMarkup.Ancestor]
+    ) -> (tag: String?, rest: String) {
       let trimmed = trimmingXMLWhitespace(markup)
       guard trimmed.utf8.first == 0x3C, !utf8HasPrefix(trimmed[...], Array("</".utf8)),
         !utf8HasPrefix(trimmed[...], Array("<!".utf8)), !utf8HasPrefix(trimmed[...], piOpenBytes)
       else { return (nil, trimmed) }
       guard let close = TEIMarkup.tagCloseIndex(in: trimmed, from: trimmed.startIndex) else { return (nil, trimmed) }
-      let openEnd = trimmed.index(after: close)
+      let openEnd = trimmed.utf8.index(after: close)
       let openSlice = trimmed[trimmed.startIndex..<openEnd]
       guard let info = TEIMarkup.tagInfo(of: openSlice), !info.isClosing, info.name == "pb" else {
         return (nil, trimmed)
       }
       let attrs = TEIMarkup.attributes(in: openSlice)
       let bindings = TEIMarkup.NamespaceStack.namespaceBindings(in: attrs)
-      guard TEIMarkup.NamespaceStack().isTEI(prefix: info.prefix, ownBindings: bindings) else {
+      guard TEIMarkup.NamespaceStack(ancestors: ancestors).isTEI(prefix: info.prefix, ownBindings: bindings) else {
         return (nil, trimmed)
       }
       guard (attrs["facs"] ?? "").isEmpty else { return (nil, trimmed) }
@@ -3334,7 +3465,7 @@ public enum TEIRenderer {
         if afterWS < utf8.endIndex && utf8[afterWS] == 0x3C,
           let closeEnd = TEIMarkup.tagCloseIndex(in: trimmed, from: afterWS)
         {
-          let afterClose = trimmed.index(after: closeEnd)
+          let afterClose = trimmed.utf8.index(after: closeEnd)
           let closeSlice = trimmed[afterWS..<afterClose]
           if let closeInfo = TEIMarkup.tagInfo(of: closeSlice),
             closeInfo.isClosing, closeInfo.rawName == info.rawName
@@ -3378,14 +3509,14 @@ public enum TEIRenderer {
         out += xml[cursor..<span.tag.lowerBound]
         // The side's own break, where the markup opens with one, is the
         // image's break, carrying its `facs`.
-        let (side, rest) = openingSideBreak(of: markup)
+        let (side, rest) = openingSideBreak(of: markup, ancestors: span.ancestors)
         if var folded = side {
           let frame = String(xml[span.tag])
           if let valueRange = TEIMarkup.attributeValueRanges(named: "facs", in: frame).last {
-            let quote = frame[frame.index(before: valueRange.lowerBound)]
+            let quote = Unicode.Scalar(frame.utf8[frame.utf8.index(before: valueRange.lowerBound)])
             let facsAttr = " facs=\(quote)\(frame[valueRange])\(quote)"
             if let openClose = TEIMarkup.tagCloseIndex(in: folded, from: folded.startIndex) {
-              let openEnd = folded.index(after: openClose)
+              let openEnd = folded.utf8.index(after: openClose)
               var updatedOpen = TEIMarkup.strippingAttribute(
                 "facs", from: String(folded[folded.startIndex..<openEnd]))
               let restPart = String(folded[openEnd...])
@@ -3410,7 +3541,7 @@ public enum TEIRenderer {
         }
         // Stored formatted (`XMLFormatter.formatted`): every page a writer
         // lays in reads the same in Raw, the Diff and the Revise editor.
-        let content = XMLFormatter.formatted(side == nil ? markup : rest)
+        let content = XMLFormatter.formatted(side == nil ? markup : rest, ancestors: span.ancestors)
         out += xml[span.tag.upperBound..<range.lowerBound]
         // Its content between the white space at its edges replaced, or, on
         // a page with none, set on the line after its page break
@@ -3443,13 +3574,13 @@ public enum TEIRenderer {
       if let since, since.utf8.elementsEqual(xml.utf8) { return xml }
       let spans = pageSpans(in: xml)
       guard !spans.isEmpty else {
-        guard let body = TEIMarkup.elementContentRange(named: "body", in: xml, teiOnly: true),
+        guard let body = TEIMarkup.elementContentWithContext(named: "body", in: xml, teiOnly: true),
           !body.isSelfClosing, body.range.lowerBound <= body.range.upperBound
         else { return xml }
-        return formatting(xml, in: [body.range])
+        return formatting(xml, in: [(body.range, body.namespaces.ancestors)])
       }
       guard let since else {
-        return formatting(xml, in: spans.map(\.range))
+        return formatting(xml, in: spans.map { ($0.range, $0.ancestors) })
       }
       struct ServiceOccurrence: Hashable {
         let service: String
@@ -3465,27 +3596,29 @@ public enum TEIRenderer {
           trimmingXMLWhitespace(since[span.range]).utf8)
       }
       var currentCounts: [String: Int] = [:]
-      let changed = spans.compactMap { span -> Range<String.Index>? in
+      let changed = spans.compactMap { span -> (Range<String.Index>, [TEIMarkup.Ancestor])? in
         let service = serviceID(ofFacsimile: span.facsimileURL)
         let occurrence = currentCounts[service, default: 0]
         currentCounts[service] = occurrence + 1
         let now = Array(trimmingXMLWhitespace(xml[span.range]).utf8)
-        return standing[ServiceOccurrence(service: service, occurrence: occurrence)] == now ? nil : span.range
+        return standing[ServiceOccurrence(service: service, occurrence: occurrence)] == now ? nil : (span.range, span.ancestors)
       }
       return formatting(xml, in: changed)
     }
 
     /// `xml` with the content of each range (ascending, disjoint) between
     /// the white space at its edges formatted (`XMLFormatter.formatted`).
-    private static func formatting(_ xml: String, in ranges: [Range<String.Index>]) -> String {
+    private static func formatting(
+      _ xml: String, in ranges: [(Range<String.Index>, [TEIMarkup.Ancestor])]
+    ) -> String {
       var out = ""
       var cursor = xml.startIndex
-      for range in ranges {
+      for (range, ancestors) in ranges {
         guard cursor <= range.lowerBound,
           let trimmed = trimmedXMLRange(range, in: xml)
         else { continue }
         out += xml[cursor..<trimmed.lowerBound]
-        out += XMLFormatter.formatted(String(xml[trimmed]))
+        out += XMLFormatter.formatted(String(xml[trimmed]), ancestors: ancestors)
         cursor = trimmed.upperBound
       }
       out += xml[cursor...]
@@ -3556,19 +3689,25 @@ public enum TEIRenderer {
     /// or column break alone, nor the containers a page laid in blank is
     /// wrapped in (user, 2026-10-09). A page with none is unexplicated.
     public static func hasMarkup(_ markup: String) -> Bool {
-      var ns = TEIMarkup.NamespaceStack()
+      hasMarkup(markup, ancestors: [])
+    }
+
+    static func hasMarkup(_ markup: String, ancestors: [TEIMarkup.Ancestor]) -> Bool {
+      var ns = TEIMarkup.NamespaceStack(ancestors: ancestors)
       for range in TEIMarkup.tokenRanges(in: markup, includeText: true) {
         let token = markup[range]
         if utf8HasPrefix(token, commentOpenBytes) || utf8HasPrefix(token, piOpenBytes) { continue }
-        if utf8HasPrefix(token, cdataOpenBytes) && utf8HasSuffix(token, cdataCloseBytes) {
+        if utf8HasPrefix(token, cdataOpenBytes) {
           let utf8 = token.utf8
           let start = utf8.index(utf8.startIndex, offsetBy: cdataOpenBytes.count)
-          let stop = utf8.index(utf8.endIndex, offsetBy: -cdataCloseBytes.count)
+          let stop = utf8HasSuffix(token, cdataCloseBytes)
+            ? utf8.index(utf8.endIndex, offsetBy: -cdataCloseBytes.count) : utf8.endIndex
           if utf8[start..<stop].contains(where: { !isXMLWhitespaceByte($0) }) { return true }
           continue
         }
         if token.utf8.first == 0x3C && token.utf8.last == 0x3E {
-          guard let info = TEIMarkup.tagInfo(of: token) else { continue }
+          if utf8HasPrefix(token, [0x3C, 0x21]) { continue }
+          guard let info = TEIMarkup.tagInfo(of: token) else { return true }
           if info.isClosing {
             ns.pop(rawName: info.rawName, localName: info.name)
             continue
@@ -3589,7 +3728,9 @@ public enum TEIRenderer {
           }
           continue
         }
-        if !isXMLWhitespaceOnly(token) { return true }
+        if token.utf8.contains(0x26) {
+          if !isXMLWhitespaceOnly(XMLFormatter.decodingEntities(String(token))) { return true }
+        } else if !isXMLWhitespaceOnly(token) { return true }
       }
       return false
     }
@@ -3807,16 +3948,22 @@ public enum TEIRenderer {
       page.structure.elementZones.value { readElementZones(of: page) }
     }
 
+    private static func zonePointers(of element: TEIMarkup.Element) -> [String] {
+      let own = element.zonePointers
+      guard own.isEmpty, element.isTEI, element.name == "figure" else { return own }
+      return elements(of: element).flatMap { child -> [String] in
+        guard child.element.isTEI, child.element.name == "graphic" || child.element.name == "zone" else {
+          return []
+        }
+        return child.element.zonePointers
+      }
+    }
+
     private static func readElementZones(of page: TEIPage) -> [TEIElementZone] {
       let root = page.parsedRoot()
       guard !root.exceededNestingLimit else { return [] }
       let all = elements(of: root)
       guard all.contains(where: { isElementZoneCandidate($0.element) }) else { return [] }
-      func pointers(in facs: String) -> [String] {
-        facs.split(whereSeparator: \.isWhitespace).compactMap {
-          $0.hasPrefix("#") && $0.count > 1 ? String($0.dropFirst()) : nil
-        }
-      }
       var precedingLB: [ObjectIdentifier: TEIMarkup.Element] = [:]
       if all.contains(where: { isCopyEvidence($0.element) }) {
         var pending: [(element: TEIMarkup.Element, depth: Int)] = [(root, 0)]
@@ -3853,29 +4000,17 @@ public enum TEIRenderer {
         guard isElementZoneCandidate(element) else { return nil }
         let ids: [String]
         if isCopyEvidence(element) {
-          let own = pointers(in: element.attribute("facs"))
+          let own = element.zonePointers
           // Without its own, its descendants' (`elements(of:)` holds them
           // alone, never the element itself), else the line it begins on.
           let descendants =
-            own.isEmpty ? elements(of: element).flatMap { pointers(in: $0.element.attribute("facs")) } : []
+            own.isEmpty ? elements(of: element).flatMap { $0.element.zonePointers } : []
           ids = !own.isEmpty
             ? own
             : !descendants.isEmpty
-              ? descendants : precedingLB[ObjectIdentifier(element)].map { pointers(in: $0.attribute("facs")) } ?? []
-        } else if element.name == "figure" {
-          let own = pointers(in: element.attribute("facs"))
-          if !own.isEmpty {
-            ids = own
-          } else {
-            ids = elements(of: element).flatMap { child -> [String] in
-              guard child.element.isTEI, child.element.name == "graphic" || child.element.name == "zone" else {
-                return []
-              }
-              return pointers(in: child.element.attribute("facs"))
-            }
-          }
+              ? descendants : precedingLB[ObjectIdentifier(element)].map { $0.zonePointers } ?? []
         } else {
-          ids = pointers(in: element.attribute("facs"))
+          ids = zonePointers(of: element)
         }
         var seen: Set<String> = []
         var polygons: [[Double]] = []
@@ -4245,9 +4380,10 @@ public enum TEIRenderer {
       guard !owner.exceededNestingLimit, nestingDepth <= maxNestingDepth else { return [] }
       /// The zone an element names by `facs="#…"`.
       func zone(of element: TEIMarkup.Element) -> TEIZone? {
-        let facs = element.attribute("facs")
-        guard facs.hasPrefix("#") else { return nil }
-        return zones[String(facs.dropFirst())]
+        // A rendered crop represents one zone. Keep disjoint polygons separate.
+        let ids = zonePointers(of: element)
+        guard let id = ids.first, ids.dropFirst().allSatisfy({ $0 == id }) else { return nil }
+        return zones[id]
       }
       // Whether its lines are measured: a line break in it names its zone
       // on the scan (`<lb facs="#z-…"/>`), and each line is set where the
@@ -4558,7 +4694,7 @@ public enum TEIRenderer {
                 if child.name == "seg" && !child.attribute("facs").isEmpty { continue }
                 if child.name == "gap" || child.name == "figDesc" || child.name == "desc"
                   || child.name == "facsimile" || child.name == "teiHeader" || child.name == "tagsDecl"
-                  || child.name == "rendition"
+                  || child.name == "rendition" || child.name == "standOff"
                 {
                   continue
                 }
@@ -4621,7 +4757,7 @@ public enum TEIRenderer {
           // White space alone between elements is no line's setting (a
           // speech's last line, the white space before the next speech
           // read after it, stays the speech's).
-          if preserved || text.contains(where: { !$0.isWhitespace }) { begin(kind, rend) }
+          if preserved || !isXMLWhitespaceOnly(text) { begin(kind, rend) }
           if !text.isEmpty {
             for piece in pieces(of: text, at: owner.projected[index], in: highlights, words: words) {
               var run = TEILine.Run(
@@ -4639,10 +4775,27 @@ public enum TEIRenderer {
               "titlePart", "byline", "docImprint", "epigraph", "argument", "imprimatur", "entry",
             ]
             let closesBlock = element.closedInFragment && element.isTEI && syntheticLineBlocks.contains(element.name)
+            var inheritedKind = kind
+            if element.isTEI {
+              if isOwnersMark(element) { continue }
+              switch element.name {
+              case "standOff", "teiHeader", "facsimile", "tagsDecl", "rendition", "figDesc", "desc": continue
+              case "note": inheritedKind = .note(place: element.attribute("place"))
+              case "fw": inheritedKind = .forme(.from(element.attribute("type")))
+              case "head": inheritedKind = .heading
+              case "speaker": inheritedKind = .speaker
+              case "stage": inheritedKind = .stage
+              default: break
+              }
+            }
             descend(
-              element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
+              element, kind: inheritedKind, rend: rend, inlineRend: inlineRend, alternative: alternative,
               zone: initialZone, gloss: gloss, opened: opened,
-              onExit: closesBlock ? { flush() } : nil)
+              onExit: closesBlock ? {
+                flush()
+                blockPending = true
+                lineBroken = true
+              } : nil)
             continue
           }
           if !element.isTEI {
@@ -4719,7 +4872,7 @@ public enum TEIRenderer {
             descend(
               element, kind: kind, rend: rend, inlineRend: joined(TEIRenderer.ligature), alternative: alternative,
               zone: initialZone, gloss: glossing(element), opened: opened)
-          case "facsimile", "teiHeader", "tagsDecl", "rendition":
+          case "facsimile", "teiHeader", "tagsDecl", "rendition", "standOff":
             // Where the page's figures sit, not what it reads.
             continue
           case "choice":
@@ -4727,10 +4880,11 @@ public enum TEIRenderer {
             // is the reading; the regularized, corrected, expanded, or competing
             // alternative readings ride beside it.
             let children = element.elements.filter(\.isTEI)
-            let surface =
-              ["orig", "sic", "abbr"].lazy.compactMap { name in children.first { $0.name == name } }.first
-              ?? children.first
-            let beside = children.first { ["reg", "corr", "expan"].contains($0.name) }
+            let surface = element.choiceReading
+            let counterpart = ["orig": "reg", "sic": "corr", "abbr": "expan"]
+            let beside = surface.flatMap { reading in
+              children.first { $0.name == counterpart[reading.name] }
+            }
             let unclearAlternatives: String? = {
               guard beside == nil, let surface, surface.name == "unclear" else { return nil }
               let others = children.dropFirst().filter { $0.name == "unclear" }.map(\.textContent)
@@ -4741,7 +4895,11 @@ public enum TEIRenderer {
               descend(
                 surface, kind: kind, rend: rend, inlineRend: inlineRend,
                 alternative: beside.map { $0.textContent } ?? unclearAlternatives ?? alternative,
-                gloss: glossing(surface), through: element)
+                zone: initialZone, gloss: glossing(surface), through: element)
+            } else {
+              descend(
+                element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
+                zone: initialZone, gloss: glossing(element))
             }
           case "supplied":
             // Not on the surface: set apart in square brackets, as an
@@ -4837,14 +4995,14 @@ public enum TEIRenderer {
             currentColumnRend = rend
             blockPending = true
             lineBroken = true
-            breakInWord = false
+            breakInWord = element.attribute("break") == "no"
             breakReflow = false
             reflowBreakOnNextLB = false
           case "lb":
             flush()
             breakZone = zone(of: element)
             lineBroken = true
-            breakInWord = element.name == "lb" && element.attribute("break") == "no"
+            breakInWord = element.attribute("break") == "no"
             if reflowBreakOnNextLB {
               breakReflow = true
               reflowBreakOnNextLB = false
@@ -4864,6 +5022,7 @@ public enum TEIRenderer {
             reflowBreakOnNextLB = false
             let label = expandedLeafLabel(element.attribute("n"))
             if !label.isEmpty { append(.init(kind: .mark, text: label, element: words?.index(of: element))) }
+            breakInWord = element.attribute("break") == "no"
           case "gap":
             if holdsText() || hasVisibleTextOnCurrentLine(in: owner, after: frame.next) {
               continue
@@ -5203,6 +5362,11 @@ public enum TEIRenderer {
     /// symbols, whitespace, and BOM (`U+FEFF`).
     static func isFirstStrongRTL<C: Collection>(_ lines: C) -> Bool where C.Element == TEILine {
       for line in lines {
+        // Surface labels and descriptions are metadata, even when they contain letters.
+        switch line.kind {
+        case .mark, .figure, .documentBoundary, .gap, .space, .rule: continue
+        default: break
+        }
         for scalar in line.text.unicodeScalars {
           let dir = strongDirection(of: scalar)
           if dir < 0 { return true }
@@ -5302,8 +5466,8 @@ public enum TEIRenderer {
       }
 
       func endsWithHyphen(_ text: String) -> Bool {
-        guard let last = text.trimmingCharacters(in: .whitespacesAndNewlines).last else { return false }
-        return last == "-" || last == "\u{00AD}" || last == "\u{2010}" || last == "\u{2011}"
+        guard let last = text.unicodeScalars.last(where: { !$0.properties.isWhitespace }) else { return false }
+        return TEISearchNormalization.isLineBreakHyphen(last.value)
       }
 
       func firstTokenCount(in text: String) -> Int {
@@ -5774,7 +5938,9 @@ public enum TEIRenderer {
         "cell", "row", "table", "figure", "entry", "titlePart", "byline", "docImprint",
         "epigraph", "argument", "imprimatur",
       ]
+      var joiningWord = false
       func putSpace() {
+        joiningWord = false
         if let last = out.last, last != space { out.append(space) }
       }
       func appendText(_ raw: String) {
@@ -5784,9 +5950,10 @@ public enum TEIRenderer {
         while i < bytes.count {
           let spaceLen = TEISearchNormalization.searchSpaceUTF8Length(in: bytes, at: i)
           if spaceLen > 0 {
-            putSpace()
+            if !joiningWord { putSpace() }
             i += spaceLen
           } else {
+            joiningWord = false
             out.append(bytes[i])
             i += 1
           }
@@ -5803,7 +5970,11 @@ public enum TEIRenderer {
         if element.isMathML && TEIMath.tokens.contains(element.name) {
           putSpace()
           for child in element.children {
-            if case .text(let value) = child { appendText(value) }
+            if case .text(let value) = child {
+              var visible = value.unicodeScalars
+              visible.removeAll { TEIProjection.invisible.contains($0) }
+              appendText(String(visible))
+            }
           }
           putSpace()
           return
@@ -5815,20 +5986,12 @@ public enum TEIRenderer {
         if element.isTEI && ignoredElements.contains(element.name) { return }
         if element.isTEI {
           switch element.name {
-          case "lb":
+          case "lb", "pb", "cb":
             let brk = element.attribute("break").trimmingCharacters(in: .whitespacesAndNewlines)
             if brk == "no" {
               while let last = out.last, last == space { out.removeLast() }
-              TEISearchNormalization.stripTrailingLineBreakHyphen(from: &out)
-            } else {
-              putSpace()
-            }
-            return
-          case "pb", "cb":
-            let brk = element.attribute("break").trimmingCharacters(in: .whitespacesAndNewlines)
-            if brk == "no" {
-              while let last = out.last, last == space { out.removeLast() }
-              TEISearchNormalization.stripTrailingLineBreakHyphen(from: &out)
+              if !joiningWord { TEISearchNormalization.stripTrailingLineBreakHyphen(from: &out) }
+              joiningWord = true
             } else {
               putSpace()
             }
@@ -5837,18 +6000,10 @@ public enum TEIRenderer {
             putSpace()
             return
           case "choice":
-            let teiChildren = element.elements.filter(\.isTEI)
-            let chosen =
-              ["orig", "sic", "abbr"].lazy.compactMap { name in teiChildren.first { $0.name == name } }.first
-              ?? teiChildren.first
-            if let chosen {
+            if let chosen = element.choiceReading {
               visit(chosen, depth: depth + 1)
-            } else {
-              for child in element.children {
-                if case .text(let value) = child { appendText(value) }
-              }
+              return
             }
-            return
           case "formula":
             if let math = element.elements.first(where: { $0.isMathML && $0.name == "math" }) {
               visitMath(math, depth: depth + 1)
@@ -5961,7 +6116,7 @@ public enum TEIRenderer {
             if !ident.isEmpty { headerLanguage = ident }
           }
 
-          if !info.isSelfClosing && !TEIMarkup.emptyElements.contains(info.name) {
+          if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
             if !seenText && info.name == "teiHeader" && isTEI {
               headerFrameIndices.append(ns.frames.count)
             } else if !seenText && !headerFrameIndices.isEmpty && info.name == "langUsage" && isTEI {

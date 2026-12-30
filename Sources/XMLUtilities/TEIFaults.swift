@@ -120,7 +120,8 @@
       var faults: [TEIFault] = []
       let markup = page.markup
       let tags = TEIMarkup.tagRanges(in: markup)
-      let sides = sideLabels(in: markup, tags: tags)
+      let teiTags = TEIMarkup.teiTags(in: markup[...], tags: tags, ancestors: page.ancestors)
+      let sides = sideLabels(in: markup, tags: teiTags)
 
       // The image's label is the authority on what its sides are called—whatever
       // the manifest that produced it happens to call them. No rule
@@ -132,7 +133,7 @@
       }) {
         faults.append(.init(kind: .labelMismatch, detail: stray))
       }
-      if named.count > 1, sides.count < named.count {
+      if named.count > 1, named.contains(where: { name in !sides.contains { matches(name, $0) } }) {
         faults.append(.init(kind: .sidesUnmarked, detail: page.label))
       }
       // A reading that is one short word and nothing else is a statement about
@@ -140,7 +141,7 @@
       // qualifying projected body reading token and no additional reading lines.
       // Faults concern what was transcribed, before the viewer's
       // supplied lines, highlights or rendition.
-      let transcript = lines(in: markup)
+      let transcript = lines(in: markup, ancestors: page.ancestors)
       let reading = textWeight(of: transcript)
       var readingLines: [TEILine] = []
       var hasOtherReadingLine = false
@@ -155,7 +156,7 @@
         }
       }
       if reading > 0, reading <= 12, readingLines.count == 1, !hasOtherReadingLine {
-        let qualifyingTokens = TEIProjection.of(markup: markup).units.filter { unit in
+        let qualifyingTokens = TEIProjection.of(markup: markup, ancestors: page.ancestors).units.filter { unit in
           guard unit.stream == .body, unit.element != "pc", !unit.surface.isEmpty else { return false }
           return unit.surface.unicodeScalars.contains { scalar in
             switch scalar.properties.generalCategory {
@@ -171,10 +172,20 @@
           faults.append(.init(kind: .literalBlank, detail: readingLines[0].text))
         }
       }
-      if let prose = descriptiveProse(in: markup, tags: tags) {
+      if let prose = descriptiveProse(in: markup, tags: teiTags) {
         faults.append(.init(kind: .description, detail: prose))
       }
-      if let tag = unbalancedElement(in: markup, tags: tags) {
+      let continued: [String]
+      if let index = page.pageIndex, let entries = page.documentContext?.entries,
+        entries.indices.contains(index + 1)
+      {
+        continued = entries[index + 1].ancestors.map(\.rawName)
+      } else {
+        continued = []
+      }
+      if let tag = unbalancedElement(
+        in: markup, tags: tags, inherited: page.ancestors.map(\.rawName), continued: continued)
+      {
         faults.append(.init(kind: .unbalanced, detail: tag))
       }
       // A stored page keeps a box as a zone: never a bbox, never a reference
@@ -182,14 +193,14 @@
       // pointer may name—a figure's box, the text block, a word's polygon
       // on the scan (gnorium-python `facsimile.facsimile_violations`: the
       // same rule, the same pages in both suites).
-      let hasBboxAttr = markup.contains("bbox") && tags.contains { range in
+      let hasBboxAttr = markup.contains("bbox") && teiTags.contains { range in
         let token = markup[range]
         guard let info = TEIMarkup.tagInfo(of: token), !info.isClosing else { return false }
         return TEIMarkup.attributes(in: String(token)).keys.contains("bbox")
       }
       if hasBboxAttr {
         faults.append(.init(kind: .zone, detail: "bbox"))
-      } else if let missing = TEIFacsimile.references(in: markup, tags: tags).first(where: { !page.zoneIDs.contains($0) }) {
+      } else if let missing = TEIFacsimile.references(in: markup, tags: teiTags).first(where: { !page.zoneIDs.contains($0) }) {
         faults.append(.init(kind: .zone, detail: "#" + missing))
       }
       return faults
@@ -197,16 +208,9 @@
 
     static func sideLabels(in markup: String, tags: [Range<String.Index>]? = nil) -> [String] {
       var labels: [String] = []
-      for range in tags ?? TEIMarkup.tagRanges(in: markup) {
+      for range in tags ?? TEIMarkup.teiTags(in: markup[...], tags: TEIMarkup.tagRanges(in: markup)) {
         let token = markup[range]
-        guard token.hasPrefix("<"), token.hasSuffix(">"),
-          !token.hasPrefix("<!--"), !token.hasPrefix("<![CDATA["),
-          !token.hasPrefix("</"), !token.hasPrefix("<?")
-        else { continue }
-        let body = token.dropFirst()
-        let name = body.prefix { !$0.isWhitespace && $0 != "/" && $0 != ">" }
-        let localName = name.split(separator: ":").last ?? name
-        guard localName == "pb" else { continue }
+        guard let info = TEIMarkup.tagInfo(of: token), info.name == "pb", !info.isClosing else { continue }
         let label = XMLFormatter.attribute("n", in: String(token))
         if !label.isEmpty { labels.append(label) }
       }
@@ -236,8 +240,7 @@
     /// source that does not follow it.
     static func matches(_ a: String, _ b: String) -> Bool {
       func normalized(_ text: String) -> String {
-        text.lowercased().replacingOccurrences(of: " ", with: "")
-          .replacingOccurrences(of: ".", with: "")
+        text.lowercased().filter { !$0.isWhitespace && $0 != "." }
       }
       return normalized(a) == normalized(b)
     }
@@ -249,7 +252,7 @@
       var openContentStart: String.Index?
       var depth = 0
       var hasLB = false
-      for range in tags ?? TEIMarkup.tagRanges(in: markup) {
+      for range in tags ?? TEIMarkup.teiTags(in: markup[...], tags: TEIMarkup.tagRanges(in: markup)) {
         guard let info = TEIMarkup.tagInfo(of: markup[range]) else { continue }
         if openContentStart == nil {
           if info.name == "p" && !info.isClosing && !info.isSelfClosing {
@@ -463,9 +466,17 @@
       return TagBalance(unmatchedCloses: unmatchedCloses, unclosedOpens: openStack, crossedTags: crossedTags)
     }
 
-    static func unbalancedElement(in markup: String, tags: [Range<String.Index>]? = nil) -> String? {
+    static func unbalancedElement(
+      in markup: String, tags: [Range<String.Index>]? = nil,
+      inherited: [String] = [], continued: [String] = []
+    ) -> String? {
       let state = tagBalance(of: markup, tags: tags)
-      return state.crossedTags.first ?? (state.unmatchedCloses + state.unclosedOpens).sorted().first
+      if let crossed = state.crossedTags.first { return crossed }
+      // Only the inner ancestors may close at the start or continue beyond the page.
+      let closes = inherited.reversed().starts(with: state.unmatchedCloses) ? [] : state.unmatchedCloses
+      let opens = continued.suffix(state.unclosedOpens.count).elementsEqual(state.unclosedOpens)
+        ? [] : state.unclosedOpens
+      return (closes + opens).min()
     }
   }
 #endif

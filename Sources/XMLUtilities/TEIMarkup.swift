@@ -39,10 +39,11 @@
       let language: String?
       let space: String?
       let type: String?
+      let place: String?
 
       init(
         name: String, rawName: String? = nil, namespaceURI: String? = nil, isTEI: Bool = true,
-        bindings: [String: String] = [:], language: String? = nil, space: String? = nil, type: String? = nil
+        bindings: [String: String] = [:], language: String? = nil, space: String? = nil, type: String? = nil, place: String? = nil
       ) {
         self.name = name
         self.rawName = rawName ?? name
@@ -52,6 +53,7 @@
         self.language = language
         self.space = space
         self.type = type
+        self.place = place
       }
     }
 
@@ -73,11 +75,12 @@
         let language: String?
         let space: String?
         let type: String?
+        let place: String?
         fileprivate var previousBindings: [PreviousBinding]
 
         init(
           rawName: String, localName: String, prefix: String?, bindings: [String: String],
-          namespaceURI: String?, isTEI: Bool, language: String?, space: String?, type: String?
+          namespaceURI: String?, isTEI: Bool, language: String?, space: String?, type: String?, place: String? = nil
         ) {
           self.rawName = rawName
           self.localName = localName
@@ -88,6 +91,7 @@
           self.language = language
           self.space = space
           self.type = type
+          self.place = place
           self.previousBindings = []
         }
       }
@@ -95,8 +99,30 @@
       private var active: [String: String]
       private(set) var frames: [Frame] = []
 
-      init(initialBindings: [String: String] = [:]) {
+      init(initialBindings: [String: String] = [:], ancestors: [Ancestor] = []) {
         self.active = initialBindings
+        for ancestor in ancestors {
+          let prefix = ancestor.rawName.firstIndex(of: ":").map { String(ancestor.rawName[..<$0]) }
+          pushFrame(Frame(
+            rawName: ancestor.rawName, localName: ancestor.name, prefix: prefix,
+            bindings: ancestor.bindings, namespaceURI: ancestor.namespaceURI, isTEI: ancestor.isTEI,
+            language: ancestor.language, space: ancestor.space, type: ancestor.type, place: ancestor.place))
+        }
+      }
+
+      /// Resolve each tag in its own scope, unwinding the scope only after a close.
+      mutating func consume(_ info: TagInfo, token: Substring) -> Bool {
+        if info.isClosing {
+          let tei = isTEI(prefix: info.prefix)
+          pop(rawName: info.rawName, localName: info.name)
+          return tei
+        }
+        let attrs = Self.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
+        let tei = isTEI(prefix: info.prefix, ownBindings: attrs.map(Self.namespaceBindings) ?? [:])
+        if !info.isSelfClosing && !(tei && TEIMarkup.emptyElements.contains(info.name)) {
+          push(rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token, parsedAttributes: attrs)
+        }
+        return tei
       }
 
       func resolve(prefix: String?, ownBindings: [String: String] = [:]) -> String? {
@@ -196,7 +222,7 @@
         let attrs: [String: String]?
         if let parsedAttributes {
           attrs = parsedAttributes
-        } else if localName == "note" || Self.hasXMLAttribute(in: token) {
+        } else if localName == "note" || localName == "fw" || Self.hasXMLAttribute(in: token) {
           attrs = TEIMarkup.attributes(in: token)
         } else {
           attrs = nil
@@ -209,7 +235,8 @@
             rawName: rawName, localName: localName, prefix: prefix, bindings: bindings,
             namespaceURI: uri, isTEI: tei,
             language: attrs?["xml:lang"], space: attrs?["xml:space"],
-            type: (tei && localName == "note") ? attrs?["type"] : nil))
+            type: tei && (localName == "note" || localName == "fw") ? attrs?["type"] : nil,
+            place: tei && localName == "note" ? attrs?["place"] : nil))
       }
 
       mutating func pop(rawName: String, localName: String) {
@@ -222,7 +249,7 @@
         frames.map {
           Ancestor(
             name: $0.localName, rawName: $0.rawName, namespaceURI: $0.namespaceURI, isTEI: $0.isTEI,
-            bindings: $0.bindings, language: $0.language, space: $0.space, type: $0.type)
+            bindings: $0.bindings, language: $0.language, space: $0.space, type: $0.type, place: $0.place)
         }
       }
 
@@ -258,6 +285,8 @@
       var projectedStart: Int?
       /// Counted characters synthesized by the projection, such as a gap.
       var projectedSynthetic: Range<Int>?
+      /// A MathML token can print multiple words, each with its own scalar range.
+      var projectedSymbols: [Range<Int>] = []
 
       var isMathML: Bool {
         namespaceURI == TEIMarkup.mathMLNamespace || isTEI
@@ -297,6 +326,18 @@
           }
         }
         return out
+      }
+
+      var zonePointers: [String] {
+        attribute("facs").split(whereSeparator: \.isWhitespace).compactMap {
+          $0.hasPrefix("#") && $0.count > 1 ? String($0.dropFirst()) : nil
+        }
+      }
+
+      var choiceReading: Element? {
+        let readings = elements.filter(\.isTEI)
+        return ["orig", "sic", "abbr"].lazy.compactMap { name in readings.first { $0.name == name } }.first
+          ?? readings.first
       }
 
       var elements: [Element] {
@@ -395,7 +436,7 @@
       return ranges
     }
 
-    private static func isXMLSpace(_ byte: UInt8) -> Bool {
+    static func isXMLSpace(_ byte: UInt8) -> Bool {
       byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
@@ -594,9 +635,9 @@
     /// Parses an XML tag token (skipping comments, CDATA, PIs, and declarations)
     /// into its local name, optional namespace prefix, raw qualified name,
     /// closing flag, and self-closing flag using UTF-8 byte checks.
-    static func tagInfo(of token: Substring) -> (
-      name: String, prefix: String?, rawName: String, isClosing: Bool, isSelfClosing: Bool
-    )? {
+    typealias TagInfo = (name: String, prefix: String?, rawName: String, isClosing: Bool, isSelfClosing: Bool)
+
+    static func tagInfo(of token: Substring) -> TagInfo? {
       let utf8 = token.utf8
       guard hasAtLeastUTF8Bytes(utf8, 3),
         hasUTF8Prefix(utf8, [0x3C]),
@@ -810,6 +851,18 @@
       elementSpans(named: targetName, in: markup, caseInsensitive: caseInsensitive, teiOnly: teiOnly).map(\.full)
     }
 
+    /// Restrict semantic checks to TEI tags, including in a page cut mid-scope.
+    static func teiTags(
+      in markup: Substring, tags: [Range<String.Index>], ancestors: [Ancestor] = []
+    ) -> [Range<String.Index>] {
+      var ns = NamespaceStack(ancestors: ancestors)
+      return tags.filter { range in
+        let token = markup[range]
+        guard let info = tagInfo(of: token) else { return false }
+        return ns.consume(info, token: token)
+      }
+    }
+
     /// Ranges of every comment, CDATA section, and XML tag in `markup`,
     /// scanned in one linear UTF-8 pass without regex backtracking.
     static func tagRanges(in markup: String) -> [Range<String.Index>] {
@@ -988,7 +1041,7 @@
     ) -> Element {
       let root = Element(name: "root")
       var stack = [root]
-      var ns = NamespaceStack(initialBindings: initialBindings)
+      var ns = NamespaceStack(initialBindings: initialBindings, ancestors: ancestors)
       for ancestor in ancestors {
         if stack.count - 1 >= Self.maxNestingDepth {
           root.exceededNestingLimit = true
@@ -999,22 +1052,12 @@
         if let language = ancestor.language { attrs["xml:lang"] = language }
         if let space = ancestor.space { attrs["xml:space"] = space }
         if let type = ancestor.type { attrs["type"] = type }
+        if let place = ancestor.place { attrs["place"] = place }
         let wrapper = Element(
           name: ancestor.name, rawName: ancestor.rawName, namespaceURI: ancestor.namespaceURI,
           isTEI: ancestor.isTEI, attributes: attrs, isSynthetic: true)
         stack.last?.children.append(.element(wrapper))
         stack.append(wrapper)
-        let prefix: String?
-        if let colon = ancestor.rawName.firstIndex(of: ":") {
-          prefix = String(ancestor.rawName[..<colon])
-        } else {
-          prefix = nil
-        }
-        ns.pushFrame(
-          NamespaceStack.Frame(
-            rawName: ancestor.rawName, localName: ancestor.name, prefix: prefix,
-            bindings: ancestor.bindings, namespaceURI: ancestor.namespaceURI, isTEI: ancestor.isTEI,
-            language: ancestor.language, space: ancestor.space, type: ancestor.type))
       }
       let emptyElements = Self.emptyElements
       let utf8 = markup.utf8
@@ -1087,7 +1130,8 @@
             i = utf8.index(closeAt, offsetBy: 3)
             continue
           }
-          i = end
+          // A cut page can end inside CDATA. Its payload is still literal text.
+          stack.last?.children.append(.text(String(decoding: utf8[contentStart..<end], as: UTF8.self)))
           break
         }
         if hasPrefix(piOpen, at: i) {
@@ -1153,7 +1197,6 @@
         let tagEnd = cursor
         i = utf8.index(after: tagEnd)
         let nextIdx = utf8.index(after: tagStart)
-        guard nextIdx < tagEnd else { continue }
         let second = utf8[nextIdx]
         if second == 0x21 || second == 0x3F { continue }
         let closing = second == 0x2F
@@ -1162,7 +1205,10 @@
         while nameEnd < tagEnd && !isXMLSpace(utf8[nameEnd]) && utf8[nameEnd] != 0x2F {
           utf8.formIndex(after: &nameEnd)
         }
-        guard nameStart < nameEnd else { continue }
+        guard nameStart < nameEnd else {
+          stack.last?.children.append(.text(String(decoding: utf8[tagStart..<i], as: UTF8.self)))
+          continue
+        }
         let qualifiedName = markup[nameStart..<nameEnd]
         let rawName = String(qualifiedName)
         let prefix: String?
@@ -1206,7 +1252,8 @@
             NamespaceStack.Frame(
               rawName: rawName, localName: name, prefix: prefix, bindings: ownBindings,
               namespaceURI: uri, isTEI: isTEI, language: attrs["xml:lang"], space: attrs["xml:space"],
-              type: (isTEI && name == "note") ? attrs["type"] : nil))
+              type: isTEI && (name == "note" || name == "fw") ? attrs["type"] : nil,
+              place: isTEI && name == "note" ? attrs["place"] : nil))
         }
       }
       return root

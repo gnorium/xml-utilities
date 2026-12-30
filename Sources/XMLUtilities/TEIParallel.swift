@@ -138,6 +138,7 @@
       let ordinal: Int
       /// UTF-8 byte offsets of this token within the original source XML string.
       let byteRange: Range<Int>
+      var isTEI = false
     }
 
     /// An open ancestor element tracked across page boundaries.
@@ -174,7 +175,7 @@
     /// Each element's pointer, by token.
     let pointers: [Int: String]
     /// Reverse map from `@corresp` pointer back to the opening token index.
-    let tokenIndexByPointer: [String: Int]
+    let tokenIndexByPointer: [[UInt8]: Int]
     /// Inherited `xmlns:prefix="uri"` bindings active on the parsed root (`<body>` or `<text>`).
     let inheritedNamespaces: [(prefix: String, uri: String)]
     /// Whether `wrapDocument` emits a surrounding `<body>...</body>` wrapper
@@ -197,10 +198,23 @@
       "quote", "said", "mentioned", "soCalled", "gap", "cb", "milestone", "graphic", "anchor", "metamark",
     ]
 
+    private static func pageDocument(_ markup: String, label: String, facsimileURL: String) -> String {
+      for range in TEIMarkup.tagRanges(in: markup) {
+        let tag = markup[range]
+        guard let info = TEIMarkup.tagInfo(of: tag) else { continue }
+        var ns = TEIMarkup.NamespaceStack()
+        if !info.isClosing && info.name == "TEI" && ns.consume(info, token: tag) { return markup }
+        break
+      }
+      return "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><text><body>"
+        + "<pb n=\"\(XMLFormatter.escapingAttribute(label))\" facs=\"\(XMLFormatter.escapingAttribute(facsimileURL))\"/>"
+        + "\(markup)</body></text></TEI>"
+    }
+
     /// One page's segments as translation reads the page alone: its markup
     /// under its own page break. None: nothing on it to translate.
     public static func segments(ofPage markup: String, label: String, facsimileURL: String) -> [Segment] {
-      let single = "<TEI><text><body><pb n=\"\(XMLFormatter.escapingAttribute(label))\" facs=\"\(XMLFormatter.escapingAttribute(facsimileURL))\"/>\(markup)</body></text></TEI>"
+      let single = pageDocument(markup, label: label, facsimileURL: facsimileURL)
       return TEIParallel(source: single).pages.first?.segments ?? []
     }
 
@@ -246,22 +260,11 @@
         baseOffset = 0
       }
 
-      let tokens = Self.tokenize(String(rootSlice), baseOffset: baseOffset)
+      let tokens = Self.tokenize(String(rootSlice), baseOffset: baseOffset, namespaces: initialNamespaces)
       self.tokens = tokens
       self.inheritedNamespaces = initialNamespaces.activePrefixBindings()
       self.wrapsBody = !usesOuterText
 
-      var initialLang: String?
-      var initialSpace = false
-      for frame in initialNamespaces.frames {
-        if let lang = frame.language {
-          initialLang = lang.isEmpty ? nil : lang
-        }
-        if let space = frame.space {
-          if space == "preserve" { initialSpace = true }
-          else if space == "default" { initialSpace = false }
-        }
-      }
       var initialContext: [OpenContext] = []
       initialContext.reserveCapacity(initialNamespaces.frames.count)
       var seedLang: String?
@@ -278,11 +281,11 @@
           if space == "preserve" { seedSpace = true }
           else if space == "default" { seedSpace = false }
         }
-        let frameOpaque = seedOpaque || profile.opaque(frame.localName, tag: "<\(frame.rawName)>")
+        let frameOpaque = seedOpaque || (frame.isTEI && profile.opaque(frame.localName, tag: "<\(frame.rawName)>"))
         seedOpaque = frameOpaque
         if profile == .dictionary {
           let nextDict = Self.nextDictionaryState(
-            name: frame.localName, isOpaque: frameOpaque, explicitLang: explicitLang,
+            name: frame.isTEI ? frame.localName : "", isOpaque: frameOpaque, explicitLang: explicitLang,
             effectiveLang: seedLang, parentEligible: seedDictEligible, parentOrigin: seedDictOrigin)
           seedDictEligible = nextDict.eligible
           seedDictOrigin = nextDict.origin
@@ -316,43 +319,24 @@
           }
         }
       } else {
-        var scanNS = initialNamespaces
         for index in tokens.indices {
           let token = tokens[index]
-          switch token.kind {
-          case .text, .cdata, .other:
-            continue
-          case .close:
-            if let info = TEIMarkup.tagInfo(of: token.raw[...]) {
-              scanNS.pop(rawName: info.rawName, localName: info.name)
+          guard token.isTEI, token.kind == .open("pb") || token.kind == .empty("pb"),
+            !XMLFormatter.attribute("facs", in: token.raw).isEmpty
+          else { continue }
+          var end = index + 1
+          if case .open = token.kind {
+            var next = end
+            if next < tokens.count, tokens[next].kind == .text,
+              tokens[next].raw.utf8.allSatisfy(Self.isXMLWhitespaceByte)
+            {
+              next += 1
             }
-          case .open, .empty:
-            guard let info = TEIMarkup.tagInfo(of: token.raw[...]) else { continue }
-            let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token.raw[...])
-              ? TEIMarkup.attributes(in: token.raw[...]) : nil
-            let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-            let isTEI = scanNS.isTEI(prefix: info.prefix, ownBindings: ownBindings)
-            if info.name == "pb" && isTEI {
-              let attrs = parsedAttrs ?? TEIMarkup.attributes(in: token.raw[...])
-              if !(attrs["facs"] ?? "").isEmpty {
-                var pbEnd = index + 1
-                if case .open = token.kind,
-                  pbEnd < tokens.count,
-                  case .close = tokens[pbEnd].kind,
-                  tokens[pbEnd].rawName == token.rawName
-                {
-                  pbEnd += 1
-                }
-                breakRanges.append(index..<pbEnd)
-              }
-              continue
-            }
-            if case .open = token.kind, !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
-              scanNS.push(
-                rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token.raw[...],
-                parsedAttributes: parsedAttrs)
+            if next < tokens.count, case .close = tokens[next].kind, tokens[next].rawName == token.rawName {
+              end = next + 1
             }
           }
+          breakRanges.append(index..<end)
         }
       }
 
@@ -361,7 +345,6 @@
       var contextByBreakStart: [Int: [OpenContext]] = [:]
       contextByBreakStart.reserveCapacity(breakRanges.count)
       let breakStarts = Set(breakRanges.map(\.lowerBound))
-      var walkNS = initialNamespaces
       var contextStack = initialContext
       for index in tokens.indices {
         if breakStarts.contains(index) {
@@ -372,27 +355,15 @@
         case .text, .cdata, .other:
           continue
         case .close:
-          if let info = TEIMarkup.tagInfo(of: token.raw[...]) {
-            walkNS.pop(rawName: info.rawName, localName: info.name)
-          }
           if let match = contextStack.lastIndex(where: { $0.rawName == token.rawName }) {
             contextStack.removeSubrange(match...)
           }
-        case .open, .empty:
-          guard let info = TEIMarkup.tagInfo(of: token.raw[...]) else { continue }
-          let needsAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token.raw[...]) || info.name == "fw"
-          let parsedAttrs = needsAttrs ? TEIMarkup.attributes(in: token.raw[...]) : nil
-          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-          let isTEI = walkNS.isTEI(prefix: info.prefix, ownBindings: ownBindings)
-          if case .open = token.kind, !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
-            walkNS.push(
-              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token.raw[...],
-              parsedAttributes: parsedAttrs)
-            contextStack.append(
-              Self.pushedContext(
-                name: info.name, rawName: info.rawName, tag: token.raw, attrs: parsedAttrs,
-                profile: profile, onto: contextStack, fallbackLang: initialLang, fallbackSpace: initialSpace))
+        case .open(let name):
+          if !(token.isTEI && TEIMarkup.emptyElements.contains(name)) {
+            contextStack.append(Self.pushedContext(token, name: name, profile: profile, onto: contextStack))
           }
+        case .empty:
+          break
         }
       }
 
@@ -429,26 +400,13 @@
       stackBefore.reserveCapacity(pages.count)
       stackAfter.reserveCapacity(pages.count)
       var openStack: [OpenElement] = []
-      var openNS = initialNamespaces
       func applyTokenToOpenStack(_ index: Int) {
         let token = tokens[index]
         switch token.kind {
         case .open(let name):
-          if let info = TEIMarkup.tagInfo(of: token.raw[...]) {
-            let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token.raw[...])
-              ? TEIMarkup.attributes(in: token.raw[...]) : nil
-            let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-            let isTEI = openNS.isTEI(prefix: info.prefix, ownBindings: ownBindings)
-            if isTEI && TEIMarkup.emptyElements.contains(name) {
-              return
-            }
-            openNS.push(
-              rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token.raw[...],
-              parsedAttributes: parsedAttrs)
-          }
+          if token.isTEI && TEIMarkup.emptyElements.contains(name) { return }
           openStack.append(OpenElement(tokenIndex: index, rawName: token.rawName))
-        case .close(let name):
-          openNS.pop(rawName: token.rawName, localName: name)
+        case .close:
           if let match = openStack.lastIndex(where: { $0.rawName == token.rawName }) {
             openStack.removeSubrange(match...)
           }
@@ -477,11 +435,11 @@
 
       // Reserve all explicit xml:ids across the body before allocating any
       // synthetic `#eN` or `#{page}.eN` pointer so generated pointers never collide.
-      var usedPointers: Set<String> = []
+      var usedPointers: Set<[UInt8]> = []
       for index in tokens.indices where tokens[index].ordinal > 0 {
         let id = XMLFormatter.attribute("xml:id", in: tokens[index].raw)
         if !id.isEmpty {
-          usedPointers.insert("#\(id)")
+          usedPointers.insert(Array("#\(id)".utf8))
         }
       }
       func assignPointer(for index: Int, prefix: String?, count: inout Int) -> String {
@@ -493,7 +451,7 @@
         while true {
           count += 1
           let candidate = prefix.map { "#\($0).e\(count)" } ?? "#e\(count)"
-          if usedPointers.insert(candidate).inserted {
+          if usedPointers.insert(Array(candidate.utf8)).inserted {
             return candidate
           }
         }
@@ -539,10 +497,12 @@
         }
       }
       self.pointers = pointers
-      var reversePointers: [String: Int] = [:]
+      var reversePointers: [[UInt8]: Int] = [:]
       reversePointers.reserveCapacity(pointers.count)
-      for (index, pointer) in pointers where reversePointers[pointer] == nil {
-        reversePointers[pointer] = index
+      for index in tokens.indices {
+        guard let pointer = pointers[index] else { continue }
+        let key = Array(pointer.utf8)
+        if reversePointers[key] == nil { reversePointers[key] = index }
       }
       self.tokenIndexByPointer = reversePointers
       // Each segment's pointer, its block's.
@@ -624,13 +584,13 @@
     }
 
     private static func pushedContext(
-      name: String, rawName: String, tag: String, attrs: [String: String]?,
-      profile: Profile, onto contextStack: [OpenContext],
-      fallbackLang: String? = nil, fallbackSpace: Bool = false
+      _ token: Token, name: String, profile: Profile, onto contextStack: [OpenContext]
     ) -> OpenContext {
+      let attrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token.raw[...])
+        ? TEIMarkup.attributes(in: token.raw) : nil
       let parent = contextStack.last
-      let parentSpace = parent?.spacePreserve ?? fallbackSpace
-      let parentLang = parent?.effectiveLang ?? fallbackLang
+      let parentSpace = parent?.spacePreserve ?? false
+      let parentLang = parent?.effectiveLang
       let nextSpace: Bool
       if let space = attrs?["xml:space"] {
         if space == "preserve" { nextSpace = true }
@@ -648,12 +608,12 @@
         explicitLang = false
         nextLang = parentLang
       }
-      let isOpaque = (parent?.isOpaque ?? false) || profile.opaque(name, tag: tag)
+      let isOpaque = (parent?.isOpaque ?? false) || (token.isTEI && profile.opaque(name, tag: token.raw))
       let dictEligible: Bool?
       let dictOrigin: DictionaryOrigin?
       if profile == .dictionary {
         let nextDict = nextDictionaryState(
-          name: name, isOpaque: isOpaque, explicitLang: explicitLang, effectiveLang: nextLang,
+          name: token.isTEI ? name : "", isOpaque: isOpaque, explicitLang: explicitLang, effectiveLang: nextLang,
           parentEligible: parent?.dictionaryEligible, parentOrigin: parent?.dictionaryOrigin)
         dictEligible = nextDict.eligible
         dictOrigin = nextDict.origin
@@ -662,11 +622,14 @@
         dictOrigin = nil
       }
       return OpenContext(
-        rawName: rawName, localName: name, isOpaque: isOpaque, spacePreserve: nextSpace,
+        rawName: token.rawName, localName: name, isOpaque: isOpaque, spacePreserve: nextSpace,
         effectiveLang: nextLang, dictionaryEligible: dictEligible, dictionaryOrigin: dictOrigin)
     }
 
-    static func tokenize(_ body: String, baseOffset: Int = 0) -> [Token] {
+    static func tokenize(
+      _ body: String, baseOffset: Int = 0, namespaces: TEIMarkup.NamespaceStack = .init()
+    ) -> [Token] {
+      var ns = namespaces
       let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]  // <![CDATA[
       let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]                                      // ]]>
       var out: [Token] = []
@@ -677,12 +640,13 @@
         let bytes = Array(raw.utf8)
         let byteRange = bytePos..<(bytePos + bytes.count)
         bytePos += bytes.count
-        guard bytes.count >= 2, bytes[0] == 0x3C, bytes[bytes.count - 1] == 0x3E else {
+        guard bytes.count >= 2, bytes[0] == 0x3C else {
           out.append(Token(raw: raw, kind: .text, rawName: "", ordinal: 0, byteRange: byteRange))
           continue
         }
-        if bytes.count >= 12, hasUTF8Prefix(bytes, cdataOpen), hasUTF8Suffix(bytes, cdataClose) {
-          let content = String(decoding: bytes[9..<(bytes.count - 3)], as: UTF8.self)
+        if hasUTF8Prefix(bytes, cdataOpen) {
+          let end = hasUTF8Suffix(bytes, cdataClose) ? bytes.count - cdataClose.count : bytes.count
+          let content = String(decoding: bytes[cdataOpen.count..<end], as: UTF8.self)
           out.append(Token(raw: raw, kind: .cdata(content), rawName: "", ordinal: 0, byteRange: byteRange))
           continue
         }
@@ -690,40 +654,17 @@
           out.append(Token(raw: raw, kind: .other, rawName: "", ordinal: 0, byteRange: byteRange))
           continue
         }
-        let closing = bytes[1] == 0x2F  // </
-        let nameStart = closing ? 2 : 1
-        let innerEnd = bytes.count - 1
-        var nameEnd = nameStart
-        while nameEnd < innerEnd && !isXMLWhitespaceByte(bytes[nameEnd]) && bytes[nameEnd] != 0x2F {
-          nameEnd += 1
-        }
-        guard nameStart < nameEnd else {
+        guard let info = TEIMarkup.tagInfo(of: raw[...]) else {
           out.append(Token(raw: raw, kind: .text, rawName: "", ordinal: 0, byteRange: byteRange))
           continue
         }
-        let qualifiedBytes = bytes[nameStart..<nameEnd]
-        let rawName = String(decoding: qualifiedBytes, as: UTF8.self)
-        let localBytes: ArraySlice<UInt8>
-        if let lastColon = qualifiedBytes.lastIndex(of: 0x3A) {
-          localBytes = qualifiedBytes[(lastColon + 1)...]
-        } else {
-          localBytes = qualifiedBytes
-        }
-        let name = String(decoding: localBytes, as: UTF8.self)
-        guard !name.isEmpty else {
-          out.append(Token(raw: raw, kind: .text, rawName: "", ordinal: 0, byteRange: byteRange))
-          continue
-        }
-        if closing {
-          out.append(Token(raw: raw, kind: .close(name), rawName: rawName, ordinal: 0, byteRange: byteRange))
-        } else {
-          ordinal += 1
-          let isSelfClosing = bytes[bytes.count - 2] == 0x2F  // />
-          out.append(
-            Token(
-              raw: raw, kind: isSelfClosing ? .empty(name) : .open(name),
-              rawName: rawName, ordinal: ordinal, byteRange: byteRange))
-        }
+        let tei = ns.consume(info, token: raw[...])
+        if !info.isClosing { ordinal += 1 }
+        let kind: Token.Kind = info.isClosing ? .close(info.name)
+          : info.isSelfClosing ? .empty(info.name) : .open(info.name)
+        out.append(Token(
+          raw: raw, kind: kind, rawName: info.rawName, ordinal: info.isClosing ? 0 : ordinal,
+          byteRange: byteRange, isTEI: tei))
       }
       return out
     }
@@ -734,15 +675,6 @@
       switch token.kind {
       case .cdata(let content): return content
       case .text: return XMLFormatter.decodingEntities(token.raw)
-      default: return ""
-      }
-    }
-
-    /// Raw text payload of a `.text` or `.cdata` token for whitespace checks.
-    private static func rawTextValue(of token: Token) -> String {
-      switch token.kind {
-      case .cdata(let content): return content
-      case .text: return token.raw
       default: return ""
       }
     }
@@ -781,27 +713,6 @@
         }
       }
       return out
-    }
-
-    private static func trimmingLeadingWhitespace(_ text: String) -> String {
-      var idx = text.startIndex
-      while idx < text.endIndex, text[idx].isWhitespace || text[idx].isNewline {
-        idx = text.index(after: idx)
-      }
-      return String(text[idx...])
-    }
-
-    private static func trimmingTrailingWhitespace(_ text: String) -> String {
-      var end = text.endIndex
-      while end > text.startIndex {
-        let prev = text.index(before: end)
-        if text[prev].isWhitespace || text[prev].isNewline {
-          end = prev
-        } else {
-          break
-        }
-      }
-      return String(text[..<end])
     }
 
     /// A page's segments and their flows: one flow a block, the page itself
@@ -849,13 +760,8 @@
           let tok = tokens[cursor]
           switch tok.kind {
           case .open(let innerName):
-            if !TEIMarkup.emptyElements.contains(innerName) {
-              let needsAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: tok.raw[...]) || innerName == "fw"
-              let parsedAttrs = needsAttrs ? TEIMarkup.attributes(in: tok.raw[...]) : nil
-              contextStack.append(
-                pushedContext(
-                  name: innerName, rawName: tok.rawName, tag: tok.raw, attrs: parsedAttrs,
-                  profile: profile, onto: contextStack))
+            if !(tok.isTEI && TEIMarkup.emptyElements.contains(innerName)) {
+              contextStack.append(pushedContext(tok, name: innerName, profile: profile, onto: contextStack))
             }
           case .close:
             if let match = contextStack.lastIndex(where: { $0.rawName == tok.rawName }) {
@@ -898,12 +804,8 @@
           current.items.append(.placeholder(index..<(index + 1), preserveSpaceAfter: currentPreserveSpace))
           index += 1
         case .open(let name):
-          let needsAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token.raw[...]) || name == "fw"
-          let parsedAttrs = needsAttrs ? TEIMarkup.attributes(in: token.raw[...]) : nil
-          let nextContext = pushedContext(
-            name: name, rawName: token.rawName, tag: token.raw, attrs: parsedAttrs,
-            profile: profile, onto: contextStack)
-          if TEIMarkup.emptyElements.contains(name) {
+          let nextContext = pushedContext(token, name: name, profile: profile, onto: contextStack)
+          if token.isTEI && TEIMarkup.emptyElements.contains(name) {
             current.items.append(.placeholder(index..<(index + 1), preserveSpaceAfter: currentPreserveSpace))
             index += 1
           } else if nextContext.isOpaque {
@@ -912,7 +814,7 @@
             let end = advanceOpaque(from: index + 1)
             current.items.append(.placeholder(index..<end, preserveSpaceAfter: currentPreserveSpace))
             index = end
-          } else if inline.contains(name) {
+          } else if !token.isTEI || inline.contains(name) {
             contextStack.append(nextContext)
             current.items.append(.placeholder(index..<(index + 1), preserveSpaceAfter: currentPreserveSpace))
             index += 1
@@ -937,7 +839,7 @@
       for block in blocks {
         let hasText = block.items.contains { item in
           if case .text(let index, _) = item {
-            return !rawTextValue(of: tokens[index]).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return !decodedTextValue(of: tokens[index]).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
           }
           return false
         }
@@ -950,43 +852,28 @@
         let key = "s\(segments.count + 1)"
         var text = ""
         var placeholders = 0
-        let firstContentIndex = block.items.firstIndex { item in
-          switch item {
-          case .placeholder: return true
-          case .text(let index, let preserveSpace):
-            let decoded = decodedTextValue(of: tokens[index])
-            let normalized = preserveSpace ? decoded : collapsed(decoded)
-            return !escapePlaceholders(normalized).isEmpty
-          }
+        // Adjacent text and CDATA occupy one gap. Collapse its whitespace
+        // once, including spaces that straddle a CDATA boundary.
+        var gap = ""
+        var preserve = false
+        func flushGap(last: Bool) {
+          guard !gap.isEmpty else { return }
+          let normalized = preserve ? gap : collapsed(gap, trimStart: placeholders == 0, trimEnd: last)
+          text += escapePlaceholders(normalized)
+          gap = ""
         }
-        let lastContentIndex = block.items.lastIndex { item in
-          switch item {
-          case .placeholder: return true
-          case .text(let index, let preserveSpace):
-            let decoded = decodedTextValue(of: tokens[index])
-            let normalized = preserveSpace ? decoded : collapsed(decoded)
-            return !escapePlaceholders(normalized).isEmpty
-          }
-        }
-        for (itemPos, item) in block.items.enumerated() {
+        for item in block.items {
           switch item {
           case .text(let index, let preserveSpace):
-            let decoded = decodedTextValue(of: tokens[index])
-            var normalized = preserveSpace ? decoded : collapsed(decoded)
-            if !preserveSpace {
-              if itemPos == firstContentIndex {
-                normalized = Self.trimmingLeadingWhitespace(normalized)
-              }
-              if itemPos == lastContentIndex {
-                normalized = Self.trimmingTrailingWhitespace(normalized)
-              }
-            }
-            text += escapePlaceholders(normalized)
+            preserve = preserveSpace
+            gap += decodedTextValue(of: tokens[index])
           case .placeholder:
+            flushGap(last: false)
             placeholders += 1
             text += "⟦\(placeholders)⟧"
           }
         }
+        flushGap(last: true)
         var segment = Segment(
           key: key, element: block.element,
           text: text, placeholders: placeholders,
@@ -1000,18 +887,19 @@
     }
 
     /// Text as a reader sees it: every run of white space one space.
-    static func collapsed(_ text: String) -> String {
+    static func collapsed(_ text: String, trimStart: Bool = false, trimEnd: Bool = false) -> String {
       var out = ""
-      var inSpace = false
-      for character in text {
-        if character.isWhitespace || character.isNewline {
-          if !inSpace { out.append(" ") }
-          inSpace = true
+      var pendingSpace = false
+      for scalar in text.unicodeScalars {
+        if scalar.properties.isWhitespace {
+          pendingSpace = true
         } else {
-          out.append(character)
-          inSpace = false
+          if pendingSpace && (!trimStart || !out.isEmpty) { out.append(" ") }
+          pendingSpace = false
+          out.unicodeScalars.append(scalar)
         }
       }
+      if pendingSpace && !trimEnd && (!trimStart || !out.isEmpty) { out.append(" ") }
       return out
     }
 
@@ -1151,15 +1039,7 @@
       label: String,
       facsimileURL: String
     ) -> [(segment: Segment, corresp: String)] {
-      let wrapped: String
-      if markup.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<TEI") {
-        wrapped = markup
-      } else {
-        wrapped =
-          "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><text><body>"
-          + "<pb n=\"\(XMLFormatter.escapingAttribute(label))\" facs=\"\(XMLFormatter.escapingAttribute(facsimileURL))\"/>"
-          + "\(markup)</body></text></TEI>"
-      }
+      let wrapped = pageDocument(markup, label: label, facsimileURL: facsimileURL)
       let parallel = TEIParallel(source: wrapped)
       return parallel.pages.flatMap { page in
         page.segments.map { segment in
@@ -1189,7 +1069,7 @@
         if p.segment.element != s.segment.element {
           out.append("segment \(s.segment.key) element changed from <\(s.segment.element)> to <\(p.segment.element)>")
         }
-        if p.corresp != s.corresp {
+        if !XMLFormatter.bytesEqual(p.corresp, s.corresp) {
           out.append("segment \(s.segment.key) @corresp changed from '\(s.corresp)' to '\(p.corresp)'")
         }
         let pPlaceholders = placeholders(in: p.segment.text)
@@ -1210,7 +1090,7 @@
           if p.segment.element != src.element {
             out.append("segment \(src.key) element <\(p.segment.element)> does not match source <\(src.element)>")
           }
-          if !src.pointer.isEmpty, p.corresp != src.pointer {
+          if !src.pointer.isEmpty, !XMLFormatter.bytesEqual(p.corresp, src.pointer) {
             out.append("segment \(src.key) @corresp '\(p.corresp)' does not match source '\(src.pointer)'")
           }
           let pPlaceholders = placeholders(in: p.segment.text)
@@ -1235,12 +1115,7 @@
       standingSegments: [Segment],
       sourceSegments: [Segment]? = nil
     ) -> [String] {
-      let wrapped =
-        proposedMarkup.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<TEI")
-        ? proposedMarkup
-        : "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><text><body>"
-          + "<pb n=\"\(XMLFormatter.escapingAttribute(label))\" facs=\"\(XMLFormatter.escapingAttribute(facsimileURL))\"/>"
-          + "\(proposedMarkup)</body></text></TEI>"
+      let wrapped = pageDocument(proposedMarkup, label: label, facsimileURL: facsimileURL)
       let xmlFaults = validateWellFormedXML(wrapped)
       guard xmlFaults.isEmpty else { return xmlFaults }
       let proposed = translatedPageSegments(ofPage: proposedMarkup, label: label, facsimileURL: facsimileURL)
@@ -1258,12 +1133,7 @@
       standingMarkup: String,
       sourceSegments: [Segment]? = nil
     ) -> [String] {
-      let wrapped =
-        proposedMarkup.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<TEI")
-        ? proposedMarkup
-        : "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><text><body>"
-          + "<pb n=\"\(XMLFormatter.escapingAttribute(label))\" facs=\"\(XMLFormatter.escapingAttribute(facsimileURL))\"/>"
-          + "\(proposedMarkup)</body></text></TEI>"
+      let wrapped = pageDocument(proposedMarkup, label: label, facsimileURL: facsimileURL)
       let xmlFaults = validateWellFormedXML(wrapped)
       guard xmlFaults.isEmpty else { return xmlFaults }
       let proposed = translatedPageSegments(ofPage: proposedMarkup, label: label, facsimileURL: facsimileURL)
@@ -1368,7 +1238,7 @@
           let translation = Self.unescapePlaceholders(rawSlot)
           let isOuter = slot == 0 || slot == gaps.count - 1
           if let first = gap.first {
-            let sourceText = gap.map { Self.rawTextValue(of: tokens[$0]) }.joined()
+            let sourceText = gap.map { Self.decodedTextValue(of: tokens[$0]) }.joined()
             let sourceIsWhitespace = sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let translationIsWhitespace = translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if !isPreserveSpace && sourceIsWhitespace {
@@ -1612,17 +1482,24 @@
         // recovering source token indices from `@corresp` so consecutive pages
         // sharing an enclosing ancestor stay inside the same element without
         // prematurely closing/reopening it.
+        var ns = TEIMarkup.NamespaceStack(
+          initialBindings: Dictionary(uniqueKeysWithValues: inheritedNamespaces.map { ($0.prefix, $0.uri) }))
+        for entry in targetStack {
+          let tag = tokens[entry.tokenIndex].raw[...]
+          if let info = TEIMarkup.tagInfo(of: tag) { _ = ns.consume(info, token: tag) }
+        }
         for range in TEIMarkup.tagRanges(in: content) {
           let token = content[range]
           guard let info = TEIMarkup.tagInfo(of: token), !info.isSelfClosing else { continue }
+          let tei = ns.consume(info, token: token)
           if info.isClosing {
             if emittedStack.last?.rawName == info.rawName {
               emittedStack.removeLast()
             }
           } else {
-            if TEIMarkup.emptyElements.contains(info.name) { continue }
+            if tei && TEIMarkup.emptyElements.contains(info.name) { continue }
             let corresp = XMLFormatter.attribute("corresp", in: String(token))
-            let matchedIndex = corresp.isEmpty ? nil : tokenIndexByPointer[corresp]
+            let matchedIndex = corresp.isEmpty ? nil : tokenIndexByPointer[Array(corresp.utf8)]
             emittedStack.append(EmittedElement(tokenIndex: matchedIndex, rawName: info.rawName))
           }
         }
@@ -1751,8 +1628,8 @@
       var out = validateWellFormedXML(translation)
       let from = skeleton(of: source)
       let to = skeleton(of: translation)
-      if from != to {
-        let at = Array(zip(from, to)).firstIndex { $0 != $1 } ?? min(from.count, to.count)
+      if !from.elementsEqual(to, by: XMLFormatter.bytesEqual) {
+        let at = (0..<min(from.count, to.count)).first { !XMLFormatter.bytesEqual(from[$0], to[$0]) } ?? min(from.count, to.count)
         out.append(
           "the skeletons part at tag \(at + 1): \(at < from.count ? from[at] : "the end") against "
             + (at < to.count ? to[at] : "the end"))
@@ -1762,8 +1639,10 @@
       let pointers = TEIParallel(source: translation).tokens.filter { $0.ordinal > 0 }
         .map { XMLFormatter.attribute("corresp", in: $0.raw) }
       if pointers.contains(where: \.isEmpty) { out.append("an element points at nothing") }
-      if Set(pointers).count != pointers.count { out.append("two elements point at one source element") }
-      if pointers != expected { out.append("the elements do not point at the source's, one to one, in order") }
+      if Set(pointers.map { Array($0.utf8) }).count != pointers.count {
+        out.append("two elements point at one source element")
+      }
+      if !pointers.elementsEqual(expected, by: XMLFormatter.bytesEqual) { out.append("the elements do not point at the source's, one to one, in order") }
       return out
     }
   }

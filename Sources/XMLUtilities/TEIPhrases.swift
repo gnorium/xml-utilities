@@ -52,7 +52,7 @@
   extension TEIRenderer {
     /// A page's phrases, each with the words it holds (a TEI `<w>` or `<m>`
     /// with a non-empty counted projection span inside a TEI `<phr>`, its
-    /// first part on this page); a phrase none of whose words is counted on
+    /// split parts counted once); a phrase none of whose words is counted on
     /// the page is left out. Nested phrases are each listed.
     public static func phrases(of page: TEIPage) -> [TEIPhrase] {
       let root = page.parsedRoot()
@@ -68,8 +68,10 @@
       }
       var unitIndicesByToken: [TokenKey: [Int]] = [:]
       unitIndicesByToken.reserveCapacity(units.count)
-      for (idx, unit) in units.enumerated() where (unit.element == "w" || unit.element == "m") && !unit.ranges[0].isEmpty {
-        unitIndicesByToken[TokenKey(range: unit.ranges[0], element: unit.element), default: []].append(idx)
+      for (idx, unit) in units.enumerated() where unit.element == "w" || unit.element == "m" {
+        for part in unit.ranges where !part.isEmpty {
+          unitIndicesByToken[TokenKey(range: part, element: unit.element), default: []].append(idx)
+        }
       }
       guard !unitIndicesByToken.isEmpty else { return [] }
 

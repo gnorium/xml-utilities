@@ -564,7 +564,7 @@
       guard !filtered.isEmpty,
         let close = TEIMarkup.tagCloseIndex(in: fragment, from: fragment.startIndex)
       else { return String(fragment) }
-      let openEnd = fragment.index(after: close)
+      let openEnd = fragment.utf8.index(after: close)
       let openTag = fragment[fragment.startIndex..<openEnd]
       let existing = TEIMarkup.NamespaceStack.namespaceBindings(in: TEIMarkup.attributes(in: openTag))
       var additions = ""
@@ -1060,11 +1060,12 @@
     /// scan), and a pointer to anything but a zone of the document (a page
     /// break's image address) is none.
     public static func references(in markup: String) -> [String] {
-      references(in: markup[...], tags: TEIMarkup.tagRanges(in: markup[...]))
+      references(in: markup[...])
     }
 
-    static func references(in markup: Substring) -> [String] {
-      references(in: markup, tags: TEIMarkup.tagRanges(in: markup))
+    static func references(in markup: Substring, ancestors: [TEIMarkup.Ancestor] = []) -> [String] {
+      let tags = TEIMarkup.teiTags(in: markup, tags: TEIMarkup.tagRanges(in: markup), ancestors: ancestors)
+      return references(in: markup, tags: tags)
     }
 
     static func references(in markup: String, tags: [Range<String.Index>]) -> [String] {
@@ -1082,7 +1083,7 @@
         guard hasFacsSubstring(in: slice) else { continue }
         let tag = String(slice)
         for range in TEIMarkup.attributeValueRanges(named: "facs", in: tag) {
-          let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+          let decoded = XMLFormatter.decodingAttributeValue(String(tag[range]))
           for pointer in decoded.split(whereSeparator: \.isWhitespace)
           where pointer.count > 1 && pointer.first == "#" {
             refs.append(String(pointer.dropFirst()))
@@ -1410,7 +1411,7 @@
       for tagRange in TEIMarkup.tagRanges(in: layout) {
         let tag = String(layout[tagRange])
         for range in TEIMarkup.attributeValueRanges(named: "xml:id", in: tag) {
-          let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+          let decoded = XMLFormatter.decodingAttributeValue(String(tag[range]))
           if !decoded.isEmpty { ids.append(decoded) }
         }
       }
@@ -1483,7 +1484,7 @@
         for attrName in attrNames {
           let ranges = TEIMarkup.attributeValueRanges(named: attrName, in: tag)
           for range in ranges {
-            let decoded = XMLFormatter.decodingEntities(String(tag[range]))
+            let decoded = XMLFormatter.decodingAttributeValue(String(tag[range]))
             if attrName == "xml:id" {
               guard !decoded.isEmpty, let mapped = idMap[decoded], !mapped.isEmpty, mapped != decoded else {
                 continue
@@ -1491,9 +1492,7 @@
               pending.append((range, XMLFormatter.escapingAttribute(mapped)))
             } else {
               var attrChanged = false
-              let tokens = decoded.split(whereSeparator: {
-                $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r"
-              }).map { pointer -> String in
+              let tokens = decoded.split(whereSeparator: \.isWhitespace).map { pointer -> String in
                 guard pointer.hasPrefix("#") else { return String(pointer) }
                 let id = String(pointer.dropFirst())
                 guard let mapped = idMap[id], !mapped.isEmpty else { return String(pointer) }

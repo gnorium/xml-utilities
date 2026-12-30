@@ -77,8 +77,16 @@
     /// `prettified` and `formatted`: element-only containers laid out alike;
     /// mixed content one printed line a row (`PrettyNode.printedLines`), or,
     /// `keepingMixedContent`, as written.
-    private static func laidOut(_ markup: String, keepingMixedContent: Bool) -> String {
-      let root = PrettyNode.tree(of: markup)
+    static func formatted(_ markup: String, ancestors: [TEIMarkup.Ancestor]) -> String {
+      let namespaces = TEIMarkup.NamespaceStack(ancestors: ancestors)
+      guard !namespaces.isPreservingSpace else { return markup }
+      return laidOut(markup, keepingMixedContent: true, namespaces: namespaces)
+    }
+
+    private static func laidOut(
+      _ markup: String, keepingMixedContent: Bool, namespaces: TEIMarkup.NamespaceStack = .init()
+    ) -> String {
+      let root = PrettyNode.tree(of: markup, namespaces: namespaces)
       // Text at the top level or nesting beyond the depth limit: leave as given.
       guard !root.exceededNestingLimit, !root.holdsText else { return markup }
       var items: [PrettyItem] = []
@@ -615,8 +623,6 @@
     static let unprojected: Set<String> = [
       "teiHeader", "facsimile", "standOff", "supplied", "reg", "expan", "corr", "ex", "figDesc", "desc",
     ]
-    /// Elements the parser takes as empty even without `/>` (`TEIMarkup`).
-    static let empty: Set<String> = ["pb", "cb", "lb", "milestone", "graphic"]
     /// Elements whose content model in the TEI P5 Guidelines holds no text
     /// (no `textNode` in it, directly or through `macro.paraContent`,
     /// `macro.phraseSeq` or `macro.specialPara`): their white space is
@@ -653,6 +659,7 @@
     var close: String?
     var children: [PrettyNode] = []
     let selfClosing: Bool
+    let isTEI: Bool
     /// Maximum element subtree height beneath this node (0 for a leaf).
     var height = 0
     /// True when parsing stopped because element nesting (including repeated
@@ -662,15 +669,19 @@
     private var cachedPrintsText: Bool?
     private var cachedEdges: (PrettyItem.Projection, PrettyItem.Projection)?
 
-    init(kind: Kind, name: String = "", raw: String, selfClosing: Bool = false) {
+    init(kind: Kind, name: String = "", raw: String, selfClosing: Bool = false, isTEI: Bool = true) {
       self.kind = kind
       self.name = name
       self.raw = raw
       self.selfClosing = selfClosing
+      self.isTEI = isTEI
     }
 
     /// The name without its prefix (`tei:p` is `p`).
-    var localName: String { name.split(separator: ":").last.map(String.init) ?? name }
+    var localName: String {
+      guard isTEI else { return "" }
+      return name.split(separator: ":").last.map(String.init) ?? name
+    }
 
     /// Whether this node holds text of its own, not only XML whitespace.
     /// Nonbreaking spaces remain text, just as the renderer reads them.
@@ -781,7 +792,7 @@
     /// Kept as written: a word or a formula (`whole`), or what says its
     /// white space is its own.
     var keepsItsSpace: Bool {
-      PrettyNode.whole.contains(localName) || XMLFormatter.attribute("xml:space", in: raw) == "preserve"
+      !isTEI || PrettyNode.whole.contains(localName) || XMLFormatter.attribute("xml:space", in: raw) == "preserve"
     }
 
     /// Whether a line break may be put after this break where none stands:
@@ -1031,118 +1042,33 @@
     /// The markup's tree, under a root of no name. A closing tag of nothing
     /// open closes an element whose opening the fragment cut off: what came
     /// before it in its parent is its content.
-    static func tree(of markup: String) -> PrettyNode {
+    static func tree(of markup: String, namespaces: TEIMarkup.NamespaceStack) -> PrettyNode {
       let root = PrettyNode(kind: .element, raw: "")
       var stack = [root]
-      let utf8 = markup.utf8
-      let endIdx = utf8.endIndex
-      var cursor = utf8.startIndex
-
-      func hasPrefix(_ bytes: [UInt8], at pos: String.UTF8View.Index) -> Bool {
-        var cur = pos
-        for byte in bytes {
-          guard cur < endIdx, utf8[cur] == byte else { return false }
-          utf8.formIndex(after: &cur)
-        }
-        return true
-      }
-
-      func until(_ needle: [UInt8], from start: String.UTF8View.Index) -> String.UTF8View.Index {
-        guard let first = needle.first else { return start }
-        var cur = start
-        while cur < endIdx {
-          if utf8[cur] == first && hasPrefix(needle, at: cur) {
-            return utf8.index(cur, offsetBy: needle.count)
-          }
-          utf8.formIndex(after: &cur)
-        }
-        return endIdx
-      }
-
-      let commentOpen: [UInt8] = [0x3C, 0x21, 0x2D, 0x2D]  // <!--
-      let commentClose: [UInt8] = [0x2D, 0x2D, 0x3E]       // -->
-      let piOpen: [UInt8] = [0x3C, 0x3F]                   // <?
-      let piClose: [UInt8] = [0x3F, 0x3E]                  // ?>
-      let cdataOpen: [UInt8] = [0x3C, 0x21, 0x5B, 0x43, 0x44, 0x41, 0x54, 0x41, 0x5B]  // <![CDATA[
-      let cdataClose: [UInt8] = [0x5D, 0x5D, 0x3E]         // ]]>
-      let bangOpen: [UInt8] = [0x3C, 0x21]                 // <!
-      let closeOpen: [UInt8] = [0x3C, 0x2F]                // </
-
-      while cursor < endIdx {
+      var ns = namespaces
+      let ranges = TEIMarkup.tokenRanges(in: markup)
+      var cursor = 0
+      while cursor < ranges.count {
         let parent = stack[stack.count - 1]
-        guard utf8[cursor] == 0x3C else {  // '<'
-          var end = cursor
-          while end < endIdx && utf8[end] != 0x3C {
-            utf8.formIndex(after: &end)
+        let range = ranges[cursor]
+        cursor += 1
+        let token = markup[range]
+        guard let info = TEIMarkup.tagInfo(of: token) else {
+          let kind: Kind
+          if token.utf8.starts(with: "<![CDATA[".utf8) {
+            kind = .cdata
+          } else if token.utf8.starts(with: "<!".utf8) || token.utf8.starts(with: "<?".utf8) {
+            kind = .other
+          } else {
+            kind = .text
           }
-          parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor..<end])))
-          cursor = end
+          parent.children.append(PrettyNode(kind: kind, raw: String(token)))
           continue
         }
-        if hasPrefix(commentOpen, at: cursor) || hasPrefix(piOpen, at: cursor) || hasPrefix(cdataOpen, at: cursor) {
-          let isComment = hasPrefix(commentOpen, at: cursor)
-          let isCDATA = hasPrefix(cdataOpen, at: cursor)
-          let openCount = isComment ? 4 : (isCDATA ? 9 : 2)
-          let searchStart = utf8.index(cursor, offsetBy: openCount)
-          let end = until(isComment ? commentClose : (isCDATA ? cdataClose : piClose), from: searchStart)
-          parent.children.append(PrettyNode(kind: isCDATA ? .cdata : .other, raw: String(markup[cursor..<end])))
-          cursor = end
-          continue
-        }
-        if hasPrefix(bangOpen, at: cursor) {
-          let scan = TEIMarkup.scanDoctype(in: markup, from: cursor)
-          if case .closed(let afterDoctype) = scan {
-            parent.children.append(PrettyNode(kind: .other, raw: String(markup[cursor..<afterDoctype])))
-            cursor = afterDoctype
-            continue
-          }
-          if case .unclosed = scan {
-            parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor..<endIdx])))
-            break
-          }
-        }
-        // A tag runs to the first `>` outside a quoted value (raw UTF-8 bytes so
-        // combining marks or matras after `>`, `"`, or `'` never fuse delimiters).
-        var end = utf8.index(after: cursor)
-        var quote: UInt8?
-        while end < endIdx {
-          let byte = utf8[end]
-          if let open = quote {
-            if byte == open { quote = nil }
-          } else if byte == 0x22 || byte == 0x27 {  // '"' or '\''
-            quote = byte
-          } else if byte == 0x3E {  // '>'
-            break
-          }
-          utf8.formIndex(after: &end)
-        }
-        guard end < endIdx else {
-          // An unfinished tag is text, as written.
-          parent.children.append(PrettyNode(kind: .text, raw: String(markup[cursor..<endIdx])))
-          break
-        }
-        let closeGT = end
-        end = utf8.index(after: end)
-        let tag = String(markup[cursor..<end])
-        let isDeclaration = hasPrefix(bangOpen, at: cursor)
-        let closing = hasPrefix(closeOpen, at: cursor)
-        let selfClosingBySlash = !closing && closeGT > cursor && utf8[utf8.index(before: closeGT)] == 0x2F
-        let nameStart = utf8.index(cursor, offsetBy: closing ? 2 : 1)
-        var nameEnd = nameStart
-        while nameEnd < closeGT {
-          let b = utf8[nameEnd]
-          if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x2F || b == 0x3E {
-            break
-          }
-          utf8.formIndex(after: &nameEnd)
-        }
-        let name = String(markup[nameStart..<nameEnd])
-        cursor = end
-        if isDeclaration {
-          parent.children.append(PrettyNode(kind: .other, raw: tag))
-          continue
-        }
-        if closing {
+        let tei = ns.consume(info, token: token)
+        let name = info.rawName
+        var tag = String(token)
+        if info.isClosing {
           if let index = stack.lastIndex(where: { $0.name == name }), index > 0 {
             stack[index].close = tag
             for k in stride(from: stack.count - 1, through: index, by: -1) {
@@ -1159,7 +1085,7 @@
               root.children = []
               return root
             }
-            let cut = PrettyNode(kind: .element, name: name, raw: "")
+            let cut = PrettyNode(kind: .element, name: name, raw: "", isTEI: tei)
             cut.children = parent.children
             cut.close = tag
             cut.height = parent.height
@@ -1173,14 +1099,21 @@
           root.children = []
           return root
         }
-        let local: String
-        if let colon = name.utf8.lastIndex(of: 0x3A) {
-          local = String(name[name.utf8.index(after: colon)...])
-        } else {
-          local = name
+        let empty = tei && TEIMarkup.emptyElements.contains(info.name)
+        let selfClosing = info.isSelfClosing || empty
+        // A paired milestone is one printed break. Its closing tag must
+        // never capture preceding text as an unmatched fragment boundary.
+        if empty && !info.isSelfClosing {
+          var next = cursor
+          if next < ranges.count, markup[ranges[next]].utf8.allSatisfy(TEIMarkup.isXMLSpace) { next += 1 }
+          if next < ranges.count, let close = TEIMarkup.tagInfo(of: markup[ranges[next]]),
+            close.isClosing, close.rawName == name
+          {
+            tag = String(markup[range.lowerBound..<ranges[next].upperBound])
+            cursor = next + 1
+          }
         }
-        let selfClosing = selfClosingBySlash || PrettyNode.empty.contains(local)
-        let element = PrettyNode(kind: .element, name: name, raw: tag, selfClosing: selfClosing)
+        let element = PrettyNode(kind: .element, name: name, raw: tag, selfClosing: selfClosing, isTEI: tei)
         parent.children.append(element)
         if selfClosing {
           if parent.height < 1 { parent.height = 1 }

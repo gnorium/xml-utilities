@@ -182,7 +182,13 @@
             if let span = spans[ObjectIdentifier(el)] {
               spanEntries.append((span, index))
               if isToken && !frame.inheritedTokenAncestor {
-                tokenIndicesByRange[span, default: []].append(index)
+                if el.isMathML && mathTokens.contains(el.name) {
+                  for symbol in el.projectedSymbols {
+                    tokenIndicesByRange[symbol, default: []].append(index)
+                  }
+                } else {
+                  tokenIndicesByRange[span, default: []].append(index)
+                }
               }
             } else if let start = el.projectedStart {
               projectedStarts.append((start, index))

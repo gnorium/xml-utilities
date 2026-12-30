@@ -98,8 +98,16 @@
         let metricsText = [block.frameWidth, block.frameHeight, block.body]
           .map(formatCoordinate)
           .joined(separator: ",")
+        // Identical layout bytes can resolve to different zones under different
+        // surface bindings. Derived blocks also take their side from the label.
+        let prefixes = block.namespaceBindings.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+        var context = "\(block.id.utf8.count):\(block.id)|\(block.recto ? "r" : "v")|"
+        for prefix in prefixes {
+          let uri = block.namespaceBindings[prefix] ?? ""
+          context += "\(prefix.utf8.count):\(prefix)=\(uri.utf8.count):\(uri)\n"
+        }
         textBlockField =
-          "1|\(block.derived ? "1" : "0")|\(pointsText)|\(fractionsText)|\(metricsText)|"
+          "1|\(context.utf8.count):\(context)|\(block.derived ? "1" : "0")|\(pointsText)|\(fractionsText)|\(metricsText)|"
           + "\(block.layout.utf8.count):\(block.layout)|\(boundsText)|"
           + "\(block.surfaceRendition.utf8.count):\(block.surfaceRendition)"
       } else {
