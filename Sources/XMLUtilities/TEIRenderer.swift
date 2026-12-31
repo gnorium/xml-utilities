@@ -5819,16 +5819,47 @@ public enum TEIRenderer {
     /// them. Reading one page is cheap enough to do at native size.
     /// Allowlists safe HTTP(S) and same-origin relative URLs for `<use href>` and `<img src>`,
     /// rejecting `javascript:`, `data:`, protocol-relative `//`, backslashes, and control bytes.
+    private static let httpsSchemeBytes: [UInt8] = Array("https://".utf8)
+    private static let httpSchemeBytes: [UInt8] = Array("http://".utf8)
+
+    private static func hasASCIICaseInsensitivePrefix(
+      _ bytes: [UInt8],
+      _ lowercaseASCIIPrefix: [UInt8]
+    ) -> Bool {
+      guard bytes.count >= lowercaseASCIIPrefix.count else { return false }
+      for i in 0..<lowercaseASCIIPrefix.count {
+        let b = bytes[i]
+        let lower = (b >= 0x41 && b <= 0x5A) ? (b &+ 0x20) : b
+        if lower != lowercaseASCIIPrefix[i] {
+          return false
+        }
+      }
+      return true
+    }
+
+    private static func hasNonEmptyHTTPAuthority(_ bytes: [UInt8], prefixLength: Int) -> Bool {
+      guard bytes.count > prefixLength else { return false }
+      let first = bytes[prefixLength]
+      return first != 0x2F && first != 0x3F && first != 0x23  // '/', '?', '#'
+    }
+
     public static func isSafeURL(_ url: String, allowFragment: Bool = true) -> Bool {
       let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty, trimmed == url else { return false }
-      for byte in trimmed.utf8 {
+      let bytes = Array(url.utf8)
+      guard !bytes.isEmpty, trimmed.utf8.elementsEqual(bytes) else { return false }
+      for byte in bytes {
         if byte <= 0x20 || byte == 0x7F || byte == 0x5C { return false }
         if !allowFragment && byte == 0x23 { return false }  // '#'
       }
-      let lower = trimmed.lowercased()
-      if lower.hasPrefix("https://") || lower.hasPrefix("http://") { return true }
-      if trimmed.hasPrefix("/") && !trimmed.hasPrefix("//") { return true }
+      if hasASCIICaseInsensitivePrefix(bytes, httpsSchemeBytes) {
+        return hasNonEmptyHTTPAuthority(bytes, prefixLength: httpsSchemeBytes.count)
+      }
+      if hasASCIICaseInsensitivePrefix(bytes, httpSchemeBytes) {
+        return hasNonEmptyHTTPAuthority(bytes, prefixLength: httpSchemeBytes.count)
+      }
+      if bytes[0] == 0x2F {
+        return !(bytes.count >= 2 && (bytes[1] == 0x2F || bytes[1] == 0x5C))
+      }
       return false
     }
 

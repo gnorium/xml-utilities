@@ -364,4 +364,116 @@ final class TEISecurityPolicyTests: XCTestCase {
     XCTAssertNotNil(TEISecurityPolicy.validate("<dimensions><script>alert(1)</script></dimensions>", context: .page))
     XCTAssertNotNil(TEISecurityPolicy.validate("<teiHeader><dimensions><script>alert(1)</script></dimensions></teiHeader>", context: .header))
   }
+
+  // MARK: - Combining-Mark URI/CSS Sanitization & Empty Rendition Scheme
+
+  func testRejectsCombiningMarkProtocolRelativeAndBackslashURIBypasses() {
+    let hostileURIs = [
+      #"<ref target="//&#x0301;evil.example/payload">x</ref>"#,
+      #"<ref target="/\&#x0301;evil.example/payload">x</ref>"#,
+      #"<ref target="/safe\&#x0301;evil">x</ref>"#,
+      #"<ref target="https://evil.example/\&#x0301;x">x</ref>"#,
+      #"<ref target="https:///&#x0301;evil.example">x</ref>"#,
+      #"<ref target="http:///&#x0301;evil.example">x</ref>"#,
+      #"<ref target="https://">x</ref>"#,
+      #"<ref target="http://">x</ref>"#,
+      #"<ref target="urn:uuid:">x</ref>"#,
+      ##"<ref target="#s1 &#x0301;javascript:alert(1)">x</ref>"##,
+      ##"<graphic url="//&#x0301;evil.example/img.png"/>"##,
+      ##"<pb n="1" facs="/\&#x0301;evil.example/p1.jpg"/>"##,
+    ]
+    for payload in hostileURIs {
+      XCTAssertNotNil(
+        TEISecurityPolicy.validate(payload, context: .page),
+        "Expected rejection for combining-mark URI payload: \(payload)")
+    }
+
+    // Direct UTF-8 byte checks in TEIRenderer.isSafeURL.
+    XCTAssertFalse(TEIRenderer.isSafeURL("//\u{0301}evil.example/p.jpg"))
+    XCTAssertFalse(TEIRenderer.isSafeURL("/\\\u{0301}evil.example/p.jpg"))
+    XCTAssertFalse(TEIRenderer.isSafeURL("/images\\\u{0301}p.jpg"))
+    XCTAssertFalse(TEIRenderer.isSafeURL("https:///\u{0301}evil.example"))
+    XCTAssertFalse(TEIRenderer.isSafeURL("http:///\u{0301}evil.example"))
+    XCTAssertFalse(TEIRenderer.isSafeURL("https://"))
+    XCTAssertFalse(TEIRenderer.isSafeURL("http://"))
+    XCTAssertFalse(TEIRenderer.isSafeURL("/path#frag", allowFragment: false))
+    XCTAssertTrue(TEIRenderer.isSafeURL("https://example.org/iiif/p1/full/max/0/default.jpg"))
+    XCTAssertTrue(TEIRenderer.isSafeURL("HTTPS://example.org/iiif/p1"))
+    XCTAssertTrue(TEIRenderer.isSafeURL("http://example.org/iiif/p1"))
+    XCTAssertTrue(TEIRenderer.isSafeURL("/images/p1.svg"))
+    XCTAssertTrue(TEIRenderer.isSafeURL("/"))
+    XCTAssertTrue(TEIRenderer.isSafeURL("/path#frag", allowFragment: true))
+  }
+
+  func testRejectsCombiningMarkCSSSanitizationBypasses() {
+    let hostileCSSPayloads = [
+      #"<p style="background:url(&#x0301;'https://evil.example/x.png')">x</p>"#,
+      #"<p style="background:url( &#x0301;'https://evil.example/x.png')">x</p>"#,
+      #"<p style="background:\&#x0301;75 rl(https://evil.example/x.png)">x</p>"#,
+      #"<p style="background:u/*&#x0301;*/&#x0301;rl(https://evil.example/x.png)">x</p>"#,
+      #"<p style="width:expression(&#x0301;alert(1))">x</p>"#,
+      #"<p style="@import&#x0301; 'https://evil.example/x.css'">x</p>"#,
+      #"<p style="@charset&#x0301; 'utf-8'">x</p>"#,
+      #"<p style="background:image-set(&#x0301;'x.png' 1x)">x</p>"#,
+      #"<p style="background:-webkit-image-set(&#x0301;'x.png' 1x)">x</p>"#,
+      #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><encodingDesc><tagsDecl><rendition xml:id="r1" scheme="css">background:u/*&#x0301;*/&#x0301;rl(https://evil.example/track.png)</rendition></tagsDecl></encodingDesc></teiHeader><text><body/></text></TEI>"#,
+      "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><teiHeader><encodingDesc><tagsDecl><rendition xml:id=\"r1\" scheme=\"css\"><![CDATA[background:url(\u{0301}'https://evil.example/track.png')]]></rendition></tagsDecl></encodingDesc></teiHeader><text><body/></text></TEI>",
+    ]
+    for payload in hostileCSSPayloads {
+      XCTAssertNotNil(
+        TEISecurityPolicy.validate(payload, context: .page),
+        "Expected rejection for combining-mark CSS payload: \(payload)")
+    }
+  }
+
+  func testValidatesCSSInEmptyWhitespaceAndCaseInsensitiveRenditionScheme() {
+    func renditionDoc(schemeAttr: String, body: String) -> String {
+      """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <teiHeader><encodingDesc><tagsDecl>
+          <rendition xml:id="r1"\(schemeAttr)>\(body)</rendition>
+        </tagsDecl></encodingDesc></teiHeader>
+        <text><body/></text>
+      </TEI>
+      """
+    }
+
+    let cssSchemes = [
+      #" scheme="""#,
+      #" scheme="   ""#,
+      #" scheme=" CSS ""#,
+      "",
+    ]
+    for attr in cssSchemes {
+      XCTAssertNotNil(
+        TEISecurityPolicy.validate(
+          renditionDoc(schemeAttr: attr, body: "background:url(https://evil.example/p.png)"),
+          context: .document
+        ),
+        "Expected rejection for executable CSS in <rendition\(attr)>"
+      )
+      XCTAssertNotNil(
+        TEISecurityPolicy.validate(
+          renditionDoc(schemeAttr: attr, body: "<![CDATA[background:url(javascript:alert(1))]]>"),
+          context: .document
+        ),
+        "Expected rejection for CDATA CSS in <rendition\(attr)>"
+      )
+      XCTAssertNil(
+        TEISecurityPolicy.validate(
+          renditionDoc(schemeAttr: attr, body: "font-style:italic;font-size:1.1em"),
+          context: .document
+        ),
+        "Expected safe CSS to pass in <rendition\(attr)>"
+      )
+    }
+
+    // Non-CSS prose schemes remain allowed without CSS validation.
+    XCTAssertNil(
+      TEISecurityPolicy.validate(
+        renditionDoc(schemeAttr: #" scheme="free""#, body: "Set in italic type (see url(note))."),
+        context: .document
+      )
+    )
+  }
 }

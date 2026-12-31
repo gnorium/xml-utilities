@@ -446,6 +446,87 @@
 
     // MARK: - Attribute & Value Validators
 
+    private static let cssCommentOpenBytes: [UInt8] = [0x2F, 0x2A]   // "/*"
+    private static let cssCommentCloseBytes: [UInt8] = [0x2A, 0x2F]  // "*/"
+    private static let forbiddenCSSPatterns: [[UInt8]] = [
+      Array("url(".utf8),
+      Array("expression(".utf8),
+      Array("@import".utf8),
+      Array("@charset".utf8),
+      Array("javascript:".utf8),
+      Array("vbscript:".utf8),
+      Array("data:".utf8),
+      Array("behavior:".utf8),
+      Array("-moz-binding".utf8),
+      Array("image-set(".utf8),
+      Array("-webkit-image-set(".utf8),
+    ]
+    private static let urnUUIDPrefixBytes: [UInt8] = Array("urn:uuid:".utf8)
+    private static let httpsPrefixBytes: [UInt8] = Array("https://".utf8)
+    private static let httpPrefixBytes: [UInt8] = Array("http://".utf8)
+
+    private static func asciiLowercasedByte(_ byte: UInt8) -> UInt8 {
+      (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 0x20) : byte
+    }
+
+    private static func isASCIIWhitespaceByte(_ byte: UInt8) -> Bool {
+      byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0C
+    }
+
+    private static func containsBytes(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+      let needleCount = needle.count
+      guard needleCount > 0 else { return true }
+      guard haystack.count >= needleCount else { return false }
+      let limit = haystack.count - needleCount
+      let first = needle[0]
+      var i = 0
+      while i <= limit {
+        if haystack[i] == first {
+          var j = 1
+          while j < needleCount && haystack[i + j] == needle[j] {
+            j += 1
+          }
+          if j == needleCount {
+            return true
+          }
+        }
+        i += 1
+      }
+      return false
+    }
+
+    private static func hasASCIICaseInsensitivePrefix(
+      _ bytes: [UInt8],
+      _ lowercaseASCIIPrefix: [UInt8]
+    ) -> Bool {
+      guard bytes.count >= lowercaseASCIIPrefix.count else { return false }
+      for i in 0..<lowercaseASCIIPrefix.count {
+        if asciiLowercasedByte(bytes[i]) != lowercaseASCIIPrefix[i] {
+          return false
+        }
+      }
+      return true
+    }
+
+    private static func isCSSRenditionScheme(_ scheme: String?) -> Bool {
+      guard let scheme else { return true }
+      let bytes = Array(scheme.utf8)
+      var start = 0
+      var end = bytes.count
+      while start < end && isASCIIWhitespaceByte(bytes[start]) {
+        start += 1
+      }
+      while end > start && isASCIIWhitespaceByte(bytes[end - 1]) {
+        end -= 1
+      }
+      let len = end - start
+      if len == 0 { return true }
+      return len == 3
+        && asciiLowercasedByte(bytes[start]) == 0x63      // 'c'
+        && asciiLowercasedByte(bytes[start + 1]) == 0x73  // 's'
+        && asciiLowercasedByte(bytes[start + 2]) == 0x73  // 's'
+    }
+
     private static func validateCSSValue(
       _ value: String,
       allowNewlines: Bool,
@@ -453,7 +534,7 @@
     ) -> String? {
       for scalar in value.unicodeScalars {
         let v = scalar.value
-        if v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+        if v == 0x7F || (v >= 0x80 && v <= 0x9F) || v == 0xFFFE || v == 0xFFFF {
           return "Disallowed control character in \(contextLabel)."
         }
         if v < 0x20 {
@@ -463,39 +544,22 @@
           return "Disallowed control character in \(contextLabel)."
         }
       }
-      if value.contains("\\") {
+      let rawBytes = Array(value.utf8)
+      if rawBytes.contains(0x5C) {
         return "CSS escape sequences are not allowed in \(contextLabel)."
       }
-      if value.contains("/*") || value.contains("*/") {
+      if containsBytes(rawBytes, cssCommentOpenBytes) || containsBytes(rawBytes, cssCommentCloseBytes) {
         return "CSS comments are not allowed in \(contextLabel)."
       }
-      var compact = ""
-      compact.reserveCapacity(value.utf8.count)
-      for scalar in value.unicodeScalars {
-        let v = scalar.value
-        if v == 0x20 || v == 0x09 || v == 0x0A || v == 0x0D || v == 0x0C {
+      var compactBytes: [UInt8] = []
+      compactBytes.reserveCapacity(rawBytes.count)
+      for byte in rawBytes {
+        if isASCIIWhitespaceByte(byte) {
           continue
         }
-        if v >= 0x41 && v <= 0x5A, let lowered = UnicodeScalar(v + 0x20) {
-          compact.unicodeScalars.append(lowered)
-        } else {
-          compact.unicodeScalars.append(scalar)
-        }
+        compactBytes.append(asciiLowercasedByte(byte))
       }
-      let forbiddenPatterns = [
-        "url(",
-        "expression(",
-        "@import",
-        "@charset",
-        "javascript:",
-        "vbscript:",
-        "data:",
-        "behavior:",
-        "-moz-binding",
-        "image-set(",
-        "-webkit-image-set(",
-      ]
-      for pattern in forbiddenPatterns where compact.contains(pattern) {
+      for pattern in forbiddenCSSPatterns where containsBytes(compactBytes, pattern) {
         return "Disallowed CSS construct in \(contextLabel)."
       }
       return nil
@@ -508,20 +572,20 @@
     ) -> String? {
       for scalar in value.unicodeScalars {
         let v = scalar.value
-        if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+        if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) || v == 0xFFFE || v == 0xFFFF || v == 0xFEFF {
           return "Disallowed control character in \(safeToken(name)) attribute."
         }
         if scalar.properties.isWhitespace && v != 0x20 {
           return "Disallowed whitespace character in \(safeToken(name)) attribute."
         }
       }
-      let tokens = value.split(whereSeparator: \.isWhitespace)
-      for rawToken in tokens {
-        let token = String(rawToken)
-        if token.contains("\\") {
+      let rawBytes = Array(value.utf8)
+      for slice in rawBytes.split(separator: 0x20, omittingEmptySubsequences: true) {
+        let tokenBytes = Array(slice)
+        if tokenBytes.contains(0x5C) {
           return "Disallowed URI in \(safeToken(name)) attribute."
         }
-        if isAllowedURIToken(token, allowPlainIdentifier: allowPlainIdentifierTokens) {
+        if isAllowedURITokenBytes(tokenBytes, allowPlainIdentifier: allowPlainIdentifierTokens) {
           continue
         }
         return "Disallowed URI in \(safeToken(name)) attribute."
@@ -529,37 +593,41 @@
       return nil
     }
 
-    private static func isAllowedURIToken(_ token: String, allowPlainIdentifier: Bool) -> Bool {
-      if token.hasPrefix("#") {
-        return token.count > 1
+    private static func isAllowedURITokenBytes(_ bytes: [UInt8], allowPlainIdentifier: Bool) -> Bool {
+      guard !bytes.isEmpty else { return false }
+      if bytes.contains(0x5C) {
+        return false
       }
-      if token.hasPrefix("/") {
-        return !token.hasPrefix("//") && !token.hasPrefix("/\\")
+      if bytes[0] == 0x23 {  // '#'
+        return bytes.count > 1
       }
-      let lower = token.lowercased()
-      if lower.hasPrefix("urn:uuid:") {
-        return token.count > 9
+      if bytes[0] == 0x2F {  // '/'
+        return !(bytes.count >= 2 && (bytes[1] == 0x2F || bytes[1] == 0x5C))
       }
-      if lower.hasPrefix("https://") {
-        return hasNonEmptyHTTPAuthority(afterSchemePrefix: token.dropFirst(8))
+      if hasASCIICaseInsensitivePrefix(bytes, urnUUIDPrefixBytes) {
+        return bytes.count > urnUUIDPrefixBytes.count
       }
-      if lower.hasPrefix("http://") {
-        return hasNonEmptyHTTPAuthority(afterSchemePrefix: token.dropFirst(7))
+      if hasASCIICaseInsensitivePrefix(bytes, httpsPrefixBytes) {
+        return hasNonEmptyHTTPAuthority(bytes, prefixLength: httpsPrefixBytes.count)
+      }
+      if hasASCIICaseInsensitivePrefix(bytes, httpPrefixBytes) {
+        return hasNonEmptyHTTPAuthority(bytes, prefixLength: httpPrefixBytes.count)
       }
       if allowPlainIdentifier {
-        return isPlainIdentifierToken(token)
+        return isPlainIdentifierTokenBytes(bytes)
       }
       return false
     }
 
-    private static func hasNonEmptyHTTPAuthority(afterSchemePrefix rest: Substring) -> Bool {
-      guard let first = rest.unicodeScalars.first else { return false }
-      return first != "/" && first != "?" && first != "#"
+    private static func hasNonEmptyHTTPAuthority(_ bytes: [UInt8], prefixLength: Int) -> Bool {
+      guard bytes.count > prefixLength else { return false }
+      let first = bytes[prefixLength]
+      return first != 0x2F && first != 0x3F && first != 0x23  // '/', '?', '#'
     }
 
-    private static func isPlainIdentifierToken(_ token: String) -> Bool {
-      guard !token.isEmpty else { return false }
-      for b in token.utf8 {
+    private static func isPlainIdentifierTokenBytes(_ bytes: [UInt8]) -> Bool {
+      guard !bytes.isEmpty else { return false }
+      for b in bytes {
         let isAlphaNum = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
         let isPunct = b == 0x5F || b == 0x2D || b == 0x2E || b == 0x2C  // _ - . ,
         if !isAlphaNum && !isPunct {
@@ -721,7 +789,7 @@
           }
           isFormula = (elementName == "formula")
           isCSSRendition = (elementName == "rendition")
-            && (attributeDict["scheme"] == nil || attributeDict["scheme"]?.lowercased() == "css")
+            && TEISecurityPolicy.isCSSRenditionScheme(attributeDict["scheme"])
         } else if ns == TEISecurityPolicy.mathMLNamespace {
           guard formulaDepth > 0 else {
             fail(parser, "MathML element <\(TEISecurityPolicy.safeToken(elementName))> is only allowed inside <formula>.")
