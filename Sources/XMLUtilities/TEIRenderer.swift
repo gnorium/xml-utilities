@@ -1208,9 +1208,13 @@ public enum TEIRenderer {
     /// the structure check lay its scan's text block on, its gilt drawn
     /// off its lettering; as filed, before Integration, it is its leaf.
     public var typeArea: TEIPageTypeArea? {
-      Self.leafTypeArea(of: textBlock, lines: lines)
-        ?? Self.typeArea(
-          renditions: renditions, textBlock: textBlock, workPage: workPage, first: lines.first, lines: lines)
+      let read = lines
+      if let leaf = Self.leafTypeArea(of: textBlock, lines: read) { return leaf }
+      let direction = TEIRenderer.pageLayoutDirection(
+        documentLanguage: documentLanguage, renditions: renditions, lines: read)
+      return Self.typeArea(
+        renditions: renditions, textBlock: textBlock, workPage: workPage, first: read.first, lines: read,
+        writingMode: direction.writingMode, isRTL: direction.isRTL)
     }
 
     /// The page's scan's width in the em the page is set in (TEIView's
@@ -1269,7 +1273,8 @@ public enum TEIRenderer {
 
     static func typeArea(
       renditions: [String: String], textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?,
-      first: TEILine?, lines: [TEILine] = []
+      first: TEILine?, lines: [TEILine] = [],
+      writingMode: TEIRenderer.PageWritingMode = .horizontalTB, isRTL: Bool? = nil
     ) -> TEIPageTypeArea? {
       guard let work = TEIRendition.typeArea(in: renditions) ?? textBlock?.typeArea else { return nil }
       var page: (width: Double, height: Double)?
@@ -1279,7 +1284,7 @@ public enum TEIRenderer {
       {
         page = (textBlock.paperWidth / work.body, textBlock.paperHeight / work.body)
       }
-      let inset = page == nil ? firstLineInset(first, in: textBlock, work: work) : 0
+      let inset = (page == nil && !writingMode.isVertical) ? firstLineInset(first, in: textBlock, work: work) : 0
       let recto = textBlock?.recto ?? true
       var inner = work.inner
       var outer = work.outer
@@ -1289,8 +1294,8 @@ public enum TEIRenderer {
       // corresponding physical page margin up to its own measured leaf's
       // margin so `.tei-page-text` (`overflow-x: auto`) never clips authentic
       // marginal ink that sits inside the leaf.
-      let isRTL = TEIRenderer.isFirstStrongRTL(lines)
-      let hanging = hangingMargins(in: lines, measure: work.measure, isRTL: isRTL)
+      let resolvedRTL = isRTL ?? (writingMode.isVertical ? false : TEIRenderer.isFirstStrongRTL(lines))
+      let hanging = hangingMargins(in: lines, measure: work.measure, writingMode: writingMode, isRTL: resolvedRTL)
       if hanging.left > 0, let block = textBlock, !block.derived, let margins = block.margins, work.body > 0 {
         let leafLeft = margins.left / work.body
         let currentLeft = recto ? inner : outer
@@ -1313,14 +1318,18 @@ public enum TEIRenderer {
     }
 
     private static func hangingMargins(
-      in lines: [TEILine], measure: Double, isRTL: Bool
+      in lines: [TEILine], measure: Double, writingMode: TEIRenderer.PageWritingMode, isRTL: Bool
     ) -> (left: Double, right: Double) {
       var deepestLeft = 0.0
       var deepestRight = 0.0
+      let isVertical = writingMode.isVertical
       for line in lines {
         let setting = TEIRendition.Setting(line.rend)
+        // Under vertical writing modes, logical `margin-inline-start` runs along
+        // the vertical top-to-bottom inline axis rather than horizontal margins,
+        // so only physical `margin-left` widens horizontal page margins.
         let entry: (length: TEIRendition.Length, isLogical: Bool)?
-        if let logical = setting.length("margin-inline-start") {
+        if !isVertical, let logical = setting.length("margin-inline-start") {
           entry = (logical, true)
         } else if let physical = setting.length("margin-left") {
           entry = (physical, false)
@@ -1484,14 +1493,17 @@ public enum TEIRenderer {
     /// leaf (`leafTypeArea`). A line with a box or a place down of
     /// its own (`lineSetting`) keeps it. A page with no type area, or whose
     /// leaf is not kept, leaves its lines as they are.
-    static func placedByZone(_ lines: [TEILine], typeArea: TEIPageTypeArea?, textBlock: TEITextBlock?) -> [TEILine] {
+    static func placedByZone(
+      _ lines: [TEILine], typeArea: TEIPageTypeArea?, textBlock: TEITextBlock?,
+      writingMode: TEIRenderer.PageWritingMode = .horizontalTB, isRTL: Bool = false
+    ) -> [TEILine] {
       guard let typeArea, let block = textBlock, block.frameWidth > 0, block.frameHeight > 0, let leaf = block.leafBox,
-        leaf.right > leaf.left
+        leaf.right > leaf.left, leaf.bottom > leaf.top
       else { return lines }
       let leafWidth = typeArea.pageWidth > 0 ? typeArea.pageWidth : typeArea.left + typeArea.measure + typeArea.right
       let scale = leafWidth / (leaf.right - leaf.left)
       let placesLines = !lines.contains(where: isMainText)
-      var bottom: Double?
+      var blockCursor: Double?
       var lastPlaced = false
       return lines.map { line in
         let zone: TEIZone
@@ -1517,31 +1529,49 @@ public enum TEIRenderer {
         let top = box.y / 100 * block.frameHeight
         let width = box.width / 100 * block.frameWidth
         let height = box.height / 100 * block.frameHeight
-        let down = bottom.map { (top - $0) * scale } ?? ((top - leaf.top) * scale - typeArea.head)
-        bottom = top + height
-        // A line of capitals (gilt lettering) is set at its ink's size: its
-        // cap height its box's height (`capHeight`), its box and place then
-        // in that size's em, its line its box's height (in rem, the page's
-        // em: the face's ascent and descent then leave its capitals' top
-        // within 0.04 em of the box's); any other line, or one whose size
-        // is past the type sizes a page may set, at the page's size.
+        let inlineSizeEm = (writingMode.isVertical ? height : width) * scale
+        let blockSizeEm = (writingMode.isVertical ? width : height) * scale
+        let inlineStartEm: Double
+        let blockStartEm: Double
+        switch writingMode {
+        case .horizontalTB:
+          inlineStartEm = isRTL
+            ? (leaf.right - (left + width)) * scale - typeArea.right
+            : (left - leaf.left) * scale - typeArea.left
+          blockStartEm = blockCursor.map { (top - $0) * scale } ?? ((top - leaf.top) * scale - typeArea.head)
+          blockCursor = top + height
+        case .verticalLR:
+          inlineStartEm = (top - leaf.top) * scale - typeArea.head
+          blockStartEm = blockCursor.map { (left - $0) * scale } ?? ((left - leaf.left) * scale - typeArea.left)
+          blockCursor = left + width
+        case .verticalRL:
+          inlineStartEm = (top - leaf.top) * scale - typeArea.head
+          blockStartEm = blockCursor.map { ($0 - (left + width)) * scale }
+            ?? ((leaf.right - (left + width)) * scale - typeArea.right)
+          blockCursor = left
+        }
+        // A line of cased capitals (gilt lettering) is set at its ink's size:
+        // its cap height its box's cross-axis thickness (`capHeight`), its box
+        // and place then in that size's em, its line its box's thickness (in
+        // rem, the page's em); uncased scripts or out-of-range sizes stay at
+        // the page's size.
         let size =
           isLine && TEIRendition.css(from: line.rend, only: ["font-size"]).isEmpty
-            && line.text.contains(where: \.isLetter) && !line.text.contains(where: \.isLowercase)
-            && TEIRendition.fontSizes.contains(height * scale / Self.capHeight)
-          ? height * scale / Self.capHeight : nil
+            && line.text.contains(where: \.isUppercase) && !line.text.contains(where: \.isLowercase)
+            && TEIRendition.fontSizes.contains(blockSizeEm / Self.capHeight)
+          ? blockSizeEm / Self.capHeight : nil
         func length(_ value: Double) -> String { TEIRendition.Length(value: value, unit: "em").text }
         func em(_ value: Double) -> String { length(value / (size ?? 1)) }
-        let downEm = em(down)
-        let downLength =
-          TEIRendition.valid(property: "margin-block-start", value: downEm)
-          ? downEm : TEIRendition.Length(value: down, unit: "rem").text
+        let blockStartEmText = em(blockStartEm)
+        let blockStartLength =
+          TEIRendition.valid(property: "margin-block-start", value: blockStartEmText)
+          ? blockStartEmText : TEIRendition.Length(value: blockStartEm, unit: "rem").text
         let setting =
           (isLine ? "text-align:center;" : "") + (size.map {
-            "font-size:\(length($0));line-height:\(TEIRendition.Length(value: height * scale, unit: "rem").text);"
+            "font-size:\(length($0));line-height:\(TEIRendition.Length(value: blockSizeEm, unit: "rem").text);"
           } ?? "")
-          + "inline-size:\(em(width * scale));block-size:\(em(height * scale));"
-          + "margin-inline-start:\(em((left - leaf.left) * scale - typeArea.left));margin-block-start:\(downLength)"
+          + "inline-size:\(em(inlineSizeEm));block-size:\(em(blockSizeEm));"
+          + "margin-inline-start:\(em(inlineStartEm));margin-block-start:\(blockStartLength)"
         let baseRend = isLine ? stripHorizontalPlacement(from: line.rend) : line.rend
         let keepOpensParagraph = (isLine || lastPlaced) ? false : line.opensParagraph
         lastPlaced = true
@@ -2387,10 +2417,15 @@ public enum TEIRenderer {
         let read = lines(
           in: renderSource, ancestors: ancestors, highlights: highlights, marksWords: marksWords, zones: zones,
           renditions: renditions, textBlock: textBlock, documentLanguage: documentLanguage)
+        let direction = pageLayoutDirection(
+          documentLanguage: documentLanguage, renditions: renditions, lines: read)
         let area = TEIPage.leafTypeArea(of: textBlock, lines: read)
           ?? TEIPage.typeArea(
-            renditions: renditions, textBlock: textBlock, workPage: workPage, first: read.first, lines: read)
-        return TEIPage.placedByZone(read, typeArea: area, textBlock: textBlock)
+            renditions: renditions, textBlock: textBlock, workPage: workPage, first: read.first, lines: read,
+            writingMode: direction.writingMode, isRTL: direction.isRTL)
+        return TEIPage.placedByZone(
+          read, typeArea: area, textBlock: textBlock,
+          writingMode: direction.writingMode, isRTL: direction.isRTL)
       }
     }
 
@@ -3192,6 +3227,11 @@ public enum TEIRenderer {
         if let space = ancestor.space { entry += "|space=\(space)" }
         if let type = ancestor.type { entry += "|type=\(type)" }
         if let place = ancestor.place { entry += "|place=\(place)" }
+        for key in TEIMarkup.NamespaceStack.preservedAttributeNames {
+          if let value = ancestor.attributes[key] {
+            entry += "|\(key)=\(value.utf8.count):\(value)"
+          }
+        }
         return entry
       }
     }
@@ -4402,6 +4442,7 @@ public enum TEIRenderer {
         return false
       }
       let measured = hasMeasuredLines()
+      let pageDirection = Self.pageLayoutDirection(documentLanguage: rootLanguage, renditions: renditions)
 
       func preserves(_ element: TEIMarkup.Element, inheriting inherited: Bool) -> Bool {
         switch element.attribute("xml:space") {
@@ -4771,16 +4812,111 @@ public enum TEIRenderer {
           }
         case .element(let element):
           if element.isSynthetic {
+            if !element.isTEI {
+              descend(
+                element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
+                zone: initialZone, gloss: gloss, opened: opened)
+              continue
+            }
+            if isOwnersMark(element) { continue }
+            switch element.name {
+            case "standOff", "teiHeader", "facsimile", "tagsDecl", "rendition", "figDesc", "desc":
+              continue
+            default:
+              break
+            }
             let syntheticLineBlocks: Set<String> = [
               "p", "ab", "l", "lg", "head", "div", "item", "note", "fw", "speaker", "stage", "cell",
               "titlePart", "byline", "docImprint", "epigraph", "argument", "imprimatur", "entry",
             ]
-            let closesBlock = element.closedInFragment && element.isTEI && syntheticLineBlocks.contains(element.name)
-            var inheritedKind = kind
-            if element.isTEI {
-              if isOwnersMark(element) { continue }
+            let closesBlock = element.closedInFragment && syntheticLineBlocks.contains(element.name)
+            let ownRend = setting(of: element)
+            switch element.name {
+            case "hi":
+              let initial = ownRend.split(whereSeparator: \.isWhitespace).contains("initial")
+              descend(
+                element, kind: kind, rend: rend, inlineRend: joined(ownRend),
+                alternative: alternative, zone: initial ? zone(of: element) : initialZone, gloss: gloss,
+                opened: opened)
+            case "del", "add":
+              descend(
+                element, kind: kind, rend: rend, inlineRend: joined(element.name),
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: opened)
+            case "supplied":
+              descend(
+                element, kind: kind, rend: rend, inlineRend: joined("supplied"),
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: opened)
+            case "unclear":
+              let inline = TEIRendition.asInline(ownRend)
+              descend(
+                element, kind: kind, rend: rend,
+                inlineRend: inline.isEmpty ? inlineRend : joined(inline),
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: opened)
+            case "pc":
+              descend(
+                element, kind: kind, rend: rend,
+                inlineRend: ownRend.isEmpty ? inlineRend : joined(ownRend),
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: opened)
+            case "seg":
+              let inline = element.attribute("facs").isEmpty ? ownRend : TEIRendition.asInline(ownRend)
+              descend(
+                element, kind: kind, rend: rend,
+                inlineRend: inline.isEmpty ? inlineRend : joined(inline),
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: opened)
+            case "g" where TEIRenderer.ligatures.contains(String(element.attribute("ref").drop { $0 == "#" })):
+              descend(
+                element, kind: kind, rend: rend, inlineRend: joined(TEIRenderer.ligature),
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: opened)
+            case "ab":
+              let entry = lines.count
+              let cascaded = TEIRendition.cascade(rend, TEIRenderer.blockSetting(of: ownRend), .block(first: false))
+              let continued = TEIRendition.laterLine(cascaded)
+              let type = TEIRenderer.typeSetting(of: ownRend)
+              let boxed = TEIRendition.drawsBox(continued)
+              let boxToken = boxed ? boxRend(continued) : ""
+              if !boxToken.isEmpty { boxStack.append(boxToken) }
+              descend(
+                element, kind: kind,
+                rend: boxed ? TEIRendition.inside(box: continued) : continued,
+                inlineRend: type.isEmpty ? inlineRend : joined(type),
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: entry,
+                onExit: {
+                  flush()
+                  Self.markReflowBreaks(
+                    in: &lines, from: entry, setting: continued, textBlock: textBlock,
+                    writingMode: pageDirection.writingMode, isRTL: pageDirection.isRTL)
+                  if element.closedInFragment {
+                    if !boxed { close(from: entry, continued) }
+                    blockPending = true
+                    lineBroken = true
+                    breakReflow = false
+                    reflowBreakOnNextLB = false
+                    if !boxToken.isEmpty { boxStack.removeLast() }
+                  }
+                })
+            case "sp":
+              let entry = lines.count
+              let cascaded = TEIRendition.cascade(rend, TEIRenderer.blockSetting(of: ownRend), .block(first: false))
+              let continued = TEIRendition.laterLine(cascaded)
+              let type = TEIRenderer.typeSetting(of: ownRend)
+              let boxed = TEIRendition.drawsBox(continued)
+              let boxToken = boxed ? boxRend(continued) : ""
+              if !boxToken.isEmpty { boxStack.append(boxToken) }
+              descend(
+                element, kind: kind,
+                rend: boxed ? TEIRendition.inside(box: continued) : continued,
+                inlineRend: type.isEmpty ? inlineRend : joined(type),
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: entry,
+                onExit: element.closedInFragment ? {
+                  flush()
+                  if !boxed { close(from: entry, continued) }
+                  if !boxToken.isEmpty { boxStack.removeLast() }
+                } : nil)
+            case "note", "p", "lg", "l", "head", "div", "speaker", "stage", "fw", "item", "docTitle", "titlePart",
+              "docImprint", "byline", "docAuthor", "docDate", "docEdition", "epigraph", "argument", "imprimatur",
+              "entry":
+              var inheritedKind = kind
               switch element.name {
-              case "standOff", "teiHeader", "facsimile", "tagsDecl", "rendition", "figDesc", "desc": continue
               case "note": inheritedKind = .note(place: element.attribute("place"))
               case "fw": inheritedKind = .forme(.from(element.attribute("type")))
               case "head": inheritedKind = .heading
@@ -4788,15 +4924,71 @@ public enum TEIRenderer {
               case "stage": inheritedKind = .stage
               default: break
               }
+              let entry = lines.count
+              let cascaded = TEIRendition.cascade(rend, ownRend, .block(first: false))
+              let continued = TEIRendition.laterLine(cascaded)
+              let epigraph = element.name == "epigraph"
+              let bordered = !epigraph && TEIRendition.drawsBox(continued)
+              let setsBox = epigraph || bordered
+              let boxToken = epigraph ? TEIRendition.laterLine(ownRend) : (bordered ? boxRend(continued) : "")
+              if !boxToken.isEmpty { boxStack.append(boxToken) }
+              let nextRend: String
+              if epigraph {
+                nextRend = rend
+              } else if bordered {
+                nextRend = TEIRendition.inside(box: continued)
+              } else {
+                nextRend = continued
+              }
+              let isPartCarrier = (element.name == "p" || element.name == "entry") && !element.attribute("part").isEmpty
+              descend(
+                element, kind: inheritedKind, rend: nextRend, inlineRend: inlineRend,
+                alternative: alternative, zone: initialZone, gloss: gloss, opened: entry,
+                onExit: (element.closedInFragment || isPartCarrier) ? {
+                  flush()
+                  if isPartCarrier {
+                    let own = element.attribute("part")
+                    for index in entry..<lines.count {
+                      let column = lines[index].part
+                      if column.isEmpty || own == column {
+                        lines[index].part = column.isEmpty ? own : column
+                      } else {
+                        let runsOnFrom = [own, column].contains { $0 == "F" || $0 == "M" }
+                        let runsOnTo = [own, column].contains { $0 == "I" || $0 == "M" }
+                        lines[index].part = runsOnFrom && runsOnTo ? "M" : runsOnFrom ? "F" : "I"
+                      }
+                    }
+                  }
+                  if element.closedInFragment {
+                    if !setsBox { close(from: entry, continued) }
+                    if closesBlock {
+                      blockPending = true
+                      lineBroken = true
+                    }
+                    if element.name == "p" || element.name == "lg" || element.name == "note" {
+                      paragraphPending = true
+                    }
+                    if !boxToken.isEmpty { boxStack.removeLast() }
+                  }
+                } : nil)
+            default:
+              let blockPart = TEIRenderer.blockSetting(of: ownRend)
+              let typePart = TEIRenderer.typeSetting(of: ownRend)
+              let nextRend =
+                blockPart.isEmpty
+                ? rend
+                : TEIRendition.laterLine(TEIRendition.cascade(TEIRendition.laterLine(rend), blockPart, .inline))
+              descend(
+                element, kind: kind, rend: nextRend,
+                inlineRend: typePart.isEmpty ? inlineRend : joined(typePart),
+                alternative: alternative, zone: initialZone, gloss: gloss,
+                opened: blockPart.isEmpty ? opened : lines.count,
+                onExit: closesBlock ? {
+                  flush()
+                  blockPending = true
+                  lineBroken = true
+                } : nil)
             }
-            descend(
-              element, kind: inheritedKind, rend: rend, inlineRend: inlineRend, alternative: alternative,
-              zone: initialZone, gloss: gloss, opened: opened,
-              onExit: closesBlock ? {
-                flush()
-                blockPending = true
-                lineBroken = true
-              } : nil)
             continue
           }
           if !element.isTEI {
@@ -5300,7 +5492,9 @@ public enum TEIRenderer {
               gloss: glossing(element), opened: entry) {
               flush()
               if !boxed { close(from: entry, setting) }
-              Self.markReflowBreaks(in: &lines, from: entry, setting: setting, textBlock: textBlock)
+              Self.markReflowBreaks(
+                in: &lines, from: entry, setting: setting, textBlock: textBlock,
+                writingMode: pageDirection.writingMode, isRTL: pageDirection.isRTL)
               blockPending = true
               lineBroken = true
               breakReflow = false
@@ -5345,12 +5539,121 @@ public enum TEIRenderer {
       return lines
     }
 
+    /// Effective CSS writing mode for a TEI page's physical-to-logical layout
+    /// geometry (`TEIPage.placedByZone`, `TEIPage.hangingMargins`,
+    /// `TEIRenderer.markReflowBreaks`, and `TEIFacsimile.isVerticalPage`).
+    enum PageWritingMode: String, Sendable, Equatable {
+      case horizontalTB = "horizontal-tb"
+      case verticalLR = "vertical-lr"
+      case verticalRL = "vertical-rl"
+
+      var isVertical: Bool {
+        self != .horizontalTB
+      }
+    }
+
+    private static let verticalLRScripts: Set<String> = [
+      "Mong", "Phag", "Soyo", "Zanb",
+    ]
+
+    private static let verticalLRPrimaryLanguages: Set<String> = [
+      "mnc", "sjo",
+    ]
+
+    private static let rightToLeftScripts: Set<String> = [
+      "Adlm", "Arab", "Aran", "Armi", "Avst", "Chrs", "Cprt", "Elym", "Gara", "Hatr", "Hebr", "Hung",
+      "Khar", "Lydi", "Mand", "Mani", "Mend", "Merc", "Mero", "Narb", "Nbat", "Nkoo", "Orkh", "Ougr",
+      "Palm", "Phli", "Phlp", "Phnx", "Prti", "Rohg", "Samr", "Sarb", "Sidt", "Sogd", "Sogo", "Syrc",
+      "Syre", "Syrj", "Syrn", "Thaa", "Yezi",
+    ]
+
+    private static let rightToLeftPrimaryLanguages: Set<String> = [
+      "ar", "ara", "arb", "arc", "ckb", "dv", "div", "fa", "fas", "he", "heb", "iw", "ku", "ps", "pus",
+      "syr", "ur", "urd", "yi", "yid",
+    ]
+
+    private static func bcp47Parts(of tag: String) -> (primary: String, script: String?) {
+      let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+      let parts = trimmed.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "-" || $0 == "_" })
+      guard let first = parts.first, first.count >= 2, first.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+        return ("", nil)
+      }
+      var script: String?
+      for subtag in parts.dropFirst() {
+        if subtag.count <= 1 { break }
+        if subtag.count == 4 && subtag.allSatisfy({ $0.isASCII && $0.isLetter }) {
+          script = subtag.prefix(1).uppercased() + subtag.dropFirst().lowercased()
+          break
+        }
+      }
+      return (first.lowercased(), script)
+    }
+
+    private static func writingModeInRenditions(_ renditions: [String: String]) -> PageWritingMode? {
+      for key in renditions.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+        guard let value = renditions[key], !value.isEmpty else { continue }
+        let lower = value.lowercased()
+        guard lower.contains("writing-mode") else { continue }
+        for token in lower.split(whereSeparator: \.isWhitespace) where token.hasPrefix("css:writing-mode=") {
+          let mode = token.dropFirst("css:writing-mode=".count)
+          if mode == "vertical-rl" { return .verticalRL }
+          if mode == "vertical-lr" { return .verticalLR }
+        }
+        for declaration in lower.split(separator: ";") {
+          let pair = declaration.split(separator: ":", maxSplits: 1)
+          guard pair.count == 2,
+            pair[0].trimmingCharacters(in: .whitespacesAndNewlines) == "writing-mode"
+          else { continue }
+          let mode = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+          if mode == "vertical-rl" { return .verticalRL }
+          if mode == "vertical-lr" { return .verticalLR }
+        }
+      }
+      return nil
+    }
+
+    /// Resolves a page's `(writingMode, isRTL)` from its explicit renditions,
+    /// BCP 47 `documentLanguage`, and first-strong directional text in `lines`.
+    /// Shared across `TEIPage.placedByZone`, `TEIPage.typeArea`,
+    /// `TEIPage.hangingMargins`, `TEIRenderer.markReflowBreaks`, and
+    /// `TEIFacsimile.isVerticalPage`.
+    static func pageLayoutDirection(
+      documentLanguage: String, renditions: [String: String], lines: [TEILine] = []
+    ) -> (writingMode: PageWritingMode, isRTL: Bool) {
+      let parts = bcp47Parts(of: documentLanguage)
+      let writingMode: PageWritingMode
+      if let explicit = writingModeInRenditions(renditions) {
+        writingMode = explicit
+      } else if let script = parts.script, verticalLRScripts.contains(script) {
+        writingMode = .verticalLR
+      } else if parts.script == nil, verticalLRPrimaryLanguages.contains(parts.primary) {
+        writingMode = .verticalLR
+      } else {
+        writingMode = .horizontalTB
+      }
+      if writingMode.isVertical {
+        return (writingMode, false)
+      }
+      let isRTL: Bool
+      if let script = parts.script {
+        isRTL = rightToLeftScripts.contains(script) || isFirstStrongRTL(lines)
+      } else if rightToLeftPrimaryLanguages.contains(parts.primary) {
+        isRTL = true
+      } else {
+        isRTL = isFirstStrongRTL(lines)
+      }
+      return (writingMode, isRTL)
+    }
+
     /// Whether a block's setting narrows its inline measure below the page's
     /// main text block (so the text block's far edge is not this block's).
-    private static func hasNarrowedMeasure(_ setting: String) -> Bool {
+    private static func hasNarrowedMeasure(_ setting: String, isVertical: Bool = false) -> Bool {
       let s = TEIRendition.Setting(setting)
-      if s.value("inline-size") != nil || s.value("width") != nil { return true }
-      for property in ["margin-inline-end", "margin-right", "padding-inline-end", "padding-right"] {
+      if s.value("inline-size") != nil || s.value(isVertical ? "height" : "width") != nil { return true }
+      let endProperties = isVertical
+        ? ["margin-inline-end", "margin-bottom", "padding-inline-end", "padding-bottom"]
+        : ["margin-inline-end", "margin-right", "padding-inline-end", "padding-right"]
+      for property in endProperties {
         if let length = s.length(property), length.value > 0.5 { return true }
       }
       return false
@@ -5411,7 +5714,8 @@ public enum TEIRenderer {
     /// a word space would have fit in the unused room on the measure, that
     /// line opens on its own line in Reflow (`TEILine.breaksReflow`).
     private static func markReflowBreaks(
-      in lines: inout [TEILine], from entry: Int, setting: String, textBlock: TEITextBlock?
+      in lines: inout [TEILine], from entry: Int, setting: String, textBlock: TEITextBlock?,
+      writingMode: PageWritingMode = .horizontalTB, isRTL: Bool = false
     ) {
       guard lines.count - entry >= 2 else { return }
       let tokens = setting.split(whereSeparator: \.isWhitespace)
@@ -5419,7 +5723,8 @@ public enum TEIRenderer {
       let centered = tokens.contains("align(center)")
       let explicitRight = tokens.contains("align(right)")
       let explicitLeft = tokens.contains("align(left)")
-      let narrowed = hasNarrowedMeasure(setting)
+      let isVertical = writingMode.isVertical
+      let narrowed = hasNarrowedMeasure(setting, isVertical: isVertical)
 
       let blockCorners: [Double]? = {
         guard !narrowed, let tb = textBlock, !tb.derived else { return nil }
@@ -5427,42 +5732,60 @@ public enum TEIRenderer {
         return fractions.count == 8 ? fractions : nil
       }()
 
-      // Detect strong RTL script in this block so trailing room is measured on the left.
-      let isRTL = Self.isFirstStrongRTL(lines[entry..<lines.count])
+      // Detect strong RTL script in this block so horizontal trailing room is measured on the left.
+      let blockIsRTL = !isVertical && (isRTL || Self.isFirstStrongRTL(lines[entry..<lines.count]))
 
-      // Per-column extents (0..1 surface fractions) from this block's non-shared lines,
+      // Per-column inline extents (0..1 surface fractions) from this block's non-shared lines,
       // used for multi-column blocks, narrowed boxes, or pages without a measured text block.
-      var colMinLeft: [Int: Double] = [:]
-      var colMaxRight: [Int: Double] = [:]
+      var colMinStart: [Int: Double] = [:]
+      var colMaxEnd: [Int: Double] = [:]
       for index in entry..<lines.count where !lines[index].sharesLine {
         guard let z = lines[index].zone else { continue }
         let p = z.percent
         guard p.width > 0, p.height > 0 else { continue }
-        let left = p.x / 100
-        let right = (p.x + p.width) / 100
+        let start = (isVertical ? p.y : p.x) / 100
+        let end = (isVertical ? (p.y + p.height) : (p.x + p.width)) / 100
         let col = lines[index].column
-        colMinLeft[col] = min(colMinLeft[col] ?? left, left)
-        colMaxRight[col] = max(colMaxRight[col] ?? right, right)
+        colMinStart[col] = min(colMinStart[col] ?? start, start)
+        colMaxEnd[col] = max(colMaxEnd[col] ?? end, end)
       }
 
-      func edges(at y: Double, column: Int, lineLeft: Double, lineRight: Double) -> (left: Double, right: Double)? {
+      func edges(
+        at crossCoord: Double, column: Int, lineStart: Double, lineEnd: Double
+      ) -> (start: Double, end: Double)? {
         if column == 0, let f = blockCorners {
-          let topY = min(f[1], f[3])
-          let botY = max(f[5], f[7])
-          if y >= topY - 0.05 && y <= botY + 0.05 {
-            let dyL = f[7] - f[1]
-            let tL = abs(dyL) > 1e-6 ? (y - f[1]) / dyL : 0
-            let leftEdge = f[0] + tL * (f[6] - f[0])
-            let dyR = f[5] - f[3]
-            let tR = abs(dyR) > 1e-6 ? (y - f[3]) / dyR : 0
-            let rightEdge = f[2] + tR * (f[4] - f[2])
-            if rightEdge > leftEdge && lineLeft >= leftEdge - 0.05 && lineRight <= rightEdge + 0.05 {
-              return (leftEdge, rightEdge)
+          if isVertical {
+            let leftX = min(f[0], f[6])
+            let rightX = max(f[2], f[4])
+            if crossCoord >= leftX - 0.05 && crossCoord <= rightX + 0.05 {
+              let dxT = f[2] - f[0]
+              let tT = abs(dxT) > 1e-6 ? (crossCoord - f[0]) / dxT : 0
+              let topEdge = f[1] + tT * (f[3] - f[1])
+              let dxB = f[4] - f[6]
+              let tB = abs(dxB) > 1e-6 ? (crossCoord - f[6]) / dxB : 0
+              let bottomEdge = f[7] + tB * (f[5] - f[7])
+              if bottomEdge > topEdge && lineStart >= topEdge - 0.05 && lineEnd <= bottomEdge + 0.05 {
+                return (topEdge, bottomEdge)
+              }
+            }
+          } else {
+            let topY = min(f[1], f[3])
+            let botY = max(f[5], f[7])
+            if crossCoord >= topY - 0.05 && crossCoord <= botY + 0.05 {
+              let dyL = f[7] - f[1]
+              let tL = abs(dyL) > 1e-6 ? (crossCoord - f[1]) / dyL : 0
+              let leftEdge = f[0] + tL * (f[6] - f[0])
+              let dyR = f[5] - f[3]
+              let tR = abs(dyR) > 1e-6 ? (crossCoord - f[3]) / dyR : 0
+              let rightEdge = f[2] + tR * (f[4] - f[2])
+              if rightEdge > leftEdge && lineStart >= leftEdge - 0.05 && lineEnd <= rightEdge + 0.05 {
+                return (leftEdge, rightEdge)
+              }
             }
           }
         }
-        guard let left = colMinLeft[column], let right = colMaxRight[column], right > left else { return nil }
-        return (left, right)
+        guard let start = colMinStart[column], let end = colMaxEnd[column], end > start else { return nil }
+        return (start, end)
       }
 
       func endsWithHyphen(_ text: String) -> Bool {
@@ -5496,27 +5819,27 @@ public enum TEIRenderer {
         let pp = prevZone.percent
         let cp = curZone.percent
         guard pp.width > 0, pp.height > 0, cp.width > 0, cp.height > 0 else { continue }
-        let prevLeft = pp.x / 100
-        let prevRight = (pp.x + pp.width) / 100
-        let prevWidth = pp.width / 100
-        let curWidth = cp.width / 100
-        let prevMidY = (pp.y + pp.height / 2) / 100
-        guard let measure = edges(at: prevMidY, column: prev.column, lineLeft: prevLeft, lineRight: prevRight) else {
+        let prevStart = (isVertical ? pp.y : pp.x) / 100
+        let prevEnd = (isVertical ? (pp.y + pp.height) : (pp.x + pp.width)) / 100
+        let prevSpan = (isVertical ? pp.height : pp.width) / 100
+        let curSpan = (isVertical ? cp.height : cp.width) / 100
+        let prevMidCross = (isVertical ? (pp.x + pp.width / 2) : (pp.y + pp.height / 2)) / 100
+        guard let measure = edges(at: prevMidCross, column: prev.column, lineStart: prevStart, lineEnd: prevEnd) else {
           continue
         }
         let remaining: Double
         if centered {
-          remaining = (measure.right - measure.left) - prevWidth
-        } else if (isRTL && !explicitLeft) || (!isRTL && explicitRight) {
-          remaining = prevLeft - measure.left
+          remaining = (measure.end - measure.start) - prevSpan
+        } else if (blockIsRTL && !explicitLeft) || (!blockIsRTL && explicitRight) {
+          remaining = prevStart - measure.start
         } else {
-          remaining = measure.right - prevRight
+          remaining = measure.end - prevEnd
         }
         let totalChars = prev.text.count + cur.text.count
         let tokenCount = firstTokenCount(in: cur.text)
         guard totalChars > 0, tokenCount > 0 else { continue }
-        let charWidth = (prevWidth + curWidth) / Double(totalChars)
-        let needed = (Double(tokenCount) + 1.5) * charWidth
+        let charExtent = (prevSpan + curSpan) / Double(totalChars)
+        let needed = (Double(tokenCount) + 1.5) * charExtent
         if remaining >= needed {
           lines[index].breaksReflow = true
         }

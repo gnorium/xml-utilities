@@ -100,7 +100,7 @@ public enum TEIRendition {
     // A display line shaped to its print (gnorium-python `base_tei._shape`): the face's width axis, and a
     // scale about its baseline (`translateY(<em>)scale(<s>)` or `scale(<x>,<y>)`, one token: a rend's
     // tokens part at white space).
-    "font-stretch", "transform",
+    "font-stretch", "transform", "writing-mode",
   ]
 
   /// The least and most a shaped line's scale may be on either axis, and the face's width axis in percent
@@ -113,7 +113,7 @@ public enum TEIRendition {
   /// overrides its parent's, and where it has none it takes its parent's.
   static let inherited: Set<String> = [
     "font-size", "line-height", "letter-spacing", "word-spacing", "text-indent", "text-align", "font-weight",
-    "font-style", "font-variant-caps", "font-variant-numeric",
+    "font-style", "font-variant-caps", "font-variant-numeric", "writing-mode",
   ]
   /// A block's inline margins: its box's, which the boxes inside it stand
   /// within.
@@ -152,6 +152,7 @@ public enum TEIRendition {
     // Old-style or lining figures, as the print sets its numerals (the
     // edition face's onum and lnum).
     if property == "font-variant-numeric" { return ["normal", "oldstyle-nums", "lining-nums"].contains(value) }
+    if property == "writing-mode" { return ["horizontal-tb", "vertical-lr", "vertical-rl"].contains(value) }
     if borderStyleProperties.contains(property) {
       return ["none", "solid", "double", "dotted", "dashed"].contains(value)
     }
@@ -542,22 +543,88 @@ public enum TEIRendition {
     return text
   }
 
-  /// The witness's renditions over several declarations (each
-  /// `renditions(of:)` a header): the first type area declared, and every step,
-  /// the first declaration of an id kept—a later measurement only adds
-  /// steps. As a header declares them: the type area first, then each kind's
-  /// steps in id order; any other rendition is no part of them.
-  /// gnorium-python `type_scale.joined(declared).xml`, the reference.
-  public static func joined(_ declared: [String]) -> String {
-    var typeArea: TEIWorkTypeArea?
-    var steps: [(id: String, kind: String, value: Double)] = []
-    for renditions in declared {
-      let scale = scale(of: renditions)
-      typeArea = typeArea ?? scale.typeArea
-      for step in scale.steps where !steps.contains(where: { $0.id == step.id }) { steps.append(step) }
+  fileprivate enum ParsedRendition {
+    case typeArea(TEIWorkTypeArea)
+    case step(id: String, kind: String, value: Double)
+    case other(id: String)
+  }
+
+  private static let typeAreaFieldNames: Set<String> = [
+    "font-size", "inline-size", "block-size", "margin", "max-inline-size",
+  ]
+
+  private static func parseScaleLength(_ value: String?, unit: String) -> Double? {
+    guard let value,
+      let length = Length(value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+      length.unit == unit
+    else { return nil }
+    return length.value
+  }
+
+  /// Classifies a single `<rendition>` element as a pure work type area, a pure
+  /// single-property `rem` scale step, or another declaration that must pass
+  /// through `kept` verbatim. Multi-property, non-`rem`, malformed, or
+  /// incomplete declarations never lose properties or drop out silently.
+  fileprivate static func classify(_ written: String) -> ParsedRendition? {
+    guard let span = TEIMarkup.elementSpans(named: "rendition", in: written, teiOnly: true).first,
+      let element = read(written), !element.id.isEmpty
+    else { return nil }
+    let id = element.id
+    let openAttrs = TEIMarkup.attributes(in: written[span.openTag])
+    let scheme = openAttrs["scheme"] ?? ""
+    guard scheme.isEmpty || scheme == "css" else { return .other(id: id) }
+    var css: [String: String] = [:]
+    var declarationCount = 0
+    for rawDeclaration in element.text.split(separator: ";") {
+      let trimmed = rawDeclaration.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.isEmpty { continue }
+      let pair = trimmed.split(separator: ":", maxSplits: 1)
+      guard pair.count == 2 else { return .other(id: id) }
+      let name = pair[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !name.isEmpty, !value.isEmpty, css[name] == nil else { return .other(id: id) }
+      css[name] = value
+      declarationCount += 1
     }
+    if id == typeAreaID {
+      let selector = openAttrs["selector"] ?? ""
+      guard (selector.isEmpty || selector == "text"),
+        css.keys.allSatisfy({ typeAreaFieldNames.contains($0) }),
+        let body = parseScaleLength(css["font-size"], unit: "px"), body > 0,
+        let measure = parseScaleLength(css["inline-size"], unit: "em"), measure > 0,
+        let height = parseScaleLength(css["block-size"], unit: "em"), height > 0,
+        let margins = marginSides(css["margin"] ?? "")
+      else { return .other(id: id) }
+      let width: Double
+      if let rawWidth = css["max-inline-size"] {
+        guard let parsedWidth = parseScaleLength(rawWidth, unit: "em"), parsedWidth >= 0 else {
+          return .other(id: id)
+        }
+        width = parsedWidth
+      } else {
+        width = 0
+      }
+      return .typeArea(
+        TEIWorkTypeArea(
+          body: body, measure: measure, height: height, head: margins.top, foot: margins.bottom,
+          inner: margins.left, outer: margins.right, width: width))
+    }
+    if let step = parseStep(id),
+      (openAttrs["selector"] ?? "").isEmpty,
+      declarationCount == 1,
+      let expectedProperty = stepProperty[step.kind],
+      let value = parseScaleLength(css[expectedProperty], unit: "rem")
+    {
+      return .step(id: id, kind: step.kind, value: value)
+    }
+    return .other(id: id)
+  }
+
+  fileprivate static func serializeJoined(
+    typeArea: TEIWorkTypeArea?, steps: [(id: String, kind: String, value: Double)]
+  ) -> String {
     func order(_ step: (id: String, kind: String, value: Double)) -> (Int, Int) {
-      (stepKinds.firstIndex(of: step.kind) ?? 0, Int(step.id.split(separator: "-").last ?? "") ?? 0)
+      (stepKinds.firstIndex(of: step.kind) ?? 0, parseStep(step.id)?.number ?? 0)
     }
     let header = typeArea.map { typeArea in
       "<rendition xml:id=\"\(typeAreaID)\" scheme=\"css\" selector=\"text\">"
@@ -571,42 +638,59 @@ public enum TEIRendition {
       }.joined()
   }
 
+  /// The witness's renditions over several declarations (each
+  /// `renditions(of:)` a header): the first type area declared, and every step,
+  /// the first declaration of an id kept—a later measurement only adds
+  /// steps. As a header declares them: the type area first, then each kind's
+  /// steps in id order; any other rendition is no part of them.
+  /// gnorium-python `type_scale.joined(declared).xml`, the reference.
+  public static func joined(_ declared: [String]) -> String {
+    var typeArea: TEIWorkTypeArea?
+    var steps: [(id: String, kind: String, value: Double)] = []
+    var seenIDs: Set<String> = []
+    for renditions in declared {
+      for written in renditionElements(in: renditions) {
+        guard let parsed = classify(written) else { continue }
+        switch parsed {
+        case .typeArea(let area):
+          if seenIDs.insert(typeAreaID).inserted {
+            typeArea = area
+          }
+        case .step(let id, let kind, let value):
+          if seenIDs.insert(id).inserted {
+            steps.append((id, kind, value))
+          }
+        case .other(let id):
+          seenIDs.insert(id)
+        }
+      }
+    }
+    return serializeJoined(typeArea: typeArea, steps: steps)
+  }
+
   /// The type area and steps `renditions` declare (gnorium-python
   /// `type_scale.parse`): the work's type area (`typeAreaID`), its body type in px
   /// and its lengths in em, and each step (`size-1`…), its value in rem;
-  /// a rendition that is neither is no part of them.
+  /// a rendition that is neither (including non-`rem` or multi-property
+  /// declarations) is no part of them and passes through `kept` verbatim.
   static func scale(of renditions: String) -> (typeArea: TEIWorkTypeArea?, steps: [(id: String, kind: String, value: Double)]) {
     var typeArea: TEIWorkTypeArea?
     var steps: [(id: String, kind: String, value: Double)] = []
-    func length(_ value: String?, _ unit: String) -> Double? {
-      guard let value, let length = Length(value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
-        length.unit == unit
-      else { return nil }
-      return length.value
-    }
+    var seenIDs: Set<String> = []
     for written in renditionElements(in: renditions) {
-      guard let element = read(written) else { continue }
-      let id = element.id
-      var css: [String: String] = [:]
-      for declaration in element.text.split(separator: ";") {
-        let pair = declaration.split(separator: ":", maxSplits: 1)
-        guard pair.count == 2 else { continue }
-        css[pair[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] =
-          pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
-      }
-      if id == typeAreaID {
-        if let body = length(css["font-size"], "px"), body > 0, let measure = length(css["inline-size"], "em"),
-          let height = length(css["block-size"], "em"), let margins = marginSides(css["margin"] ?? "")
-        {
-          typeArea = TEIWorkTypeArea(
-            body: body, measure: measure, height: height, head: margins.top, foot: margins.bottom, inner: margins.left,
-            outer: margins.right, width: length(css["max-inline-size"], "em") ?? 0)
+      guard let parsed = classify(written) else { continue }
+      switch parsed {
+      case .typeArea(let area):
+        if seenIDs.insert(typeAreaID).inserted {
+          typeArea = area
         }
-        continue
+      case .step(let id, let kind, let value):
+        if seenIDs.insert(id).inserted {
+          steps.append((id, kind, value))
+        }
+      case .other(let id):
+        seenIDs.insert(id)
       }
-      guard id.range(of: #"^(size|leading|indent|gap)-[1-9][0-9]*$"#, options: .regularExpression) != nil else { continue }
-      let kind = String(id.prefix { $0 != "-" })
-      if let value = length(css[stepProperty[kind] ?? ""], "rem") { steps.append((id, kind, value)) }
     }
     return (typeArea, steps)
   }
@@ -858,21 +942,69 @@ public enum TEIRendition {
   /// id kept, in the order declared: a reader's document declares every
   /// rendition its pages reference, or a page's line is set without it.
   public static func kept(_ declared: [String]) -> String {
-    var seen: Set<String> = []
+    var seenIDs: Set<String> = []
     var out = ""
     for renditions in declared {
       for written in renditionElements(in: renditions) {
-        let id = identifier(of: written)
-        guard !id.isEmpty, id != typeAreaID, !isStep(id), seen.insert(id).inserted else { continue }
-        out += written
+        guard let parsed = classify(written) else { continue }
+        switch parsed {
+        case .typeArea:
+          seenIDs.insert(typeAreaID)
+        case .step(let id, _, _):
+          seenIDs.insert(id)
+        case .other(let id):
+          if seenIDs.insert(id).inserted {
+            out += written
+          }
+        }
       }
     }
     return out
   }
 
+  /// Parses a scale step id (`size-N`, `leading-N`, `indent-N`, `gap-N` with
+  /// `N` matching `[1-9][0-9]*`) in O(L) UTF-8 bytes without regex overhead.
+  static func parseStep(_ id: String) -> (kind: String, number: Int?)? {
+    let utf8 = id.utf8
+    let kind: String
+    let afterDash: String.UTF8View.Index
+    if utf8.starts(with: "size-".utf8) {
+      kind = "size"
+      afterDash = utf8.index(utf8.startIndex, offsetBy: 5)
+    } else if utf8.starts(with: "leading-".utf8) {
+      kind = "leading"
+      afterDash = utf8.index(utf8.startIndex, offsetBy: 8)
+    } else if utf8.starts(with: "indent-".utf8) {
+      kind = "indent"
+      afterDash = utf8.index(utf8.startIndex, offsetBy: 7)
+    } else if utf8.starts(with: "gap-".utf8) {
+      kind = "gap"
+      afterDash = utf8.index(utf8.startIndex, offsetBy: 4)
+    } else {
+      return nil
+    }
+    guard afterDash < utf8.endIndex else { return nil }
+    let first = utf8[afterDash]
+    guard first >= 0x31 && first <= 0x39 else { return nil }
+    var number: Int? = Int(first - 0x30)
+    var i = utf8.index(after: afterDash)
+    while i < utf8.endIndex {
+      let b = utf8[i]
+      guard b >= 0x30 && b <= 0x39 else { return nil }
+      if let current = number {
+        let digit = Int(b - 0x30)
+        let (mul, overflow1) = current.multipliedReportingOverflow(by: 10)
+        let (sum, overflow2) = mul.addingReportingOverflow(digit)
+        number = (overflow1 || overflow2) ? nil : sum
+      }
+      utf8.formIndex(after: &i)
+    }
+    return (kind, number)
+  }
+
   /// Whether `id` names a step of the type scale (`size-1`, `leading-2`…).
   static func isStep(_ id: String) -> Bool {
-    id.range(of: #"^(size|leading|indent|gap)-[1-9][0-9]*$"#, options: .regularExpression) != nil
+    parseStep(id) != nil
   }
 
   /// Whether `id` is owned by measured scale/type-area operations (`text-block`
@@ -1139,65 +1271,197 @@ public enum TEIRendition {
     return (result.renditions, result.fragment)
   }
 
+  /// Incremental rendition reconciler and header merger shared by single-page
+  /// `reconciled(_:fragment:surface:with:)` and multi-page `TEIFacsimile.laying`.
+  /// Maintains standing declarations, taken IDs, per-kind step maxima, alike-ID
+  /// lookup buckets, and merged scale/kept declarations across pages in O(1) per
+  /// rendition so laying N pages serializes the header once at the end.
+  struct Reconciler {
+    private struct AlikeKey: Hashable {
+      let declaration: String
+      let stepKind: String
+    }
+
+    private var standing: [String: String] = [:]
+    private var taken: Set<String> = []
+    private var maxStepByKind: [String: Int] = [:]
+    private var smallestIDByBucket: [AlikeKey: String] = [:]
+
+    private var typeArea: TEIWorkTypeArea?
+    private var steps: [(id: String, kind: String, value: Double)] = []
+    private var keptRenditions: [String] = []
+    private var mergedSeenIDs: Set<String> = []
+    private(set) var hasReconciledInput = false
+
+    init(initialRenditions: String) {
+      for written in TEIRendition.renditionElements(in: initialRenditions) {
+        guard let element = TEIRendition.read(written) else { continue }
+        let id = element.id
+        if !id.isEmpty {
+          let text = element.text.trimmingCharacters(in: .whitespacesAndNewlines)
+          let tokensRead = id == TEIRendition.typeAreaID ? TEIRendition.typeAreaTokens(text) : TEIRendition.tokens(text)
+          let declared = tokensRead.isEmpty ? text : tokensRead
+          registerStanding(id: id, declared: declared)
+        }
+        recordMerged(written: written, parsed: TEIRendition.classify(written))
+      }
+    }
+
+    private mutating func registerStanding(id: String, declared: String) {
+      guard !id.isEmpty else { return }
+      taken.insert(id)
+      if let step = TEIRendition.parseStep(id), let num = step.number {
+        if let prev = maxStepByKind[step.kind] {
+          if num > prev { maxStepByKind[step.kind] = num }
+        } else {
+          maxStepByKind[step.kind] = num
+        }
+      }
+      if standing[id] == nil {
+        standing[id] = declared
+        let key = AlikeKey(declaration: declared, stepKind: TEIRendition.parseStep(id)?.kind ?? "")
+        if let existing = smallestIDByBucket[key] {
+          if id < existing { smallestIDByBucket[key] = id }
+        } else {
+          smallestIDByBucket[key] = id
+        }
+      }
+    }
+
+    private mutating func recordMerged(written: String, parsed: ParsedRendition?) {
+      guard let parsed else { return }
+      switch parsed {
+      case .typeArea(let area):
+        if mergedSeenIDs.insert(TEIRendition.typeAreaID).inserted {
+          typeArea = area
+        }
+      case .step(let id, let kind, let value):
+        if mergedSeenIDs.insert(id).inserted {
+          steps.append((id, kind, value))
+        }
+      case .other(let id):
+        if mergedSeenIDs.insert(id).inserted {
+          keptRenditions.append(written)
+        }
+      }
+    }
+
+    mutating func reconcile(
+      renditions: String, fragment: String, surface: String
+    ) -> (renditions: String, fragment: String, surface: String) {
+      let ownElements = TEIRendition.renditionElements(in: renditions)
+      guard !ownElements.isEmpty else { return ("", fragment, surface) }
+      hasReconciledInput = true
+
+      struct OwnItem {
+        let written: String
+        let id: String
+        let declared: String
+        let parsed: ParsedRendition?
+      }
+
+      var own: [OwnItem] = []
+      own.reserveCapacity(ownElements.count)
+      var ownIDs: Set<String> = []
+      ownIDs.reserveCapacity(ownElements.count)
+      var ownMaxStepByKind: [String: Int] = [:]
+
+      for written in ownElements {
+        let element = TEIRendition.read(written)
+        let id = element?.id ?? ""
+        let declared: String
+        if let element {
+          let text = element.text.trimmingCharacters(in: .whitespacesAndNewlines)
+          let tokensRead = id == TEIRendition.typeAreaID ? TEIRendition.typeAreaTokens(text) : TEIRendition.tokens(text)
+          declared = tokensRead.isEmpty ? text : tokensRead
+        } else {
+          declared = ""
+        }
+        let parsed = TEIRendition.classify(written)
+        own.append(OwnItem(written: written, id: id, declared: declared, parsed: parsed))
+        if !id.isEmpty {
+          ownIDs.insert(id)
+          if let step = TEIRendition.parseStep(id), let num = step.number {
+            if let prev = ownMaxStepByKind[step.kind] {
+              if num > prev { ownMaxStepByKind[step.kind] = num }
+            } else {
+              ownMaxStepByKind[step.kind] = num
+            }
+          }
+        }
+      }
+
+      var renamed: [String: String] = [:]
+      var pageOut = ""
+      var deferred: [OwnItem] = []
+      deferred.reserveCapacity(own.count)
+      var mergedItems: [(written: String, parsed: ParsedRendition?)] = []
+      mergedItems.reserveCapacity(own.count)
+
+      for item in own {
+        let id = item.id
+        let declared = item.declared
+        guard !id.isEmpty, id != TEIRendition.typeAreaID, let theirs = standing[id], theirs != declared else {
+          pageOut += item.written
+          deferred.append(item)
+          mergedItems.append((item.written, item.parsed))
+          continue
+        }
+        let stepKind = TEIRendition.parseStep(id)?.kind ?? ""
+        if let alike = smallestIDByBucket[AlikeKey(declaration: declared, stepKind: stepKind)] {
+          renamed[id] = alike
+          continue
+        }
+        let stem = stepKind.isEmpty ? id + "-" : stepKind + "-"
+        var number = 1
+        if !stepKind.isEmpty {
+          let highest = max(maxStepByKind[stepKind] ?? 0, ownMaxStepByKind[stepKind] ?? 0)
+          number = highest < Int.max ? highest + 1 : 1
+        }
+        while taken.contains(stem + String(number)) || ownIDs.contains(stem + String(number)) {
+          number = number < Int.max ? number + 1 : 1
+        }
+        let fresh = stem + String(number)
+        let rewritten = TEIRendition.replacingOpeningXMLID(in: item.written, from: id, to: fresh)
+        renamed[id] = fresh
+        registerStanding(id: fresh, declared: declared)
+        mergedItems.append((rewritten, TEIRendition.classify(rewritten)))
+        pageOut += rewritten
+      }
+
+      for item in deferred where !item.id.isEmpty {
+        registerStanding(id: item.id, declared: item.declared)
+      }
+      for entry in mergedItems {
+        recordMerged(written: entry.written, parsed: entry.parsed)
+      }
+
+      guard !renamed.isEmpty else { return (pageOut, fragment, surface) }
+      return (
+        pageOut,
+        TEIRendition.renamingRenditionPointers(in: fragment, renamed),
+        surface.isEmpty ? "" : TEIRendition.renamingRenditionPointers(in: surface, renamed)
+      )
+    }
+
+    func serialized() -> String {
+      TEIRendition.serializeJoined(typeArea: typeArea, steps: steps) + keptRenditions.joined()
+    }
+  }
+
   /// `reconciled(_:fragment:with:)`, renaming `rendition` pointers on the
   /// page's `surface` (`#ground-…`, `#fill-…`) alongside its `fragment`.
   static func reconciled(_ renditions: String, fragment: String, surface: String, with document: String) -> (
     renditions: String, fragment: String, surface: String
   ) {
-    var standing: [String: String] = [:]
-    var taken: Set<String> = []
-    for written in renditionElements(in: document) {
-      let id = identifier(of: written)
-      guard !id.isEmpty else { continue }
-      taken.insert(id)
-      if standing[id] == nil { standing[id] = declaration(of: written) }
-    }
-    let own = renditionElements(in: renditions)
-    for written in own { taken.insert(identifier(of: written)) }
-    var renamed: [String: String] = [:]
-    var out = ""
-    for written in own {
-      let id = identifier(of: written)
-      let declared = declaration(of: written)
-      guard !id.isEmpty, id != typeAreaID, let theirs = standing[id], theirs != declared else {
-        out += written
-        continue
-      }
-      let kind = isStep(id) ? String(id.prefix { $0 != "-" }) + "-" : ""
-      if let alike = standing.keys.sorted().first(where: { other in
-        standing[other] == declared && (kind.isEmpty ? !isStep(other) : other.hasPrefix(kind) && isStep(other))
-      }) {
-        renamed[id] = alike
-        continue
-      }
-      let stem = kind.isEmpty ? id + "-" : kind
-      var number = 1
-      if !kind.isEmpty {
-        let highest = taken.compactMap {
-          $0.hasPrefix(kind) && isStep($0) ? Int($0.dropFirst(kind.count)) : nil
-        }.max() ?? 0
-        number = highest < Int.max ? highest + 1 : 1
-      }
-      while taken.contains(stem + String(number)) {
-        number = number < Int.max ? number + 1 : 1
-      }
-      let fresh = stem + String(number)
-      taken.insert(fresh)
-      renamed[id] = fresh
-      standing[fresh] = declared
-      out += replacingOpeningXMLID(in: written, from: id, to: fresh)
-    }
-    guard !renamed.isEmpty else { return (out, fragment, surface) }
-    return (
-      out, renamingRenditionPointers(in: fragment, renamed),
-      surface.isEmpty ? "" : renamingRenditionPointers(in: surface, renamed)
-    )
+    var reconciler = Reconciler(initialRenditions: document)
+    return reconciler.reconcile(renditions: renditions, fragment: fragment, surface: surface)
   }
 
   /// Replaces `xml:id` strictly inside the opening `<rendition ...>` tag,
   /// matching either quote style, optional whitespace around `=`, and
   /// entity-encoded values while XML-escaping `newID`.
-  private static func replacingOpeningXMLID(in written: String, from oldID: String, to newID: String) -> String {
+  fileprivate static func replacingOpeningXMLID(in written: String, from oldID: String, to newID: String) -> String {
     guard let openTag = TEIMarkup.elementSpans(named: "rendition", in: written, teiOnly: true).first?.openTag else {
       return written
     }
@@ -1215,20 +1479,26 @@ public enum TEIRendition {
   }
 
   /// `markup` with each `rendition` pointer (`#id`) to an id of `renamed`
-  /// naming its new id instead, modifying only opening/empty XML tags.
+  /// naming its new id instead, modifying only opening/empty XML tags in a
+  /// single ascending O(M) forward pass.
   static func renamingRenditionPointers(in markup: String, _ renamed: [String: String]) -> String {
-    var text = markup
-    let tags = TEIMarkup.tagRanges(in: text)
-    for tagRange in tags.reversed() {
-      let slice = text[tagRange]
-      guard slice.hasPrefix("<"), !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?") else {
-        continue
-      }
-      var tag = String(slice)
+    guard !renamed.isEmpty else { return markup }
+    let tagRanges = TEIMarkup.tagRanges(in: markup)
+    guard !tagRanges.isEmpty else { return markup }
+    var out = ""
+    out.reserveCapacity(markup.utf8.count)
+    var cursor = markup.startIndex
+    var anyChanged = false
+    for tagRange in tagRanges {
+      let slice = markup[tagRange]
+      guard slice.utf8.first == 0x3C, !slice.hasPrefix("</"), !slice.hasPrefix("<!"), !slice.hasPrefix("<?"),
+        slice.utf8.contains(0x3D)
+      else { continue }
+      let tag = String(slice)
       let ranges = TEIMarkup.attributeValueRanges(named: "rendition", in: tag)
       guard !ranges.isEmpty else { continue }
-      var tagChanged = false
-      for range in ranges.reversed() {
+      var pending: [(range: Range<String.Index>, replacement: String)] = []
+      for range in ranges {
         let decoded = XMLFormatter.decodingEntities(String(tag[range]))
         var attrChanged = false
         let pointers = decoded.split(whereSeparator: \.isWhitespace).map { pointer -> String in
@@ -1237,13 +1507,28 @@ public enum TEIRendition {
           return "#" + to
         }
         if attrChanged {
-          tag.replaceSubrange(range, with: XMLFormatter.escapingAttribute(pointers.joined(separator: " ")))
-          tagChanged = true
+          pending.append((range, XMLFormatter.escapingAttribute(pointers.joined(separator: " "))))
         }
       }
-      if tagChanged { text.replaceSubrange(tagRange, with: tag) }
+      guard !pending.isEmpty else { continue }
+      var rewrittenTag = ""
+      rewrittenTag.reserveCapacity(tag.utf8.count)
+      var tagCursor = tag.startIndex
+      for item in pending {
+        guard tagCursor <= item.range.lowerBound else { continue }
+        rewrittenTag += tag[tagCursor..<item.range.lowerBound]
+        rewrittenTag += item.replacement
+        tagCursor = item.range.upperBound
+      }
+      rewrittenTag += tag[tagCursor...]
+      out += markup[cursor..<tagRange.lowerBound]
+      out += rewrittenTag
+      cursor = tagRange.upperBound
+      anyChanged = true
     }
-    return text
+    guard anyChanged else { return markup }
+    out += markup[cursor...]
+    return out
   }
 
   /// `document` with `renditions` (a page's header's, as a person edited

@@ -87,8 +87,11 @@
       _ markup: String, keepingMixedContent: Bool, namespaces: TEIMarkup.NamespaceStack = .init()
     ) -> String {
       let root = PrettyNode.tree(of: markup, namespaces: namespaces)
-      // Text at the top level or nesting beyond the depth limit: leave as given.
-      guard !root.exceededNestingLimit, !root.holdsText else { return markup }
+      // Text at the top level, nesting beyond the depth limit, or any remaining
+      // unclosed inherited mixed-content / whole / non-TEI ancestor: leave as given.
+      guard !root.exceededNestingLimit, !root.holdsText, !root.preservesInheritedMixedContent else {
+        return markup
+      }
       var items: [PrettyItem] = []
       var pending = ""
       root.lay(at: -1, in: "root", keepingMixedContent: keepingMixedContent, into: &items, pending: &pending)
@@ -665,6 +668,11 @@
     /// True when parsing stopped because element nesting (including repeated
     /// unmatched closing tags) exceeded `TEIMarkup.maxNestingDepth`.
     var exceededNestingLimit = false
+    /// True when at least one inherited open ancestor remains unclosed at the
+    /// end of the fragment and is non-TEI, in `PrettyNode.whole`, or outside
+    /// `PrettyNode.elementOnly`, so top-level inter-word whitespace is
+    /// significant mixed content and must be preserved verbatim.
+    var preservesInheritedMixedContent = false
     /// Cached bottom-up subtree metrics: eliminates O(2^depth) edge recursion.
     private var cachedPrintsText: Bool?
     private var cachedEdges: (PrettyItem.Projection, PrettyItem.Projection)?
@@ -1042,10 +1050,11 @@
     /// The markup's tree, under a root of no name. A closing tag of nothing
     /// open closes an element whose opening the fragment cut off: what came
     /// before it in its parent is its content.
-    static func tree(of markup: String, namespaces: TEIMarkup.NamespaceStack) -> PrettyNode {
+    static func tree(of markup: String, namespaces: TEIMarkup.NamespaceStack = .init()) -> PrettyNode {
       let root = PrettyNode(kind: .element, raw: "")
       var stack = [root]
       var ns = namespaces
+      var openAncestors = namespaces.frames
       let ranges = TEIMarkup.tokenRanges(in: markup)
       var cursor = 0
       while cursor < ranges.count {
@@ -1091,6 +1100,9 @@
             cut.height = parent.height
             parent.children = [cut]
             parent.height = newParentHeight
+            if stack.count == 1, let ancestorIdx = openAncestors.lastIndex(where: { $0.rawName == name }) {
+              openAncestors.removeSubrange(ancestorIdx...)
+            }
           }
           continue
         }
@@ -1120,6 +1132,9 @@
         } else {
           stack.append(element)
         }
+      }
+      root.preservesInheritedMixedContent = openAncestors.contains { frame in
+        !frame.isTEI || PrettyNode.whole.contains(frame.localName) || !PrettyNode.elementOnly.contains(frame.localName)
       }
       root.computeSubtreeMetrics()
       return root

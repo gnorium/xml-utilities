@@ -27,9 +27,9 @@
     }
 
     /// An open ancestor element inherited from outside a page slice, carrying
-    /// XML context (`xml:lang`, `xml:space`, namespace bindings, and
-    /// `<note type>` for furniture classification) without altering the slice's
-    /// editable markup offsets.
+    /// XML context (`xml:lang`, `xml:space`, namespace bindings, `<note type>` /
+    /// `<fw type>`, `<note place>`, and rendering-relevant attributes) without
+    /// altering the slice's editable markup offsets.
     struct Ancestor: Sendable, Equatable {
       let name: String
       let rawName: String
@@ -40,10 +40,12 @@
       let space: String?
       let type: String?
       let place: String?
+      let attributes: [String: String]
 
       init(
         name: String, rawName: String? = nil, namespaceURI: String? = nil, isTEI: Bool = true,
-        bindings: [String: String] = [:], language: String? = nil, space: String? = nil, type: String? = nil, place: String? = nil
+        bindings: [String: String] = [:], language: String? = nil, space: String? = nil, type: String? = nil,
+        place: String? = nil, attributes: [String: String] = [:]
       ) {
         self.name = name
         self.rawName = rawName ?? name
@@ -54,12 +56,30 @@
         self.space = space
         self.type = type
         self.place = place
+        self.attributes = attributes
       }
     }
 
     /// Tracks XML namespace bindings and inherited XML context (`xml:lang`,
-    /// `xml:space`) across a linear tag scan.
+    /// `xml:space`, and rendering-relevant attributes) across a linear tag scan.
     struct NamespaceStack: Sendable {
+      /// Rendering-relevant TEI attributes preserved on inherited open ancestor
+      /// frames in deterministic order.
+      static let preservedAttributeNames: [String] = [
+        "rend", "rendition", "style", "corresp", "part", "facs", "ref", "subtype",
+      ]
+
+      static func preservedAttributes(from attrs: [String: String]?, isTEI: Bool) -> [String: String] {
+        guard isTEI, let attrs, !attrs.isEmpty else { return [:] }
+        var out: [String: String] = [:]
+        for key in preservedAttributeNames {
+          if let value = attrs[key] {
+            out[key] = value
+          }
+        }
+        return out
+      }
+
       struct Frame: Sendable {
         struct PreviousBinding: Sendable {
           let key: String
@@ -76,11 +96,13 @@
         let space: String?
         let type: String?
         let place: String?
+        let attributes: [String: String]
         fileprivate var previousBindings: [PreviousBinding]
 
         init(
           rawName: String, localName: String, prefix: String?, bindings: [String: String],
-          namespaceURI: String?, isTEI: Bool, language: String?, space: String?, type: String?, place: String? = nil
+          namespaceURI: String?, isTEI: Bool, language: String?, space: String?, type: String?, place: String? = nil,
+          attributes: [String: String] = [:]
         ) {
           self.rawName = rawName
           self.localName = localName
@@ -92,6 +114,7 @@
           self.space = space
           self.type = type
           self.place = place
+          self.attributes = attributes
           self.previousBindings = []
         }
       }
@@ -106,7 +129,8 @@
           pushFrame(Frame(
             rawName: ancestor.rawName, localName: ancestor.name, prefix: prefix,
             bindings: ancestor.bindings, namespaceURI: ancestor.namespaceURI, isTEI: ancestor.isTEI,
-            language: ancestor.language, space: ancestor.space, type: ancestor.type, place: ancestor.place))
+            language: ancestor.language, space: ancestor.space, type: ancestor.type, place: ancestor.place,
+            attributes: ancestor.attributes))
         }
       }
 
@@ -222,7 +246,7 @@
         let attrs: [String: String]?
         if let parsedAttributes {
           attrs = parsedAttributes
-        } else if localName == "note" || localName == "fw" || Self.hasXMLAttribute(in: token) {
+        } else if token.utf8.contains(0x3D) {
           attrs = TEIMarkup.attributes(in: token)
         } else {
           attrs = nil
@@ -236,7 +260,8 @@
             namespaceURI: uri, isTEI: tei,
             language: attrs?["xml:lang"], space: attrs?["xml:space"],
             type: tei && (localName == "note" || localName == "fw") ? attrs?["type"] : nil,
-            place: tei && localName == "note" ? attrs?["place"] : nil))
+            place: tei && localName == "note" ? attrs?["place"] : nil,
+            attributes: Self.preservedAttributes(from: attrs, isTEI: tei)))
       }
 
       mutating func pop(rawName: String, localName: String) {
@@ -249,7 +274,8 @@
         frames.map {
           Ancestor(
             name: $0.localName, rawName: $0.rawName, namespaceURI: $0.namespaceURI, isTEI: $0.isTEI,
-            bindings: $0.bindings, language: $0.language, space: $0.space, type: $0.type, place: $0.place)
+            bindings: $0.bindings, language: $0.language, space: $0.space, type: $0.type, place: $0.place,
+            attributes: $0.attributes)
         }
       }
 
@@ -1048,7 +1074,7 @@
           root.children = []
           return root
         }
-        var attrs: [String: String] = [:]
+        var attrs = ancestor.attributes
         if let language = ancestor.language { attrs["xml:lang"] = language }
         if let space = ancestor.space { attrs["xml:space"] = space }
         if let type = ancestor.type { attrs["type"] = type }
@@ -1226,7 +1252,9 @@
         guard !name.isEmpty else { continue }
         if closing {
           if let index = stack.lastIndex(where: { $0.rawName == rawName }), index > 0 {
-            stack[index].closedInFragment = true
+            for k in index..<stack.count {
+              stack[k].closedInFragment = true
+            }
             stack.removeSubrange(index...)
             ns.truncate(to: index - 1)
           }
@@ -1253,7 +1281,8 @@
               rawName: rawName, localName: name, prefix: prefix, bindings: ownBindings,
               namespaceURI: uri, isTEI: isTEI, language: attrs["xml:lang"], space: attrs["xml:space"],
               type: isTEI && (name == "note" || name == "fw") ? attrs["type"] : nil,
-              place: isTEI && name == "note" ? attrs["place"] : nil))
+              place: isTEI && name == "note" ? attrs["place"] : nil,
+              attributes: NamespaceStack.preservedAttributes(from: attrs, isTEI: isTEI)))
         }
       }
       return root

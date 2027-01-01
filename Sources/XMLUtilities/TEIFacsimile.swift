@@ -943,36 +943,10 @@
       page.structure.wordZones.value { readWordZones(of: page) }
     }
 
-    private static let verticalScripts: Set<String> = ["Mong", "Phag", "Soyo", "Zanb"]
-    private static let verticalPrimaryLanguages: Set<String> = ["mnc", "sjo"]
-
     private static func isVerticalPage(_ page: TEIPage) -> Bool {
-      let trimmed = page.documentLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !trimmed.isEmpty {
-        let parts = trimmed.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "-" || $0 == "_" })
-        if let first = parts.first, first.count >= 2, first.allSatisfy({ $0.isASCII && $0.isLetter }) {
-          var script: String?
-          for subtag in parts.dropFirst() {
-            if subtag.count <= 1 { break }
-            if subtag.count == 4 && subtag.allSatisfy({ $0.isASCII && $0.isLetter }) {
-              script = subtag.prefix(1).uppercased() + subtag.dropFirst().lowercased()
-              break
-            }
-          }
-          if let script {
-            if verticalScripts.contains(script) { return true }
-          } else if verticalPrimaryLanguages.contains(first.lowercased()) {
-            return true
-          }
-        }
-      }
-      for value in page.renditions.values {
-        let lower = value.lowercased()
-        if lower.contains("writing-mode") && (lower.contains("vertical-rl") || lower.contains("vertical-lr")) {
-          return true
-        }
-      }
-      return false
+      TEIRenderer.pageLayoutDirection(
+        documentLanguage: page.documentLanguage, renditions: page.renditions
+      ).writingMode.isVertical
     }
 
     private static func polygonAABB(_ fractions: [Double]) -> (left: Double, top: Double, right: Double, bottom: Double)? {
@@ -1534,9 +1508,10 @@
       var laid = surfaceRemovals.isEmpty ? document : applyRangeReplacements(surfaceRemovals, to: document)
       // Reserve EVERY retained xml:id across the entire document (not only zones in <facsimile>).
       var taken = allXMLIDs(in: laid)
-      // The header's renditions, each page's joined in turn.
+      // The header's renditions, reconciled and merged incrementally across pages
+      // and serialized once after the loop.
       let declared = TEIRendition.renditions(of: laid)
-      var standing = declared
+      var reconciler = TEIRendition.Reconciler(initialRenditions: declared)
       var bodies: [(index: Int, markup: String)] = []
       var surfaces = ""
       for number in chosen {
@@ -1579,17 +1554,15 @@
         let pageSurface = surface(mappedZones, textBlock: mappedBlock, label: old.label, frameURL: old.facsimileURL)
         // Its renditions made to agree with the document's: a step the page
         // numbers as the document numbers another keeps its own value
-        // (`TEIRendition.reconciled`).
-        let reconciled = TEIRendition.reconciled(
-          TEIRendition.renditions(of: laying.page),
+        // (`TEIRendition.Reconciler`).
+        let reconciled = reconciler.reconcile(
+          renditions: TEIRendition.renditions(of: laying.page),
           fragment: renamingPointers(in: laying.fragment, idMap: idMap),
-          surface: pageSurface, with: standing)
+          surface: pageSurface)
         bodies.append((laying.position - 1, reconciled.fragment))
         surfaces += reconciled.surface
-        // The page's renditions joined into the header's (`TEIRendition.merging`):
-        // a step the page references declared in the document it is laid in.
-        standing = TEIRendition.merging(reconciled.renditions, into: standing)
       }
+      let standing = reconciler.hasReconciledInput ? reconciler.serialized() : declared
       // The bodies first (the facsimile precedes them, so their ranges move).
       guard let replaced = TEIRenderer.layingPages(bodies, in: laid) else { return (document, []) }
       laid = replaced
