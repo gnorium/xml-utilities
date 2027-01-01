@@ -1001,6 +1001,7 @@ public enum TEIRenderer {
       let analysis = Once<TEIProjection.Analysis>()
       let wordIndex = Once<TEIProjection.PageWordIndex>()
       let layout = Once<[TEIFacsimile.LayoutZone]>()
+      let wordZones = Once<[TEIFacsimile.WordZone]>()
       let elementZones = Once<[TEIElementZone]>()
     }
 
@@ -1377,7 +1378,7 @@ public enum TEIRenderer {
     /// when the first line confirms the measured block. A leading
     /// <space> is already a line of its own, so it cannot count twice.
     private static func firstLineInset(_ first: TEILine?, in block: TEITextBlock?, work: TEIWorkTypeArea) -> Double {
-      guard let first, isMainText(first), first.box.isEmpty, let zone = first.zone,
+      guard let first, isMainText(first), first.boxes.isEmpty, let zone = first.zone,
         let block, !block.derived, let leaf = block.leafBox, leaf.bottom > leaf.top,
         let margins = block.margins, let size = block.size,
         TEIRendition.css(from: first.rend, only: ["margin-block-start"]).isEmpty
@@ -1553,7 +1554,7 @@ public enum TEIRenderer {
           // hits a flex-item 0-height clamp, and no paragraph space is added.
           opensParagraph: keepOpensParagraph,
           sharesLine: line.sharesLine, joinsPrevious: line.joinsPrevious, element: line.element)
-        placed.box = line.box
+        placed.boxes = line.boxes
         placed.column = line.column
         placed.columnRend = line.columnRend
         placed.part = line.part
@@ -1738,11 +1739,11 @@ public enum TEIRenderer {
     /// first line after one. A verse line, or a line after an `<lb/>`, has
     /// none.
     public internal(set) var opensParagraph: Bool
-    /// The box it stands in: the setting of the block that boxes it, where
-    /// one sets its lines as a whole apart from their own (an
-    /// `<epigraph rend="align(center)">` centered on the page, its lines
-    /// left-aligned within it); empty elsewhere.
-    public internal(set) var box = ""
+    /// The nested boxes it stands in, outermost to innermost: each entry is the
+    /// setting of an enclosing boxed container (e.g. a ruled `<div rendition="#frame-1">`
+    /// wrapping a shaded `<ab rendition="#fill-1">`, or an `<epigraph rend="align(center)">`);
+    /// empty elsewhere.
+    public internal(set) var boxes: [String] = []
     /// Standard cb markers identify reading columns, without coordinates.
     public internal(set) var column = 0
     /// The setting of the element its columns are set in (the `<note>` or
@@ -4424,8 +4425,8 @@ public enum TEIRenderer {
       // Whether the next line opens a paragraph's space: at a paragraph's
       // or a stanza's start and after its end.
       var paragraphPending = false
-      // The box the lines set now stand in (`TEILine.box`).
-      var currentBox = ""
+      // The stack of enclosing boxes the lines set now stand in (`TEILine.boxes`).
+      var boxStack: [String] = []
       var currentColumn = 0
       var currentColumnRend = ""
       // Whether a line break (`<lb/>`, `<cb/>`, `<pb/>`) came since the last
@@ -4487,7 +4488,7 @@ public enum TEIRenderer {
           var line = TEILine(
             kind: currentKind, text: text, rend: currentRend, runs: runs, opensBlock: blockPending,
             opensParagraph: paragraphPending, sharesLine: !lineBroken, joinsPrevious: breakInWord)
-          line.box = currentBox
+          line.boxes = boxStack
           line.column = currentColumn
           line.columnRend = currentColumn > 0 ? currentColumnRend : ""
           if blockPending {
@@ -4584,7 +4585,7 @@ public enum TEIRenderer {
         closeAtBreak()
         var line = line
         line.opensParagraph = paragraphPending
-        line.box = currentBox
+        line.boxes = boxStack
         line.column = currentColumn
         line.columnRend = currentColumn > 0 ? currentColumnRend : ""
         paragraphPending = false
@@ -4938,16 +4939,16 @@ public enum TEIRenderer {
             // paragraph's space, before and after.
             paragraphPending = true
             let entry = lines.count
-            let outerBox = currentBox
             let boxed = TEIRendition.drawsBox(setting)
-            if boxed { currentBox = boxRend(setting) }
+            let boxToken = boxed ? boxRend(setting) : ""
+            if !boxToken.isEmpty { boxStack.append(boxToken) }
             descend(
               element, kind: .note(place: element.attribute("place")),
               rend: boxed ? TEIRendition.inside(box: setting) : setting,
               inlineRend: inlineRend, gloss: glossing(element), opened: entry) {
               flush()
               if !boxed { close(from: entry, setting) }
-              currentBox = outerBox
+              if !boxToken.isEmpty { boxStack.removeLast() }
               blockPending = true
               paragraphPending = true
             }
@@ -5167,9 +5168,8 @@ public enum TEIRenderer {
             let epigraph = element.name == "epigraph"
             let bordered = !epigraph && TEIRendition.drawsBox(setting)
             let setsBox = epigraph || bordered
-            let outerBox = currentBox
-            if epigraph { currentBox = ownRend }
-            if bordered { currentBox = boxRend(setting) }
+            let boxToken = epigraph ? ownRend : (bordered ? boxRend(setting) : "")
+            if !boxToken.isEmpty { boxStack.append(boxToken) }
             // A block begins a line of its own; only furniture set beside
             // furniture (a page number, then a running head) shares one.
             if element.name != "fw" { lineBroken = true }
@@ -5207,7 +5207,7 @@ public enum TEIRenderer {
               }
               blockPending = true
               if isParagraph { paragraphPending = true }
-              if setsBox { currentBox = outerBox }
+              if !boxToken.isEmpty { boxStack.removeLast() }
               if element.name != "fw" { lineBroken = true }
             }
           case "table":
@@ -5292,8 +5292,8 @@ public enum TEIRenderer {
               rend, TEIRenderer.blockSetting(of: ownRend), .block(first: lines.count == opened && runs.isEmpty))
             let type = TEIRenderer.typeSetting(of: ownRend)
             let boxed = TEIRendition.drawsBox(setting)
-            let outerBox = currentBox
-            if boxed { currentBox = boxRend(setting) }
+            let boxToken = boxed ? boxRend(setting) : ""
+            if !boxToken.isEmpty { boxStack.append(boxToken) }
             descend(
               element, kind: kind, rend: boxed ? TEIRendition.inside(box: setting) : setting,
               inlineRend: type.isEmpty ? inlineRend : joined(type), alternative: alternative, zone: initialZone,
@@ -5305,7 +5305,7 @@ public enum TEIRenderer {
               lineBroken = true
               breakReflow = false
               reflowBreakOnNextLB = false
-              if boxed { currentBox = outerBox }
+              if !boxToken.isEmpty { boxStack.removeLast() }
             }
           default:
             // Words, punctuation, sentences, glyphs, names, dates, numbers,

@@ -913,6 +913,240 @@
       return out
     }
 
+    /// One resolved word zone on a page's scan (`TEIFacsimile.wordZones(of:)`),
+    /// normalized to a 4-corner `[0, 1]` surface polygon with its physical
+    /// `block` and `line` identity and owning line `baseline` (empty where none).
+    public struct WordZone: Sendable, Equatable {
+      public let id: String
+      public let block: Int
+      public let line: Int
+      public let fractions: [Double]
+      public let baseline: [Double]
+
+      public init(id: String, block: Int, line: Int, fractions: [Double], baseline: [Double] = []) {
+        self.id = id
+        self.block = block
+        self.line = line
+        self.fractions = fractions
+        self.baseline = baseline
+      }
+    }
+
+    /// Authoritative word-geometry collection for every zone ID referenced by
+    /// `page`'s words (`TEIRenderer.words(of:)`). Measured layout word polygons
+    /// retain their exact 4-corner polygon, physical block/line indices, and
+    /// line baseline; rectangular `@facs` zones in `page.zones` are normalized
+    /// to clockwise 4-corner `[0, 1]` polygons and assigned physical block and
+    /// line identity (matching an enclosing layout line/block when present, or
+    /// deterministic non-colliding physical block/line indices otherwise).
+    public static func wordZones(of page: TEIPage) -> [WordZone] {
+      page.structure.wordZones.value { readWordZones(of: page) }
+    }
+
+    private static let verticalScripts: Set<String> = ["Mong", "Phag", "Soyo", "Zanb"]
+    private static let verticalPrimaryLanguages: Set<String> = ["mnc", "sjo"]
+
+    private static func isVerticalPage(_ page: TEIPage) -> Bool {
+      let trimmed = page.documentLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty {
+        let parts = trimmed.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "-" || $0 == "_" })
+        if let first = parts.first, first.count >= 2, first.allSatisfy({ $0.isASCII && $0.isLetter }) {
+          var script: String?
+          for subtag in parts.dropFirst() {
+            if subtag.count <= 1 { break }
+            if subtag.count == 4 && subtag.allSatisfy({ $0.isASCII && $0.isLetter }) {
+              script = subtag.prefix(1).uppercased() + subtag.dropFirst().lowercased()
+              break
+            }
+          }
+          if let script {
+            if verticalScripts.contains(script) { return true }
+          } else if verticalPrimaryLanguages.contains(first.lowercased()) {
+            return true
+          }
+        }
+      }
+      for value in page.renditions.values {
+        let lower = value.lowercased()
+        if lower.contains("writing-mode") && (lower.contains("vertical-rl") || lower.contains("vertical-lr")) {
+          return true
+        }
+      }
+      return false
+    }
+
+    private static func polygonAABB(_ fractions: [Double]) -> (left: Double, top: Double, right: Double, bottom: Double)? {
+      guard fractions.count >= 6, fractions.count % 2 == 0 else { return nil }
+      var minX = Double.infinity, minY = Double.infinity
+      var maxX = -Double.infinity, maxY = -Double.infinity
+      var i = 0
+      while i < fractions.count {
+        let x = fractions[i], y = fractions[i + 1]
+        guard x.isFinite, y.isFinite else { return nil }
+        if x < minX { minX = x }
+        if x > maxX { maxX = x }
+        if y < minY { minY = y }
+        if y > maxY { maxY = y }
+        i += 2
+      }
+      guard minX.isFinite, maxX.isFinite, minY.isFinite, maxY.isFinite, maxX > minX, maxY > minY else {
+        return nil
+      }
+      return (minX, minY, maxX, maxY)
+    }
+
+    private static func readWordZones(of page: TEIPage) -> [WordZone] {
+      var referenced: [(id: String, teiLine: Int, stream: TEIProjection.StreamKey)] = []
+      var seenIDs: Set<String> = []
+      for unit in page.units {
+        for id in unit.zones where !id.isEmpty && seenIDs.insert(id).inserted {
+          referenced.append((id: id, teiLine: unit.line, stream: unit.stream))
+        }
+      }
+      guard !referenced.isEmpty else { return [] }
+
+      let layoutZones = layout(of: page)
+      var layoutByID: [String: (isWord: Bool, zone: WordZone)] = [:]
+      var layoutBlocks: [(block: Int, box: (left: Double, top: Double, right: Double, bottom: Double))] = []
+      var layoutLines: [(
+        block: Int, line: Int, box: (left: Double, top: Double, right: Double, bottom: Double), baseline: [Double]
+      )] = []
+      var currentBlock = -1
+      var currentLine = -1
+      var currentBaseline: [Double] = []
+      for zone in layoutZones {
+        if zone.type == "block" {
+          currentBlock += 1
+          currentBaseline = []
+          if let box = polygonAABB(zone.fractions) {
+            layoutBlocks.append((block: currentBlock, box: box))
+          }
+          continue
+        }
+        if zone.type == "line" {
+          currentLine += 1
+          currentBaseline = zone.baseline.count == 4 ? zone.baseline : []
+          if let box = polygonAABB(zone.fractions) {
+            layoutLines.append((block: currentBlock, line: currentLine, box: box, baseline: currentBaseline))
+          }
+        }
+        guard !zone.id.isEmpty, zone.fractions.count == 8, polygonAABB(zone.fractions) != nil else { continue }
+        let isWord = zone.type == "word"
+        let baseline = isWord ? currentBaseline : (zone.baseline.count == 4 ? zone.baseline : [])
+        if let existing = layoutByID[zone.id], existing.isWord {
+          continue
+        }
+        layoutByID[zone.id] = (
+          isWord: isWord,
+          zone: WordZone(
+            id: zone.id, block: currentBlock, line: currentLine,
+            fractions: zone.fractions, baseline: baseline)
+        )
+      }
+
+      let vertical = isVerticalPage(page)
+      var nextBlock = max(0, currentBlock + 1)
+      var nextLine = max(0, currentLine + 1)
+      var streamBlocks: [TEIProjection.StreamKey: Int] = [:]
+      var syntheticLines: [(block: Int, teiLine: Int, line: Int, lo: Double, hi: Double)] = []
+
+      func matchContainer(
+        _ box: (left: Double, top: Double, right: Double, bottom: Double),
+        in containers: [(box: (left: Double, top: Double, right: Double, bottom: Double), index: Int)]
+      ) -> Int? {
+        let boxArea = (box.right - box.left) * (box.bottom - box.top)
+        guard boxArea > 0 else { return nil }
+        let cx = (box.left + box.right) / 2
+        let cy = (box.top + box.bottom) / 2
+        var best: (index: Int, area: Double, containsCenter: Bool)?
+        for entry in containers {
+          let c = entry.box
+          let interW = max(0, min(box.right, c.right) - max(box.left, c.left))
+          let interH = max(0, min(box.bottom, c.bottom) - max(box.top, c.top))
+          let interArea = interW * interH
+          let containsCenter = cx >= c.left && cx <= c.right && cy >= c.top && cy <= c.bottom
+          guard containsCenter || interArea >= 0.5 * boxArea else { continue }
+          if let current = best {
+            if interArea > current.area + 1e-12
+              || (abs(interArea - current.area) <= 1e-12 && containsCenter && !current.containsCenter)
+            {
+              best = (entry.index, interArea, containsCenter)
+            }
+          } else {
+            best = (entry.index, interArea, containsCenter)
+          }
+        }
+        return best?.index
+      }
+
+      let lineContainers = layoutLines.enumerated().map { (box: $0.element.box, index: $0.offset) }
+      let blockContainers = layoutBlocks.enumerated().map { (box: $0.element.box, index: $0.offset) }
+
+      var out: [WordZone] = []
+      out.reserveCapacity(referenced.count)
+      for ref in referenced {
+        if let measured = layoutByID[ref.id] {
+          out.append(measured.zone)
+          continue
+        }
+        guard let zone = page.zones[ref.id],
+          let polygon = zone.normalizedPolygon,
+          let box = zone.normalizedBox
+        else { continue }
+        if let matchedLineIdx = matchContainer(box, in: lineContainers) {
+          let line = layoutLines[matchedLineIdx]
+          out.append(
+            WordZone(
+              id: ref.id, block: line.block, line: line.line,
+              fractions: polygon, baseline: line.baseline))
+          continue
+        }
+        let assignedBlock: Int
+        if let matchedBlockIdx = matchContainer(box, in: blockContainers) {
+          assignedBlock = layoutBlocks[matchedBlockIdx].block
+        } else if let existingBlock = streamBlocks[ref.stream] {
+          assignedBlock = existingBlock
+        } else {
+          assignedBlock = nextBlock
+          nextBlock += 1
+          streamBlocks[ref.stream] = assignedBlock
+        }
+        let crossLo = vertical ? box.left : box.top
+        let crossHi = vertical ? box.right : box.bottom
+        let crossSpan = crossHi - crossLo
+        var assignedLine: Int?
+        for idx in syntheticLines.indices {
+          let candidate = syntheticLines[idx]
+          guard candidate.block == assignedBlock && candidate.teiLine == ref.teiLine else { continue }
+          let existingSpan = candidate.hi - candidate.lo
+          let shorter = min(existingSpan, crossSpan)
+          let taller = max(existingSpan, crossSpan)
+          let overlap = min(candidate.hi, crossHi) - max(candidate.lo, crossLo)
+          if shorter > 0 && overlap > shorter / 2 {
+            assignedLine = candidate.line
+            if taller <= 1.5 * shorter {
+              syntheticLines[idx].lo = min(candidate.lo, crossLo)
+              syntheticLines[idx].hi = max(candidate.hi, crossHi)
+            }
+            break
+          }
+        }
+        let finalLine: Int
+        if let assignedLine {
+          finalLine = assignedLine
+        } else {
+          finalLine = nextLine
+          nextLine += 1
+          syntheticLines.append((block: assignedBlock, teiLine: ref.teiLine, line: finalLine, lo: crossLo, hi: crossHi))
+        }
+        out.append(
+          WordZone(
+            id: ref.id, block: assignedBlock, line: finalLine,
+            fractions: polygon, baseline: []))
+      }
+      return out
+    }
+
     /// Every surface's measured text block (`TEITextBlock`), in document
     /// order. A zone whose points are not four corners, or whose surface
     /// declares no extent, is left out.
@@ -1133,11 +1367,11 @@
           ns.pop(rawName: info.rawName, localName: info.name)
           continue
         }
-        let parsedAttrs = (info.name == "zone" || TEIMarkup.NamespaceStack.hasXMLAttribute(in: token))
+        let parsedAttrs = (info.name == "zone" || info.name == "graphic" || TEIMarkup.NamespaceStack.hasXMLAttribute(in: token))
           ? TEIMarkup.attributes(in: token) : nil
         let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
         let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
-        if isTEI && info.name == "zone", let id = parsedAttrs?["xml:id"], !id.isEmpty {
+        if isTEI && (info.name == "zone" || info.name == "graphic"), let id = parsedAttrs?["xml:id"], !id.isEmpty {
           ids.insert(id)
         }
         if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {

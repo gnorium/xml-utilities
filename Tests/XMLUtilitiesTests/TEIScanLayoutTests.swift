@@ -179,4 +179,84 @@ final class TEIScanLayoutTests: XCTestCase {
     XCTAssertNil(extremeBlock.size)
     XCTAssertNil(extremeBlock.typeArea)
   }
+
+  /// Rectangular `@facs` zones referenced by `<hi>`-wrapped `<w>` and `<pc>`
+  /// elements normalize to 4-corner polygons in `TEIFacsimile.wordZones(of:)`
+  /// with physical block and line identity even when the surface has no
+  /// measured `textblock`.
+  func testWordZonesNormalizeRectangularZonesForWrappedWordsAndPunctuation() throws {
+    let xml = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <facsimile>
+          <surface n="1" ulx="0" uly="0" lrx="1000" lry="1000">
+            <graphic url="\#(Self.service)/full/max/0/default.jpg"/>
+            <zone xml:id="z1" ulx="200" uly="100" lrx="230" lry="130"/>
+            <zone xml:id="z2" ulx="240" uly="100" lrx="270" lry="130"/>
+            <zone xml:id="z3" ulx="200" uly="140" lrx="260" lry="170"/>
+            <zone xml:id="z4" ulx="20" uly="100" lrx="80" lry="130"/>
+          </surface>
+        </facsimile>
+        <text><body>
+          <pb n="1" facs="\#(Self.service)/full/max/0/default.jpg"/>
+          <ab><lb/>Black text <hi rend="color(red)"><w facs="#z1">॥</w></hi> <hi rend="color(red)"><pc facs="#z2">॥</pc></hi><lb/><w facs="#z3">Next</w></ab>
+          <note place="margin-left"><w facs="#z4">Gloss</w></note>
+        </body></text>
+      </TEI>
+      """#
+    let page = try XCTUnwrap(TEIRenderer.pages(in: xml, marksWords: true).first)
+    let wordZones = TEIFacsimile.wordZones(of: page)
+    XCTAssertEqual(wordZones.map(\.id), ["z1", "z2", "z3", "z4"])
+    XCTAssertEqual(wordZones[0].fractions, [0.2, 0.1, 0.23, 0.1, 0.23, 0.13, 0.2, 0.13])
+    XCTAssertEqual(wordZones[1].fractions, [0.24, 0.1, 0.27, 0.1, 0.27, 0.13, 0.24, 0.13])
+    XCTAssertEqual(wordZones[0].block, wordZones[1].block)
+    XCTAssertEqual(wordZones[0].line, wordZones[1].line)
+    XCTAssertEqual(wordZones[2].block, wordZones[0].block)
+    XCTAssertNotEqual(wordZones[2].line, wordZones[0].line)
+    XCTAssertNotEqual(wordZones[3].block, wordZones[0].block)
+  }
+
+  /// Mixed surfaces combine measured polygon word zones (preserving skew and
+  /// line baselines) with rectangular `@facs` word zones (inheriting matching
+  /// layout line/block/baseline), while broken rectangular words across lines
+  /// receive distinct physical line indices and noncanonical surfaces normalize
+  /// to `[0, 1]`.
+  func testWordZonesCombineMeasuredPolygonsAndRectangularZonesWithNoncanonicalExtents() throws {
+    let xml = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <facsimile>
+          <surface n="1" ulx="100" uly="200" lrx="1100" lry="1200">
+            <graphic url="\#(Self.service)/full/max/0/default.jpg" width="2000px" height="2000px"/>
+            <zone xml:id="tb" type="textblock" points="200,300 900,300 900,900 200,900" style="font-size:40px"/>
+            <zone type="block" subtype="main" points="200,300 900,300 900,900 200,900"/>
+            <zone type="line" points="200,300 900,300 900,340 200,340"><path type="baseline" points="200,335 900,335"/></zone>
+            <zone xml:id="wz1" type="word" points="200,302 320,304 318,338 198,336"/>
+            <zone xml:id="rect-on-line" ulx="340" uly="305" lrx="460" lry="335"/>
+            <zone xml:id="broken-1" ulx="200" uly="500" lrx="300" lry="530"/>
+            <zone xml:id="broken-2" ulx="200" uly="550" lrx="300" lry="580"/>
+          </surface>
+        </facsimile>
+        <text><body>
+          <pb n="1" facs="\#(Self.service)/full/max/0/default.jpg"/>
+          <p><lb/><w facs="#wz1">Skewed</w> <w facs="#rect-on-line">Box</w> <w facs="#broken-1 #broken-2">bro-<lb break="no"/>ken</w></p>
+        </body></text>
+      </TEI>
+      """#
+    let page = try XCTUnwrap(TEIRenderer.pages(in: xml, marksWords: true).first)
+    let zones = TEIFacsimile.wordZones(of: page)
+    XCTAssertEqual(zones.map(\.id), ["wz1", "rect-on-line", "broken-1", "broken-2"])
+    // Measured skewed word polygon keeps exact skew, block 0, line 0, and baseline.
+    XCTAssertEqual(zones[0].block, 0)
+    XCTAssertEqual(zones[0].line, 0)
+    XCTAssertEqual(zones[0].baseline, [0.1, 0.135, 0.8, 0.135])
+    // Rectangular zone inside layout line 0 inherits block 0, line 0, and baseline.
+    XCTAssertEqual(zones[1].block, 0)
+    XCTAssertEqual(zones[1].line, 0)
+    XCTAssertEqual(zones[1].baseline, [0.1, 0.135, 0.8, 0.135])
+    XCTAssertEqual(zones[1].fractions, [0.24, 0.105, 0.36, 0.105, 0.36, 0.135, 0.24, 0.135])
+    // Broken rectangular word outside measured lines keeps block 0 with distinct line indices.
+    XCTAssertEqual(zones[2].block, 0)
+    XCTAssertEqual(zones[3].block, 0)
+    XCTAssertNotEqual(zones[2].line, zones[0].line)
+    XCTAssertNotEqual(zones[2].line, zones[3].line)
+  }
 }

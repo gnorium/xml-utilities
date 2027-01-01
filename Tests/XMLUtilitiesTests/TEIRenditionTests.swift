@@ -189,7 +189,7 @@ final class TEIRenditionTests: XCTestCase {
     XCTAssertEqual(TEIRendition.inColumns(note[0].rend, of: note[0].columnRend), "align(justify) css:font-size=0.5em css:column-gap=2em")
     let boxed = TEIRenderer.lines(
       in: #"<note type="binding" subtype="edition" style="border-style:solid;padding:1em;inline-size:20em;margin-inline-start:8em"><p rend="color(blue)" style="font-size:0.5em">Gift</p></note>"#)
-    XCTAssertEqual(boxed[0].box, "css:border-style=solid css:padding=1em css:inline-size=20em css:margin-inline-start=8em")
+    XCTAssertEqual(boxed[0].boxes, ["css:border-style=solid css:padding=1em css:inline-size=20em css:margin-inline-start=8em"])
     XCTAssertEqual(boxed[0].rend, "color(blue) css:font-size=0.5em")
     // A run of lines on a ground of its own (user, 2026-10-25: a shaded
     // box, gnorium-python `base_tei.fills`): its rendition's
@@ -199,15 +199,15 @@ final class TEIRenditionTests: XCTestCase {
     let filled = TEIRenderer.lines(
       in: ##"<TEI><teiHeader><encodingDesc><tagsDecl><rendition xml:id="fill-d7e4f3" scheme="css">background-color:#D7E4F3</rendition></tagsDecl></encodingDesc></teiHeader><text><body><ab rendition="#fill-d7e4f3" rend="color(red)" style="padding:1em"><lb/>Boxed<lb/>lines</ab><ab><lb/>After</ab><ab style="background-color:blue"><lb/>Plain</ab></body></text></TEI>"##)
     XCTAssertEqual(filled.map(\.text), ["Boxed", "lines", "After", "Plain"])
-    XCTAssertEqual(filled[0].box, "css:background-color=#d7e4f3 css:padding=1em")
-    XCTAssertEqual(filled[1].box, filled[0].box)
-    XCTAssertEqual(filled[2].box, "")
-    XCTAssertEqual(filled[3].box, "")
+    XCTAssertEqual(filled[0].boxes, ["css:background-color=#d7e4f3 css:padding=1em"])
+    XCTAssertEqual(filled[1].boxes, filled[0].boxes)
+    XCTAssertEqual(filled[2].boxes, [])
+    XCTAssertEqual(filled[3].boxes, [])
     // The page's own pair on its <pb> (its ground, its default ink's
     // class) is the theme's: no box and no color on any line.
     let cover = TEIRenderer.lines(
       in: ##"<TEI><teiHeader><encodingDesc><tagsDecl><rendition xml:id="ground-1c2230" scheme="css">background-color:#1c2230</rendition></tagsDecl></encodingDesc></teiHeader><text><body><pb n="Front cover" rendition="#ground-1c2230" rend="color(yellow)"/><lb/>HAMLET</body></text></TEI>"##)
-    XCTAssertTrue(cover.allSatisfy { $0.box.isEmpty && !$0.rend.contains("color") })
+    XCTAssertTrue(cover.allSatisfy { $0.boxes.isEmpty && !$0.rend.contains("color") })
     // An ink is its class (`color(NAME)`, user, 2026-10-29), never a
     // sampled shade: a rendition's `color` is no part of the grammar, and
     // a line it points to is drawn in the page's ink.
@@ -530,12 +530,14 @@ final class TEIRenditionTests: XCTestCase {
       """##
     let page = try XCTUnwrap(TEIRenderer.pages(in: xml, marksWords: true).first)
     let line = try XCTUnwrap(page.lines.first)
-    let boxTokens = Set(line.box.split(whereSeparator: \.isWhitespace).map(String.init))
+    let boxString = try XCTUnwrap(line.boxes.first)
+    XCTAssertEqual(line.boxes.count, 1)
+    let boxTokens = Set(boxString.split(whereSeparator: \.isWhitespace).map(String.init))
     XCTAssertTrue(boxTokens.contains("css:border-inline-start-style=double"))
     XCTAssertTrue(boxTokens.contains("css:border-inline-end-style=double"))
     XCTAssertTrue(boxTokens.contains("css:border-color=red"))
     XCTAssertTrue(boxTokens.contains("css:padding-inline=0.4em"))
-    XCTAssertFalse(line.box.contains("color("))
+    XCTAssertFalse(boxString.contains("color("))
     XCTAssertEqual(line.rend, "")
 
     let nonSpaceRuns = line.runs.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }

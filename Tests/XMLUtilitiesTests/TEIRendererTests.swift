@@ -1508,7 +1508,7 @@ final class TEIRendererTests: XCTestCase {
     let lines = TEIRenderer.lines(
       in: #"<p>Before</p><epigraph rend="align(center) smaller"><cit><quote><lg><l rend="align(left)">A line<lb/></l></lg></quote><bibl rend="align(right)">Author<lb/></bibl></cit></epigraph><note type="binding" subtype="edition"><stamp>Stamp</stamp></note>"#)
     XCTAssertEqual(lines.map(\.text), ["Before", "A line", "Author", "Stamp"])
-    XCTAssertEqual(lines.map(\.box), ["", "align(center) smaller", "align(center) smaller", ""])
+    XCTAssertEqual(lines.map(\.boxes), [[], ["align(center) smaller"], ["align(center) smaller"], []])
     XCTAssertEqual(lines.map(\.rend), ["", "align(left)", "align(right)", ""])
     XCTAssertEqual(lines.map(\.opensParagraph), [true, true, true, true])
   }
@@ -1769,7 +1769,7 @@ final class TEIRendererTests: XCTestCase {
     let speechLines = try XCTUnwrap(TEIRenderer.pages(in: speech).first).lines
     func shape(_ lines: [TEILine]) -> [String] {
       lines.map {
-        "\($0.zone?.id ?? "-")|\($0.text)|\($0.opensBlock)|\($0.opensParagraph)|\($0.sharesLine)|\($0.rend)|\($0.box)"
+        "\($0.zone?.id ?? "-")|\($0.text)|\($0.opensBlock)|\($0.opensParagraph)|\($0.sharesLine)|\($0.rend)|\($0.boxes.joined(separator: ";"))"
       }
     }
     XCTAssertEqual(shape(speechLines), shape(flatLines))
