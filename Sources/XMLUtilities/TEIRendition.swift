@@ -93,7 +93,9 @@ public enum TEIRendition {
     "margin-left", "margin-right", "margin-block-start", "margin-block-end", "margin-inline-start",
     "margin-inline-end", "text-align", "font-weight", "font-style", "font-variant-caps", "font-variant-numeric",
     "column-gap",
-    "inline-size", "block-size", "border-style", "padding", "padding-block", "padding-inline", "padding-block-start",
+    "inline-size", "block-size", "border-style", "border-inline-style", "border-block-style",
+    "border-inline-start-style", "border-inline-end-style", "border-block-start-style", "border-block-end-style",
+    "border-color", "padding", "padding-block", "padding-inline", "padding-block-start",
     "padding-block-end", "padding-inline-start", "padding-inline-end", "background-color",
     // A display line shaped to its print (gnorium-python `base_tei._shape`): the face's width axis, and a
     // scale about its baseline (`translateY(<em>)scale(<s>)` or `scale(<x>,<y>)`, one token: a rend's
@@ -120,14 +122,20 @@ public enum TEIRendition {
   static let startMargins: Set<String> = ["margin-top", "margin-block-start"]
   /// A block's margin after it: its last child's collapses with it.
   static let endMargins: Set<String> = ["margin-bottom", "margin-block-end"]
-  /// What draws a block's box—a printed rule around it (`border-style`), its
-  /// inset (`padding…`), its measure (`inline-size`), its own ground (a
-  /// shaded box, a tinted panel: `background-color`)—and places it: its
-  /// own box's, which no child takes.
-  public static let boxProperties: Set<String> = [
-    "border-style", "padding", "padding-block", "padding-inline", "padding-block-start", "padding-block-end",
-    "padding-inline-start", "padding-inline-end", "inline-size", "block-size", "background-color",
+  /// The CSS border-style properties accepted on TEI blocks: shorthand
+  /// `border-style` plus logical axis and per-side border styles.
+  public static let borderStyleProperties: Set<String> = [
+    "border-style", "border-inline-style", "border-block-style", "border-inline-start-style",
+    "border-inline-end-style", "border-block-start-style", "border-block-end-style",
   ]
+  /// What draws a block's box—a printed rule around it (`borderStyleProperties`,
+  /// named `border-color`), its inset (`padding…`), its measure (`inline-size`),
+  /// its own ground (a shaded box, a tinted panel: `background-color`)—and places
+  /// it: its own box's, which no child takes.
+  public static let boxProperties: Set<String> = borderStyleProperties.union([
+    "border-color", "padding", "padding-block", "padding-inline", "padding-block-start", "padding-block-end",
+    "padding-inline-start", "padding-inline-end", "inline-size", "block-size", "background-color",
+  ])
 
   /// The largest length a CSS length (and a `<space>`'s) may measure in
   /// `unit`: in the body type's em, twice the page-em bounds they replace.
@@ -144,7 +152,13 @@ public enum TEIRendition {
     // Old-style or lining figures, as the print sets its numerals (the
     // edition face's onum and lnum).
     if property == "font-variant-numeric" { return ["normal", "oldstyle-nums", "lining-nums"].contains(value) }
-    if property == "border-style" { return ["none", "solid", "double", "dotted", "dashed"].contains(value) }
+    if borderStyleProperties.contains(property) {
+      return ["none", "solid", "double", "dotted", "dashed"].contains(value)
+    }
+    // Named border ink: strictly one of the 13 canonical ISCC–NBS ink names
+    // (`TEIRenderer.inks`), painted via the theme-aware OKLCH palette rather
+    // than raw hex or browser color keywords.
+    if property == "border-color" { return TEIRenderer.inks.contains(value) }
     // A region's own ground (user, 2026-10-25: gnorium-python
     // `base_tei.fills`), drawn as encoded in every theme: "#rrggbb" only.
     if property == "background-color" { return isHexColor(value) }
@@ -1839,12 +1853,14 @@ public enum TEIRendition {
   }
 
   /// Whether a rend draws a box around its block: a printed rule
-  /// (`border-style`) or a ground of its own (`background-color`).
+  /// (`borderStyleProperties`) or a ground of its own (`background-color`).
   public static func drawsBox(_ rend: String) -> Bool {
     let setting = Setting(rend)
     if let bg = setting.value("background-color"), valid(property: "background-color", value: bg) { return true }
-    guard let style = setting.value("border-style"), valid(property: "border-style", value: style) else { return false }
-    return style != "none"
+    return borderStyleProperties.contains { property in
+      guard let style = setting.value(property), valid(property: property, value: style) else { return false }
+      return style != "none"
+    }
   }
 
   /// Whether a value is a color as "#rrggbb": six hexadecimal digits.

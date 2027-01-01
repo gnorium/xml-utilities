@@ -433,4 +433,123 @@ final class TEIRenditionTests: XCTestCase {
     XCTAssertEqual(area.foot, 3.5, accuracy: 1e-9)
     XCTAssertEqual(area.inner, 4.5, accuracy: 1e-9)
   }
+
+  /// Logical per-side border styles and named `border-color` (strictly the 13
+  /// canonical ISCC–NBS ink names) validate, draw boxes, stay on the box
+  /// without leaking to inner lines, and round-trip through `serializeHeader`.
+  func testLogicalPerSideBorderStylesAndNamedBorderColor() throws {
+    let expectedStyles: Set<String> = [
+      "border-style",
+      "border-inline-style",
+      "border-block-style",
+      "border-inline-start-style",
+      "border-inline-end-style",
+      "border-block-start-style",
+      "border-block-end-style",
+    ]
+    XCTAssertEqual(TEIRendition.borderStyleProperties, expectedStyles)
+    for property in expectedStyles.union(["border-color"]) {
+      XCTAssertTrue(TEIRendition.properties.contains(property), "Missing \(property) in TEIRendition.properties")
+      XCTAssertTrue(TEIRendition.boxProperties.contains(property), "Missing \(property) in TEIRendition.boxProperties")
+    }
+
+    for property in expectedStyles {
+      for allowed in ["none", "solid", "double", "dotted", "dashed"] {
+        XCTAssertTrue(TEIRendition.valid(property: property, value: allowed), "\(property):\(allowed)")
+      }
+      for rejected in ["groove", "ridge", "inset", "2px", ""] {
+        XCTAssertFalse(TEIRendition.valid(property: property, value: rejected), "\(property):\(rejected)")
+      }
+      XCTAssertTrue(TEIRendition.drawsBox("css:\(property)=solid"), property)
+      XCTAssertTrue(TEIRendition.drawsBox("css:\(property)=double"), property)
+      XCTAssertFalse(TEIRendition.drawsBox("css:\(property)=none"), property)
+    }
+
+    // Named `border-color` accepts every canonical ink name and rejects hex or arbitrary keywords.
+    XCTAssertEqual(TEIRenderer.inks.count, 13)
+    for ink in TEIRenderer.inks {
+      XCTAssertTrue(TEIRendition.valid(property: "border-color", value: ink), "border-color:\(ink)")
+    }
+    for rejected in ["#ff0000", "#d7e4f3", "crimson", "darkred", "grey", "currentcolor", "transparent", "rgb(255,0,0)", "RED", ""] {
+      XCTAssertFalse(TEIRendition.valid(property: "border-color", value: rejected), "border-color:\(rejected)")
+    }
+
+    // `border-color` alone draws no box; a non-none per-side border style overrides `border-style:none`.
+    XCTAssertFalse(TEIRendition.drawsBox("css:border-color=red"))
+    XCTAssertFalse(TEIRendition.drawsBox("css:border-inline-start-style=none css:border-inline-end-style=none"))
+    XCTAssertTrue(TEIRendition.drawsBox("css:border-style=none css:border-inline-start-style=double"))
+
+    let frameTokens = TEIRendition.tokens(
+      "border-inline-start-style:double;border-inline-end-style:double;border-color:Red;padding-inline:0.4em;border-color:#ff0000;font-size:1.2em")
+    XCTAssertEqual(
+      frameTokens,
+      "css:border-inline-start-style=double css:border-inline-end-style=double css:border-color=red css:padding-inline=0.4em css:font-size=1.2em")
+
+    let boxOnly = TEIRendition.box(of: frameTokens)
+    let boxTokens = Set(boxOnly.split(whereSeparator: \.isWhitespace).map(String.init))
+    XCTAssertTrue(boxTokens.contains("css:border-inline-start-style=double"))
+    XCTAssertTrue(boxTokens.contains("css:border-inline-end-style=double"))
+    XCTAssertTrue(boxTokens.contains("css:border-color=red"))
+    XCTAssertTrue(boxTokens.contains("css:padding-inline=0.48em"))
+    XCTAssertFalse(boxOnly.contains("font-size"))
+
+    let insideOnly = TEIRendition.inside(box: frameTokens)
+    XCTAssertEqual(insideOnly, "css:font-size=1.2em")
+
+    let declaration = TEIRendition.tokens(
+      "border-inline-start-style:double;border-inline-end-style:double;border-color:red;padding-inline:0.4em")
+    let header = TEIRendition.serializeHeader(["frame-red": declaration])
+    XCTAssertTrue(
+      header.contains(
+        #"<rendition xml:id="frame-red" scheme="css">border-inline-start-style:double;border-inline-end-style:double;border-color:red;padding-inline:0.4em;</rendition>"#),
+      header)
+    XCTAssertEqual(TEIRendition.declarations(of: header)["frame-red"], declaration)
+  }
+
+  /// A framed `<ab>` with red per-side double borders keeps `border-color` on
+  /// its box without coloring inner black lines, while inline `<hi rend="color(red)">`
+  /// wrapping `<w facs>` or `<pc facs>` colors only those runs and preserves zone links.
+  func testFramedBlockBorderColorDoesNotBleedAndInlineColoredTokensKeepZones() throws {
+    let xml = ##"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <teiHeader><encodingDesc><tagsDecl>
+          <rendition xml:id="frame-red" scheme="css">border-inline-start-style:double;border-inline-end-style:double;border-color:red;padding-inline:0.4em</rendition>
+        </tagsDecl></encodingDesc></teiHeader>
+        <facsimile>
+          <surface n="1" ulx="0" uly="0" lrx="1000" lry="1000">
+            <graphic url="https://example.org/iiif/1/full/max/0/default.jpg"/>
+            <zone xml:id="z1" ulx="200" uly="100" lrx="230" lry="130"/>
+            <zone xml:id="z2" ulx="240" uly="100" lrx="270" lry="130"/>
+          </surface>
+        </facsimile>
+        <text><body>
+          <pb n="1" facs="https://example.org/iiif/1/full/max/0/default.jpg"/>
+          <ab rendition="#frame-red"><lb/>Black text <hi rend="color(red)"><w facs="#z1">॥</w></hi> <hi rend="color(red)"><pc facs="#z2">॥</pc></hi> tail</ab>
+        </body></text>
+      </TEI>
+      """##
+    let page = try XCTUnwrap(TEIRenderer.pages(in: xml, marksWords: true).first)
+    let line = try XCTUnwrap(page.lines.first)
+    let boxTokens = Set(line.box.split(whereSeparator: \.isWhitespace).map(String.init))
+    XCTAssertTrue(boxTokens.contains("css:border-inline-start-style=double"))
+    XCTAssertTrue(boxTokens.contains("css:border-inline-end-style=double"))
+    XCTAssertTrue(boxTokens.contains("css:border-color=red"))
+    XCTAssertTrue(boxTokens.contains("css:padding-inline=0.4em"))
+    XCTAssertFalse(line.box.contains("color("))
+    XCTAssertEqual(line.rend, "")
+
+    let nonSpaceRuns = line.runs.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    let blackRuns = nonSpaceRuns.filter { $0.text != "॥" }
+    XCTAssertEqual(blackRuns.map(\.text), ["Black", "text", "tail"])
+    XCTAssertTrue(blackRuns.allSatisfy { $0.rend.isEmpty })
+
+    let redRuns = nonSpaceRuns.filter { $0.text == "॥" }
+    XCTAssertEqual(redRuns.count, 2)
+    XCTAssertTrue(redRuns.allSatisfy { $0.rend == "color(red)" && $0.word != nil })
+
+    let words = TEIRenderer.words(of: page)
+    let dandas = words.filter { $0.surface == "॥" }
+    XCTAssertEqual(dandas.count, 2)
+    XCTAssertEqual(dandas.map(\.zones), [["z1"], ["z2"]])
+  }
 }
