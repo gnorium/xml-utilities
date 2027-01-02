@@ -419,4 +419,30 @@ final class XMLPerformanceTests: XCTestCase {
     XCTAssertEqual(opening.tag, #"<tei:text xml:lang="en">"#)
     XCTAssertEqual(opening.rawName, "tei:text")
   }
+
+  func testPageBearingNestingDepthLimitIsConsistentAt512And513() {
+    func buildPageDoc(divCount: Int) -> String {
+      #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>"#
+        + String(repeating: "<div>", count: divCount)
+        + #"<pb n="1" facs="https://example.org/iiif/depth/full/max/0/default.jpg"/><p>ok</p>"#
+        + String(repeating: "</div>", count: divCount)
+        + "</body></text></TEI>"
+    }
+
+    // 3 outer tags (<TEI>, <text>, <body>) + 508 <div>s = 511 open ancestors -> <pb/> and <p> at depth 512.
+    let atLimit = buildPageDoc(divCount: 508)
+    XCTAssertEqual(TEIRenderer.pageRanges(in: atLimit).count, 1)
+    XCTAssertEqual(TEIRenderer.pageFrames(in: atLimit).count, 1)
+    XCTAssertEqual(TEIRenderer.outerTextPageSpans(in: atLimit).count, 1)
+    XCTAssertEqual(TEIRenderer.pages(in: atLimit).count, 1)
+    XCTAssertEqual(TEIRenderer.buildPageRangeIndex(in: atLimit).ranges.count, 1)
+
+    // 3 outer tags + 509 <div>s = 512 open ancestors -> <pb/> at depth 513 must be rejected identically.
+    let pastLimit = buildPageDoc(divCount: 509)
+    XCTAssertTrue(TEIRenderer.pageRanges(in: pastLimit).isEmpty)
+    XCTAssertTrue(TEIRenderer.pageFrames(in: pastLimit).isEmpty)
+    XCTAssertTrue(TEIRenderer.outerTextPageSpans(in: pastLimit).isEmpty)
+    XCTAssertTrue(TEIRenderer.pages(in: pastLimit).isEmpty)
+    XCTAssertTrue(TEIRenderer.buildPageRangeIndex(in: pastLimit).ranges.isEmpty)
+  }
 }

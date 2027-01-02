@@ -180,14 +180,51 @@
       return String(decoding: out, as: UTF8.self)
     }
 
+    /// Normalizes literal XML 1.0 §2.11 line endings (`\r\n` and standalone `\r`)
+    /// to `\n` in a single UTF-8 byte pass without altering numeric character
+    /// references or fusing adjacent combining marks.
+    static func normalizingLineEndings(_ text: String) -> String {
+      guard text.utf8.contains(0x0D) else { return text }
+      let bytes = Array(text.utf8)
+      let count = bytes.count
+      var out: [UInt8] = []
+      out.reserveCapacity(count)
+      var i = 0
+      while i < count {
+        if bytes[i] == 0x0D {
+          out.append(0x0A)
+          i += (i + 1 < count && bytes[i + 1] == 0x0A) ? 2 : 1
+        } else {
+          let start = i
+          while i < count && bytes[i] != 0x0D { i += 1 }
+          out.append(contentsOf: bytes[start..<i])
+        }
+      }
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    private enum EntityDecodeMode {
+      case entitiesOnly
+      case textContent
+      case attributeValue
+    }
+
     /// The five XML named entities plus numeric character references (`&#DDD;`
-    /// and `&#xHHH;`), decoded in a single UTF-8 byte pass so `&amp;lt;` becomes
-    /// `&lt;`, combining marks following `;` (e.g. `&#101;\u{0301}`) never fuse
-    /// with the terminator, arbitrarily zero-padded numeric references decode
-    /// without artificial length cutoffs, and numeric references outside the
-    /// XML 1.0 `Char` production are left undecoded.
+    /// and `&#xHHH;`, lowercase `x` only per XML 1.0 §4.1), decoded in a single
+    /// UTF-8 byte pass so `&amp;lt;` becomes `&lt;`, combining marks following
+    /// `;` (e.g. `&#101;\u{0301}`) never fuse with the terminator, arbitrarily
+    /// zero-padded numeric references decode without artificial length cutoffs,
+    /// and numeric references outside the XML 1.0 `Char` production are left
+    /// undecoded.
     public static func decodingEntities(_ text: String) -> String {
-      decodeEntities(text, normalizeAttributeWhitespace: false)
+      decodeEntities(text, mode: .entitiesOnly)
+    }
+
+    /// Decodes XML element character data per XML 1.0 §2.11: literal `\r\n` and
+    /// standalone `\r` normalize to `\n` before entity decoding, while numeric
+    /// character references such as `&#13;` preserve their referenced scalars.
+    static func decodingTextContent(_ text: String) -> String {
+      decodeEntities(text, mode: .textContent)
     }
 
     /// Decodes an XML attribute value per XML 1.0 §2.11 and §3.3.3:
@@ -195,15 +232,18 @@
     /// while numeric character references (`&#9;`, `&#10;`, `&#13;`) preserve
     /// their referenced scalars, and illegal XML 1.0 numeric refs are rejected.
     static func decodingAttributeValue(_ text: String) -> String {
-      decodeEntities(text, normalizeAttributeWhitespace: true)
+      decodeEntities(text, mode: .attributeValue)
     }
 
-    private static func decodeEntities(_ text: String, normalizeAttributeWhitespace: Bool) -> String {
+    private static func decodeEntities(_ text: String, mode: EntityDecodeMode) -> String {
       let needsScan: Bool
-      if normalizeAttributeWhitespace {
-        needsScan = text.utf8.contains { $0 == 0x26 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
-      } else {
+      switch mode {
+      case .entitiesOnly:
         needsScan = text.utf8.contains(0x26)
+      case .textContent:
+        needsScan = text.utf8.contains { $0 == 0x26 || $0 == 0x0D }
+      case .attributeValue:
+        needsScan = text.utf8.contains { $0 == 0x26 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
       }
       guard needsScan else { return text }
       let bytes = Array(text.utf8)
@@ -213,7 +253,7 @@
       var i = 0
       while i < count {
         let b = bytes[i]
-        if normalizeAttributeWhitespace && (b == 0x09 || b == 0x0A || b == 0x0D) {
+        if mode == .attributeValue && (b == 0x09 || b == 0x0A || b == 0x0D) {
           if b == 0x0D && i + 1 < count && bytes[i + 1] == 0x0A {
             i += 2
           } else {
@@ -222,15 +262,31 @@
           out.append(0x20)
           continue
         }
+        if mode == .textContent && b == 0x0D {
+          if i + 1 < count && bytes[i + 1] == 0x0A {
+            i += 2
+          } else {
+            i += 1
+          }
+          out.append(0x0A)
+          continue
+        }
         if b != 0x26 {
           let start = i
-          if normalizeAttributeWhitespace {
+          switch mode {
+          case .attributeValue:
             while i < count {
               let c = bytes[i]
               if c == 0x26 || c == 0x09 || c == 0x0A || c == 0x0D { break }
               i += 1
             }
-          } else {
+          case .textContent:
+            while i < count {
+              let c = bytes[i]
+              if c == 0x26 || c == 0x0D { break }
+              i += 1
+            }
+          case .entitiesOnly:
             while i < count && bytes[i] != 0x26 { i += 1 }
           }
           out.append(contentsOf: bytes[start..<i])
@@ -239,7 +295,7 @@
         let entityStart = i + 1
         if entityStart < count && bytes[entityStart] == 0x23 {  // '#'
           var p = entityStart + 1
-          let isHex = p < count && (bytes[p] == 0x78 || bytes[p] == 0x58)  // 'x' or 'X'
+          let isHex = p < count && bytes[p] == 0x78  // 'x'
           if isHex { p += 1 }
           let radix: UInt32 = isHex ? 16 : 10
           var code: UInt32 = 0
@@ -656,8 +712,12 @@
     let kind: Kind
     let name: String
     /// The text as written: a text node's, or an element's opening tag
-    /// (empty for one whose opening the fragment cut off).
+    /// (empty for one whose opening the fragment cut off; for a paired empty
+    /// milestone, the full opening-through-closing token span).
     let raw: String
+    /// The opening tag alone (excluding any comments or closing tag fused into
+    /// a paired empty milestone), used for attribute inspection.
+    let openTag: String
     /// The closing tag; nil for an empty element or one left open.
     var close: String?
     var children: [PrettyNode] = []
@@ -677,10 +737,14 @@
     private var cachedPrintsText: Bool?
     private var cachedEdges: (PrettyItem.Projection, PrettyItem.Projection)?
 
-    init(kind: Kind, name: String = "", raw: String, selfClosing: Bool = false, isTEI: Bool = true) {
+    init(
+      kind: Kind, name: String = "", raw: String, openTag: String? = nil,
+      selfClosing: Bool = false, isTEI: Bool = true
+    ) {
       self.kind = kind
       self.name = name
       self.raw = raw
+      self.openTag = openTag ?? raw
       self.selfClosing = selfClosing
       self.isTEI = isTEI
     }
@@ -800,7 +864,7 @@
     /// Kept as written: a word or a formula (`whole`), or what says its
     /// white space is its own.
     var keepsItsSpace: Bool {
-      !isTEI || PrettyNode.whole.contains(localName) || XMLFormatter.attribute("xml:space", in: raw) == "preserve"
+      !isTEI || PrettyNode.whole.contains(localName) || XMLFormatter.attribute("xml:space", in: openTag) == "preserve"
     }
 
     /// Whether a line break may be put after this break where none stands:
@@ -812,7 +876,7 @@
     /// a `<pb/>` without `break="no"`, so only there is a put line break
     /// not inside a word.
     var opensRow: Bool {
-      ["lb", "pb"].contains(localName) && XMLFormatter.attribute("break", in: raw) != "no"
+      ["lb", "pb"].contains(localName) && XMLFormatter.attribute("break", in: openTag) != "no"
     }
 
     /// Its content as pieces, in document order; `parent` the local name of
@@ -966,12 +1030,12 @@
     func isBlock(in parent: String) -> Bool {
       PrettyNode.blocks.contains(localName)
         || (PrettyNode.titlePageParts.contains(localName) && TEIRenderer.titlePageStructure.contains(parent))
-        || (localName == "milestone" && XMLFormatter.attribute("unit", in: raw) == "document")
+        || (localName == "milestone" && XMLFormatter.attribute("unit", in: openTag) == "document")
     }
 
     /// A line break the projection ends a line at: not one inside a word.
     var breaksLine: Bool {
-      ["lb", "pb"].contains(localName) && XMLFormatter.attribute("break", in: raw) != "no"
+      ["lb", "pb"].contains(localName) && XMLFormatter.attribute("break", in: openTag) != "no"
     }
 
     /// Kept exactly as written: its content model is not element-only (the
@@ -980,7 +1044,7 @@
     var isWhole: Bool {
       selfClosing || holdsText || PrettyNode.whole.contains(localName)
         || !(name.isEmpty || PrettyNode.elementOnly.contains(localName))
-        || XMLFormatter.attribute("xml:space", in: raw) == "preserve"
+        || XMLFormatter.attribute("xml:space", in: openTag) == "preserve"
         || !children.contains { $0.kind == .element || $0.kind == .other }
     }
 
@@ -1045,6 +1109,24 @@
       if let cachedEdges { return cachedEdges }
       computeSubtreeMetrics()
       return cachedEdges ?? (.silent, .silent)
+    }
+
+    private static func isXMLComment(_ slice: Substring) -> Bool {
+      let utf8 = slice.utf8
+      guard utf8.count >= 7 else { return false }
+      let open: [UInt8] = [0x3C, 0x21, 0x2D, 0x2D]  // <!--
+      let close: [UInt8] = [0x2D, 0x2D, 0x3E]       // -->
+      var cur = utf8.startIndex
+      for b in open {
+        guard utf8[cur] == b else { return false }
+        utf8.formIndex(after: &cur)
+      }
+      var tail = utf8.endIndex
+      for b in close.reversed() {
+        utf8.formIndex(before: &tail)
+        guard utf8[tail] == b else { return false }
+      }
+      return true
     }
 
     /// The markup's tree, under a root of no name. A closing tag of nothing
@@ -1113,11 +1195,20 @@
         }
         let empty = tei && TEIMarkup.emptyElements.contains(info.name)
         let selfClosing = info.isSelfClosing || empty
-        // A paired milestone is one printed break. Its closing tag must
-        // never capture preceding text as an unmatched fragment boundary.
+        let openTag = tag
+        // A paired milestone is one printed break. Consume any intervening XML
+        // whitespace and comments through the matching qualified closing tag so
+        // its close never captures preceding siblings as an unmatched boundary.
         if empty && !info.isSelfClosing {
           var next = cursor
-          if next < ranges.count, markup[ranges[next]].utf8.allSatisfy(TEIMarkup.isXMLSpace) { next += 1 }
+          while next < ranges.count {
+            let candidate = markup[ranges[next]]
+            if candidate.utf8.allSatisfy(TEIMarkup.isXMLSpace) || Self.isXMLComment(candidate) {
+              next += 1
+            } else {
+              break
+            }
+          }
           if next < ranges.count, let close = TEIMarkup.tagInfo(of: markup[ranges[next]]),
             close.isClosing, close.rawName == name
           {
@@ -1125,7 +1216,8 @@
             cursor = next + 1
           }
         }
-        let element = PrettyNode(kind: .element, name: name, raw: tag, selfClosing: selfClosing, isTEI: tei)
+        let element = PrettyNode(
+          kind: .element, name: name, raw: tag, openTag: openTag, selfClosing: selfClosing, isTEI: tei)
         parent.children.append(element)
         if selfClosing {
           if parent.height < 1 { parent.height = 1 }

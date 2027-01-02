@@ -158,8 +158,7 @@ final class TEIFacsimileDepthAndNamespaceTests: XCTestCase {
       + String(repeating: "</div>", count: 600)
       + "</body></text></TEI>"
     let pages = TEIRenderer.pages(in: deepDoc)
-    XCTAssertEqual(pages.count, 1)
-    XCTAssertTrue(pages[0].lines.isEmpty)
+    XCTAssertTrue(pages.isEmpty)
 
     // Independently constructed deep TEIMarkup.Element tree must not overflow TEIProjection / TEIEncoding / textContent.
     let manualRoot = TEIMarkup.Element(name: "root")

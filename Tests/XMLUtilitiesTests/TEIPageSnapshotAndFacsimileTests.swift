@@ -457,5 +457,143 @@
       let cleaned = TEIFacsimile.replacingSurfaces(edits, in: xml)
       XCTAssertEqual(cleaned, #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body></body></text></TEI>"#)
     }
+
+    func testCommentedPairedEmptyPageBreaksRemainAtomicAcrossScanners() throws {
+      let xml = """
+        <t:TEI xmlns:t="http://www.tei-c.org/ns/1.0"><t:text><t:body>\
+        <t:pb n="1r" facs="\(Self.serviceA)"><!--scan--> <!--note--></t:pb><t:p>alpha</t:p>\
+        <t:pb n="1v" facs="\(Self.serviceB)"><!--second--></t:pb><t:p>beta</t:p>\
+        </t:body></t:text></t:TEI>
+        """
+      let spans = TEIRenderer.outerTextPageSpans(in: xml)
+      XCTAssertEqual(spans.count, 2)
+      let bytes = Array(xml.utf8)
+      XCTAssertEqual(
+        String(decoding: bytes[spans[0].markerRange], as: UTF8.self),
+        #"<t:pb n="1r" facs="\#(Self.serviceA)"><!--scan--> <!--note--></t:pb>"#)
+      XCTAssertEqual(
+        String(decoding: bytes[spans[1].markerRange], as: UTF8.self),
+        #"<t:pb n="1v" facs="\#(Self.serviceB)"><!--second--></t:pb>"#)
+
+      let index = TEIRenderer.buildPageRangeIndex(in: xml)
+      XCTAssertEqual(index.ranges.count, 2)
+      XCTAssertEqual(String(xml[index.ranges[0].range]), "<t:p>alpha</t:p>")
+      XCTAssertEqual(String(xml[index.ranges[1].range]), "<t:p>beta</t:p>")
+
+      let pageDoc = try XCTUnwrap(TEIRenderer.pageDocument(at: 0, in: xml, index: index))
+      XCTAssertEqual(TEIParallel.validateWellFormedXML(pageDoc), [], pageDoc)
+      let replaced = try XCTUnwrap(TEIRenderer.replacingPage(0, with: "<t:p>gamma</t:p>", in: xml))
+      XCTAssertEqual(TEIParallel.validateWellFormedXML(replaced), [], replaced)
+      XCTAssertFalse(replaced.contains("alpha"))
+      XCTAssertTrue(replaced.contains("<t:p>gamma</t:p>"))
+
+      let sideInput = #"<pb n="2r"><!--c1--> <!--c2--></pb><p>body</p>"#
+      let split = TEIRenderer.openingSideBreak(of: sideInput)
+      XCTAssertEqual(split.tag, #"<pb n="2r"><!--c1--> <!--c2--></pb>"#)
+      XCTAssertEqual(split.rest, "<p>body</p>")
+
+      let simpleDoc = """
+        <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>\
+        <pb n="1r" facs="\(Self.serviceA)"><!--open--></pb><p>old</p>\
+        </body></text></TEI>
+        """
+      let laid = try XCTUnwrap(TEIRenderer.layingPage(0, with: sideInput, in: simpleDoc))
+      XCTAssertEqual(TEIParallel.validateWellFormedXML(laid), [], laid)
+      XCTAssertEqual(TEIRenderer.pages(in: laid).first?.lines.map(\.text), ["body"])
+    }
+
+    func testSelectiveFacsimileMaterializesSurfaceGrpNamespaceBindings() throws {
+      let xml = """
+        <TEI xmlns="http://www.tei-c.org/ns/1.0">
+          <facsimile>
+            <surfaceGrp xmlns:t="http://www.tei-c.org/ns/1.0" xmlns:x="urn:extra" xmlns="urn:local-surface">
+              <t:surface xml:id="s1" ulx="0" uly="0" lrx="1000" lry="1000">
+                <t:graphic url="\(Self.serviceA)/full/max/0/default.jpg"/>
+                <t:zone xml:id="z1" ulx="10" uly="20" lrx="300" lry="400" x:tag="kept"/>
+                <custom>meta</custom>
+              </t:surface>
+            </surfaceGrp>
+          </facsimile>
+          <text><body>
+            <pb n="1r" facs="\(Self.serviceA)/full/max/0/default.jpg"/>
+            <p><w facs="#z1">word</w></p>
+          </body></text>
+        </TEI>
+        """
+      let index = TEIRenderer.buildPageRangeIndex(in: xml)
+      let pageDoc = try XCTUnwrap(TEIRenderer.pageDocument(at: 0, in: xml, index: index))
+      XCTAssertEqual(TEIParallel.validateWellFormedXML(pageDoc), [], pageDoc)
+      XCTAssertTrue(pageDoc.contains(#"xmlns:t="http://www.tei-c.org/ns/1.0""#), pageDoc)
+      XCTAssertTrue(pageDoc.contains(#"xmlns:x="urn:extra""#), pageDoc)
+      XCTAssertTrue(pageDoc.contains(#"xmlns="urn:local-surface""#), pageDoc)
+      let zones = TEIFacsimile.zones(in: TEIFacsimile.blocks(in: pageDoc))
+      XCTAssertNotNil(zones["z1"])
+
+      let excerpt = try XCTUnwrap(TEIRenderer.excerpt(of: xml, around: Self.serviceA))
+      XCTAssertEqual(TEIParallel.validateWellFormedXML(excerpt), [], excerpt)
+      XCTAssertNotNil(TEIFacsimile.zones(in: TEIFacsimile.blocks(in: excerpt))["z1"])
+    }
+
+    // MARK: - Points-only word zones on uncalibrated surfaces without textblock
+
+    func testPointsOnlyWordZonesWithoutTextBlockParseNormalizeAndRoundTrip() throws {
+      let xml = """
+        <TEI xmlns="http://www.tei-c.org/ns/1.0">
+          <facsimile>
+            <surface n="1r" ulx="100" uly="200" lrx="1100" lry="1200">
+              <graphic url="\(Self.serviceA)" width="1000px" height="1000px"/>
+              <zone xml:id="w1" type="word" points="200,304 400,300 402,350 202,354"/>
+              <zone xml:id="w2" type="word" points="420,300 600,296 602,346 422,350"/>
+              <zone xml:id="bad-short" type="word" points="200,300 400,300"/>
+              <zone xml:id="bad-flat" type="word" points="200,300 300,300 400,300 250,300"/>
+              <zone xml:id="bad-oob" type="word" points="9000,9000 9100,9000 9100,9100 9000,9100"/>
+            </surface>
+          </facsimile>
+          <text><body>
+            <pb n="1r" facs="\(Self.serviceA)"/>
+            <p><w facs="#w1">Hello</w> <w facs="#w2">world</w></p>
+          </body></text>
+        </TEI>
+        """
+      let page = try XCTUnwrap(TEIRenderer.pages(in: xml).first)
+      XCTAssertNil(page.textBlock)
+      let w1 = try XCTUnwrap(page.zones["w1"])
+      let w2 = try XCTUnwrap(page.zones["w2"])
+      XCTAssertNil(page.zones["bad-short"])
+      XCTAssertNil(page.zones["bad-flat"])
+      XCTAssertNil(page.zones["bad-oob"])
+
+      // Clamped AABB and exact skewed 4-corner polygon both normalize against surface bounds (100,200)-(1100,1200).
+      XCTAssertEqual(w1.ulx, 200, accuracy: 1e-9)
+      XCTAssertEqual(w1.uly, 300, accuracy: 1e-9)
+      XCTAssertEqual(w1.lrx, 402, accuracy: 1e-9)
+      XCTAssertEqual(w1.lry, 354, accuracy: 1e-9)
+      let poly1 = try XCTUnwrap(w1.normalizedPolygon)
+      let expectedPoly1 = [0.1, 0.104, 0.3, 0.1, 0.302, 0.15, 0.102, 0.154]
+      XCTAssertEqual(poly1.count, expectedPoly1.count)
+      for (actual, expected) in zip(poly1, expectedPoly1) {
+        XCTAssertEqual(actual, expected, accuracy: 1e-9)
+      }
+      XCTAssertEqual(w2.ulx, 420, accuracy: 1e-9)
+
+      // Word zones resolve cleanly for highlighting even without a textblock.
+      let wordZones = TEIFacsimile.wordZones(of: page)
+      XCTAssertEqual(wordZones.map(\.id), ["w1", "w2"])
+      XCTAssertEqual(wordZones[0].fractions.count, expectedPoly1.count)
+      for (actual, expected) in zip(wordZones[0].fractions, expectedPoly1) {
+        XCTAssertEqual(actual, expected, accuracy: 1e-9)
+      }
+      XCTAssertEqual(wordZones[0].block, wordZones[1].block)
+      XCTAssertEqual(wordZones[0].line, wordZones[1].line)
+
+      // Round-trip via TEIFacsimile.block(for:) preserves `@points` and snapshot detects vertex edits.
+      let blockXML = TEIFacsimile.block(for: page)
+      XCTAssertTrue(blockXML.contains(#"xml:id="w1" type="word" points="200,304 400,300 402,350 202,354""#), blockXML)
+      let tweakedXML = xml.replacingOccurrences(
+        of: "200,304 400,300 402,350 202,354",
+        with: "200,305 400,300 402,350 202,354")
+      let tweakedPage = try XCTUnwrap(TEIRenderer.pages(in: tweakedXML).first)
+      XCTAssertNotEqual(TEIPageSnapshot.token(of: page), TEIPageSnapshot.token(of: tweakedPage))
+    }
   }
 #endif

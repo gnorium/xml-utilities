@@ -299,4 +299,144 @@ final class XMLFormatterAndParallelTests: XCTestCase {
         validatingIncludedPages: [(index: 2, content: p0)],
         title: "T", responsibility: resp))
   }
+
+  // MARK: - Inherited Whitespace & Default Namespace Context Across Assembly
+
+  func testTranslationAssemblyPreservesInheritedBodyAndTextXMLSpace() throws {
+    let bodyPreserved = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body xml:space="preserve">\
+      <pb n="1" facs="https://example.org/iiif/p1/full/1300,/0/default.jpg"/>\
+      <p>A  B</p>\
+      <pb n="2" facs="https://example.org/iiif/p2/full/1300,/0/default.jpg"/>\
+      <p>C  D</p>\
+      </body></text></TEI>
+      """
+    let bp = TEIParallel(source: bodyPreserved)
+    XCTAssertEqual(bp.pages.map { $0.segments.map(\.text) }, [["A  B"], ["C  D"]])
+    let bp0 = try bp.translatedPage(0, texts: ["s1": "A  B"])
+    let bp1 = try bp.translatedPage(1, texts: ["s1": "C  D"])
+
+    let fullBody = bp.document(pages: [bp0, bp1], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.check(translation: fullBody, of: bodyPreserved), [], fullBody)
+    XCTAssertEqual(TEIRenderer.pages(in: fullBody).map { $0.lines.map(\.text) }, [["A  B"], ["C  D"]])
+    XCTAssertEqual(TEIParallel(source: fullBody).pages.map { $0.segments.map(\.text) }, [["A  B"], ["C  D"]])
+
+    let partialBody = bp.assembleDocument(includedPages: [(index: 1, content: bp1)], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(partialBody), [], partialBody)
+    XCTAssertEqual(TEIRenderer.pages(in: partialBody).map { $0.lines.map(\.text) }, [["C  D"]])
+
+    // Preserved whitespace inherited from `<text>` propagates to `<front>` while `<body xml:space="default">` overrides it.
+    let textPreserved = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text xml:space="preserve">\
+      <front><pb n="1" facs="https://example.org/iiif/f1/full/1300,/0/default.jpg"/><p>Front  A</p></front>\
+      <body xml:space="default"><pb n="2" facs="https://example.org/iiif/b1/full/1300,/0/default.jpg"/><p>Body  B</p></body>\
+      </text></TEI>
+      """
+    let tp = TEIParallel(source: textPreserved)
+    XCTAssertEqual(tp.pages.map { $0.segments.map(\.text) }, [["Front  A"], ["Body B"]])
+    let tp0 = try tp.translatedPage(0, texts: ["s1": "Front  A"])
+    let tp1 = try tp.translatedPage(1, texts: ["s1": "Body B"])
+
+    let fullText = tp.document(pages: [tp0, tp1], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.check(translation: fullText, of: textPreserved), [], fullText)
+    XCTAssertEqual(TEIRenderer.pages(in: fullText).map { $0.lines.map(\.text) }, [["Front  A"], ["Body B"]])
+
+    let partialFront = tp.assembleDocument(includedPages: [(index: 0, content: tp0)], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(partialFront), [], partialFront)
+    XCTAssertEqual(TEIRenderer.pages(in: partialFront).map { $0.lines.map(\.text) }, [["Front  A"]])
+  }
+
+  func testTranslationAssemblyPreservesForeignDefaultNamespaceUnderPrefixedTEI() throws {
+    let source = """
+      <t:TEI xmlns:t="http://www.tei-c.org/ns/1.0" xmlns="urn:other">\
+      <t:text><t:body xml:space="preserve">\
+      <t:pb n="1" facs="https://example.org/iiif/p1/full/1300,/0/default.jpg"/>\
+      <t:p>A  B <lb>not-tei-lb</lb></t:p>\
+      <t:pb n="2" facs="https://example.org/iiif/p2/full/1300,/0/default.jpg"/>\
+      <t:p>C  D <figure>not-tei-figure</figure></t:p>\
+      </t:body></t:text></t:TEI>
+      """
+    let parallel = TEIParallel(source: source)
+    XCTAssertEqual(parallel.pages.count, 2)
+    let p0 = try parallel.translatedPage(0, texts: ["s1": parallel.pages[0].segments[0].text])
+    let p1 = try parallel.translatedPage(1, texts: ["s1": parallel.pages[1].segments[0].text])
+
+    func firstElement(named name: String, in element: TEIMarkup.Element) -> TEIMarkup.Element? {
+      if element.name == name { return element }
+      for child in element.elements {
+        if let found = firstElement(named: name, in: child) { return found }
+      }
+      return nil
+    }
+
+    let full = parallel.document(pages: [p0, p1], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(full), [], full)
+    XCTAssertEqual(TEIParallel.check(translation: full, of: source), [], full)
+    XCTAssertTrue(full.contains(#"<t:body xmlns="urn:other" xml:space="preserve">"#), full)
+    let parsedFull = TEIMarkup.document(full)
+    let foreignLB = try XCTUnwrap(firstElement(named: "lb", in: parsedFull))
+    XCTAssertEqual(foreignLB.namespaceURI, "urn:other")
+    XCTAssertFalse(foreignLB.isTEI)
+    let foreignFigure = try XCTUnwrap(firstElement(named: "figure", in: parsedFull))
+    XCTAssertEqual(foreignFigure.namespaceURI, "urn:other")
+    XCTAssertFalse(foreignFigure.isTEI)
+    XCTAssertEqual(
+      TEIRenderer.pages(in: full).map { $0.lines.map(\.text) },
+      [["A  B not-tei-lb"], ["C  D not-tei-figure"]])
+
+    let partial = parallel.assembleDocument(includedPages: [(index: 1, content: p1)], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(partial), [], partial)
+    let parsedPartial = TEIMarkup.document(partial)
+    let partialFigure = try XCTUnwrap(firstElement(named: "figure", in: parsedPartial))
+    XCTAssertEqual(partialFigure.namespaceURI, "urn:other")
+    XCTAssertFalse(partialFigure.isTEI)
+
+    // Outer `<t:text>` assembly with `<t:front>` + `<t:body>` and foreign default namespace.
+    let multiDivision = """
+      <t:TEI xmlns:t="http://www.tei-c.org/ns/1.0" xmlns="urn:other"><t:text>\
+      <t:front><t:pb n="1" facs="https://example.org/iiif/f1/full/1300,/0/default.jpg"/><t:p>Front <note>x</note></t:p></t:front>\
+      <t:body><t:pb n="2" facs="https://example.org/iiif/b1/full/1300,/0/default.jpg"/><t:p>Body <note>y</note></t:p></t:body>\
+      </t:text></t:TEI>
+      """
+    let mdParallel = TEIParallel(source: multiDivision)
+    let md0 = try mdParallel.translatedPage(0, texts: ["s1": mdParallel.pages[0].segments[0].text])
+    let md1 = try mdParallel.translatedPage(1, texts: ["s1": mdParallel.pages[1].segments[0].text])
+    let mdFull = mdParallel.document(pages: [md0, md1], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(mdFull), [], mdFull)
+    XCTAssertEqual(TEIParallel.check(translation: mdFull, of: multiDivision), [], mdFull)
+    let mdPartial = mdParallel.assembleDocument(
+      includedPages: [(index: 1, content: md1)], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(mdPartial), [], mdPartial)
+    let parsedMDPartial = TEIMarkup.document(mdPartial)
+    let partialNote = try XCTUnwrap(firstElement(named: "note", in: parsedMDPartial))
+    XCTAssertEqual(partialNote.namespaceURI, "urn:other")
+    XCTAssertFalse(partialNote.isTEI)
+  }
+
+  // MARK: - XML 1.0 Line-Ending Normalization Across Literal CR, CRLF, CDATA, and &#13;
+
+  func testIdentityTranslationNormalizesLiteralLineEndingsAndPreservesNumericCR() throws {
+    let source =
+      "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><text><body>"
+      + "<pb n=\"1\" facs=\"https://example.org/iiif/p1/full/1300,/0/default.jpg\"/>"
+      + "<p xml:space=\"preserve\">Alpha\r\nBeta\rGamma<![CDATA[\r\nDelta\rEpsilon]]>Zeta&#13;Eta</p>"
+      + "</body></text></TEI>"
+    let parallel = TEIParallel(source: source)
+    let segment = try XCTUnwrap(parallel.pages.first?.segments.first)
+    let expectedText = "Alpha\nBeta\nGamma\nDelta\nEpsilonZeta\rEta"
+    XCTAssertEqual(Array(segment.text.unicodeScalars), Array(expectedText.unicodeScalars))
+
+    let page = try parallel.translatedPage(0, texts: ["s1": segment.text])
+    let doc = parallel.document(pages: [page], title: "T", responsibility: resp)
+    XCTAssertEqual(TEIParallel.check(translation: doc, of: source), [], doc)
+    XCTAssertTrue(page.contains("Alpha\nBeta\nGamma\nDelta\nEpsilonZeta&#13;Eta"), page)
+
+    let sourcePage = try XCTUnwrap(TEIRenderer.pages(in: source).first)
+    let translatedPage = try XCTUnwrap(TEIRenderer.pages(in: doc).first)
+    let sourceProjection = TEIProjection.of(markup: sourcePage.markup)
+    let translatedProjection = TEIProjection.of(markup: translatedPage.markup)
+    XCTAssertEqual(sourceProjection.scalars, translatedProjection.scalars)
+    XCTAssertEqual(sourceProjection.units.map(\.surface), translatedProjection.units.map(\.surface))
+    XCTAssertEqual(sourceProjection.units.map(\.ranges), translatedProjection.units.map(\.ranges))
+  }
 }

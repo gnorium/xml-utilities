@@ -359,6 +359,59 @@ final class TEICrossPageQuoteAndContextTests: XCTestCase {
     }
   }
 
+  func testTEIParallelRoundTripsCombiningMarksAcrossInlineTagBoundaries() throws {
+    let cases: [(markup: String, expectedText: String, newlyBroken: String)] = [
+      // Devanagari matra U+093F after </hi> and immediately after <hi>
+      ("<p><hi>क</hi>\u{093F}</p>", "क\u{093F}", "⟦1⟧\u{093F}क⟦2⟧\u{093F}"),
+      ("<p>क<hi>\u{093F}</hi></p>", "क\u{093F}", "क⟦1⟧\u{093F}⟦2⟧\u{093F}"),
+      // Arabic combining marks crossing inline tag boundary
+      ("<p><hi>ك</hi>\u{064E}</p>", "ك\u{064E}", "⟦1⟧\u{064E}ك⟦2⟧\u{064E}"),
+      ("<p><hi>ب</hi>\u{0651}\u{064E}</p>", "ب\u{0651}\u{064E}", "⟦1⟧\u{064E}ب⟦2⟧\u{0651}\u{064E}"),
+      // Decomposed Latin combining acute crossing inline tag boundary
+      ("<p><hi>e</hi>\u{0301}</p>", "e\u{0301}", "⟦1⟧\u{0301}e⟦2⟧\u{0301}"),
+      ("<p>e<hi>\u{0301}</hi></p>", "e\u{0301}", "e⟦1⟧\u{0301}⟦2⟧\u{0301}"),
+    ]
+
+    let resp = TEIParallel.Responsibility(
+      language: "en", languageName: "English", translator: "t", model: "m", source: "s")
+    let facs = "https://example.org/iiif/p1/full/max/0/default.jpg"
+
+    for sample in cases {
+      let source = #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><pb n="1" facs="\#(facs)"/>\#(sample.markup)</body></text></TEI>"#
+      let parallel = TEIParallel(source: source)
+      let segments = parallel.pages[0].segments
+      XCTAssertEqual(segments.count, 1)
+      let identityTexts = [segments[0].key: segments[0].text]
+
+      XCTAssertEqual(TEIParallel.violations(of: identityTexts, for: segments), [], sample.markup)
+      XCTAssertEqual(
+        try TEIParallel.strictPageSegments(
+          entries: [(key: segments[0].key, text: segments[0].text)], for: segments),
+        identityTexts)
+      let page = try parallel.translatedPage(0, texts: identityTexts)
+      let doc = parallel.document(pages: [page], title: "T", responsibility: resp)
+      XCTAssertEqual(TEIParallel.check(translation: doc, of: source), [], doc)
+
+      let rendered = TEIRenderer.pages(in: doc).first?.lines.first?.text ?? ""
+      XCTAssertEqual(Array(rendered.utf8), Array(sample.expectedText.utf8), sample.markup)
+
+      // Parity validation accepts the valid round-tripped page against source segments.
+      XCTAssertEqual(
+        TEIParallel.validateTranslatedPageParity(
+          proposedMarkup: page, label: "1", facsimileURL: facs,
+          standingMarkup: page, sourceSegments: segments),
+        [], sample.markup)
+
+      // Newly introduced combining mark on a clean placeholder boundary is still rejected.
+      XCTAssertFalse(
+        TEIParallel.violations(of: ["s1": sample.newlyBroken], for: segments).isEmpty,
+        sample.markup)
+      XCTAssertThrowsError(try parallel.translatedPage(0, texts: ["s1": sample.newlyBroken])) { error in
+        XCTAssertTrue(error is TEIParallel.Broken)
+      }
+    }
+  }
+
   func testTEIParallelReservesExplicitXMLIDsBeforeAllocatingSyntheticPointers() throws {
     let pageless = #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><p xml:id="e2">A<hi>B</hi></p></body></text></TEI>"#
     let p1 = TEIParallel(source: pageless)

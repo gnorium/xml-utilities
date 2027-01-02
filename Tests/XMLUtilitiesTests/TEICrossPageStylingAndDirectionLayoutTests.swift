@@ -516,5 +516,111 @@
       let pages = TEIRenderer.pages(in: formattedDoc)
       XCTAssertEqual(pages[1].markup, "<w>middle</w> <w>words</w>")
     }
+
+    func testWritingModeOnTextBlockAndLastOverrideControlsFigurePlacementAndReflow() throws {
+      func buildFigurePage(textBlockCSS: String, extraRenditions: String = "", abAttr: String = "") -> String {
+        """
+        <TEI xmlns="http://www.tei-c.org/ns/1.0">
+          <teiHeader><encodingDesc><tagsDecl>
+            <rendition xml:id="text-block" scheme="css" selector="text">\(textBlockCSS)</rendition>
+            \(extraRenditions)
+          </tagsDecl></encodingDesc></teiHeader>
+          <facsimile>
+            <surface n="1" ulx="0" uly="0" lrx="1000" lry="1000">
+              <graphic url="\(Self.serviceA)/full/max/0/default.jpg" width="1000px" height="1000px"/>
+              <zone xml:id="leaf" type="leaf" points="0,0 1000,0 1000,1000 0,1000"/>
+              <zone xml:id="tb" type="textblock" points="100,100 900,100 900,900 100,900"/>
+              <zone xml:id="fig1" type="figure" ulx="200" uly="150" lrx="500" lry="750"/>
+              <zone xml:id="l1" type="line" ulx="750" uly="100" lrx="820" lry="400"/>
+              <zone xml:id="l2" type="line" ulx="650" uly="100" lrx="720" lry="880"/>
+            </surface>
+          </facsimile>
+          <text><body>
+            <pb n="1" facs="\(Self.serviceA)/full/max/0/default.jpg"/>
+            <figure facs="#fig1"/>
+            <ab \(abAttr)><lb facs="#l1"/>一二三<lb facs="#l2"/>四五六</ab>
+          </body></text>
+        </TEI>
+        """
+      }
+
+      // 1. writing-mode exclusively on `text-block` (`vertical-rl`) swaps figure axes and measures vertical reflow.
+      let vrlDoc = buildFigurePage(
+        textBlockCSS: "font-size:16.00px;inline-size:32.00em;block-size:32.00em;margin:4.00em;writing-mode:vertical-rl")
+      let vrlPage = try XCTUnwrap(TEIRenderer.pages(in: vrlDoc).first)
+      let vrlFig = try XCTUnwrap(vrlPage.lines.first { if case .figure = $0.kind { return true }; return false })
+      // Height (600px) becomes inline-size and width (300px) becomes block-size -> inline-size == 2 * block-size.
+      XCTAssertGreaterThan(try cssValue(vrlFig.rend, "inline-size"), try cssValue(vrlFig.rend, "block-size"))
+      let vrlTextLines = vrlPage.lines.filter { $0.kind == .text }
+      XCTAssertEqual(vrlTextLines.map(\.breaksReflow), [false, true])
+
+      // 2. Last writing-mode declaration on `text-block` wins (`vertical-rl` overridden by `horizontal-tb`).
+      let htbOverrideDoc = buildFigurePage(
+        textBlockCSS: "font-size:16.00px;inline-size:32.00em;block-size:32.00em;margin:4.00em;writing-mode:vertical-rl;writing-mode:horizontal-tb")
+      let htbPage = try XCTUnwrap(TEIRenderer.pages(in: htbOverrideDoc).first)
+      let htbFig = try XCTUnwrap(htbPage.lines.first { if case .figure = $0.kind { return true }; return false })
+      // Horizontal: width (300px) is inline-size, height (600px) is block-size -> inline-size < block-size.
+      XCTAssertLessThan(try cssValue(htbFig.rend, "inline-size"), try cssValue(htbFig.rend, "block-size"))
+
+      // 3. `vertical-lr` on `text-block` resolves `.verticalLR`, while explicit `horizontal-tb` overrides it.
+      XCTAssertEqual(
+        TEIRenderer.pageLayoutDirection(
+          documentLanguage: "ja",
+          renditions: ["text-block": "css:writing-mode=vertical-rl css:writing-mode=vertical-lr"]).writingMode,
+        .verticalLR)
+      XCTAssertEqual(
+        TEIRenderer.pageLayoutDirection(
+          documentLanguage: "ja",
+          renditions: ["text-block": "css:writing-mode=vertical-rl css:writing-mode=horizontal-tb"]).writingMode,
+        .horizontalTB)
+    }
+
+    func testHangingMarginsHonorDeclarationOrderAndSimultaneousRTLOverhangs() throws {
+      func areaFor(lang: String, linesXML: String) throws -> TEIPageTypeArea {
+        let xml = """
+          <TEI xmlns="http://www.tei-c.org/ns/1.0">
+            <teiHeader><encodingDesc><tagsDecl>
+              <rendition xml:id="text-block" scheme="css" selector="text">font-size:16.00px;inline-size:20.00em;block-size:30.00em;margin:4.00em 2.00em 4.00em 2.00em</rendition>
+            </tagsDecl></encodingDesc></teiHeader>
+            <facsimile>
+              <surface n="1r" ulx="0" uly="0" lrx="1000" lry="1000">
+                <graphic url="\(Self.serviceA)/full/max/0/default.jpg" width="1000px" height="1000px"/>
+                <zone xml:id="leaf" type="leaf" points="0,0 1000,0 1000,1000 0,1000"/>
+                <zone xml:id="tb" type="textblock" points="250,100 750,100 750,900 250,900" style="font-size:16px"/>
+              </surface>
+            </facsimile>
+            <text xml:lang="\(lang)"><body>
+              <pb n="1r" facs="\(Self.serviceA)/full/max/0/default.jpg"/>
+              \(linesXML)
+            </body></text>
+          </TEI>
+          """
+        let page = try XCTUnwrap(TEIRenderer.pages(in: xml).first)
+        return try XCTUnwrap(page.typeArea)
+      }
+
+      // LTR: later `margin-left:0em` cancels earlier `margin-inline-start:-8rem` -> left margin stays 2em.
+      let cancelledLTR = try areaFor(
+        lang: "en", linesXML: #"<p style="margin-inline-start:-8rem;margin-left:0em">Alpha</p>"#)
+      XCTAssertEqual(cancelledLTR.left, 2.0, accuracy: 1e-4)
+
+      // LTR reversed order: later `margin-inline-start:-8rem` overrides earlier `margin-left:0em` -> widens left.
+      let overhangingLTR = try areaFor(
+        lang: "en", linesXML: #"<p style="margin-left:0em;margin-inline-start:-8rem">Alpha</p>"#)
+      XCTAssertGreaterThan(overhangingLTR.left, 8.0)
+
+      // RTL simultaneous physical-left and logical-right overhangs widen BOTH edges independently.
+      let bothRTL = try areaFor(
+        lang: "ar",
+        linesXML: #"<p style="margin-left:-3rem;margin-inline-start:-4rem">سلام</p>"#)
+      XCTAssertEqual(bothRTL.left, 3.5, accuracy: 1e-4)
+      XCTAssertEqual(bothRTL.right, 4.5, accuracy: 1e-4)
+
+      // RTL: later `margin-right:0em` cancels earlier `margin-inline-start:-5rem` -> right margin stays 2em.
+      let cancelledRTL = try areaFor(
+        lang: "ar",
+        linesXML: #"<p style="margin-inline-start:-5rem;margin-right:0em">سلام</p>"#)
+      XCTAssertEqual(cancelledRTL.right, 2.0, accuracy: 1e-4)
+    }
   }
 #endif

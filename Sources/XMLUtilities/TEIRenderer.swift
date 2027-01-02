@@ -102,6 +102,50 @@ public enum TEISearchNormalization {
     case 0x0178: return 0x00FF
     case 0x0179...0x017D where (unit & 1) == 1: return unit + 1
     case 0x017F: return 0x0073
+    // Latin Extended-B uppercase/titlecase folds
+    case 0x0181: return 0x0253
+    case 0x0182, 0x0184, 0x0187, 0x018B, 0x0191, 0x0198, 0x01A0, 0x01A2, 0x01A4, 0x01A7,
+      0x01AC, 0x01AF, 0x01B3, 0x01B5, 0x01B8, 0x01BC: return unit + 1
+    case 0x0186: return 0x0254
+    case 0x0189: return 0x0256
+    case 0x018A: return 0x0257
+    case 0x018E: return 0x01DD
+    case 0x018F: return 0x0259
+    case 0x0190: return 0x025B
+    case 0x0193: return 0x0260
+    case 0x0194: return 0x0263
+    case 0x0196: return 0x0269
+    case 0x0197: return 0x0268
+    case 0x019C: return 0x026F
+    case 0x019D: return 0x0272
+    case 0x019F: return 0x0275
+    case 0x01A6: return 0x0280
+    case 0x01A9: return 0x0283
+    case 0x01AE: return 0x0288
+    case 0x01B1: return 0x028A
+    case 0x01B2: return 0x028B
+    case 0x01B7: return 0x0292
+    case 0x01C4, 0x01C5: return 0x01C6
+    case 0x01C7, 0x01C8: return 0x01C9
+    case 0x01CA, 0x01CB: return 0x01CC
+    case 0x01CD...0x01DB where (unit & 1) == 1: return unit + 1
+    case 0x01DE...0x01EE where (unit & 1) == 0: return unit + 1
+    case 0x01F1, 0x01F2: return 0x01F3
+    case 0x01F4: return 0x01F5
+    case 0x01F6: return 0x0195
+    case 0x01F7: return 0x01BF
+    case 0x01F8...0x021E where (unit & 1) == 0: return unit + 1
+    case 0x0220: return 0x019E
+    case 0x0222...0x0232 where (unit & 1) == 0: return unit + 1
+    case 0x023A: return 0x2C65
+    case 0x023B: return 0x023C
+    case 0x023D: return 0x019A
+    case 0x023E: return 0x2C66
+    case 0x0241: return 0x0242
+    case 0x0243: return 0x0180
+    case 0x0244: return 0x0289
+    case 0x0245: return 0x028C
+    case 0x0246...0x024E where (unit & 1) == 0: return unit + 1
     case 0x2019: return 0x0027
     case 0x0386: return 0x03AC
     case 0x0388: return 0x03AD
@@ -117,6 +161,8 @@ public enum TEISearchNormalization {
     case 0x0400...0x040F: return unit + 0x50
     case 0x0410...0x042F: return unit + 0x20
     case 0x1E00...0x1E94 where (unit & 1) == 0: return unit + 1
+    case 0x1E9B: return 0x1E61  // long s with dot above -> s with dot above
+    case 0x1E9E: return 0x00DF
     case 0x1EA0...0x1EFE where (unit & 1) == 0: return unit + 1
     case 0x1F08...0x1F0F: return unit - 8
     case 0x1F18...0x1F1D: return unit - 8
@@ -221,7 +267,302 @@ public enum TEISearchNormalization {
     case 0x0C56: return 91
     case 0x0952: return 220
     case 0x0951, 0x0953...0x0954, 0x09FE: return 230
+    // Japanese Hiragana / Katakana combining voiced & semi-voiced marks
+    case 0x3099, 0x309A: return 8
     default: return 0
+    }
+  }
+
+  /// Canonical Japanese Hiragana and Katakana voiced (`U+3099`) and
+  /// semi-voiced (`U+309A`) compositions.
+  private static func composeKanaPair(_ base: UInt16, _ mark: UInt16) -> UInt16? {
+    if mark == 0x3099 {
+      switch base {
+      case 0x3046: return 0x3094
+      case 0x30A6: return 0x30F4
+      case 0x30EF...0x30F2: return base + 8
+      case 0x304B...0x3061 where (base & 1) == 1,
+        0x3064, 0x3066, 0x3068,
+        0x306F, 0x3072, 0x3075, 0x3078, 0x307B,
+        0x309D,
+        0x30AB...0x30C1 where (base & 1) == 1,
+        0x30C4, 0x30C6, 0x30C8,
+        0x30CF, 0x30D2, 0x30D5, 0x30D8, 0x30DB,
+        0x30FD:
+        return base + 1
+      default:
+        return nil
+      }
+    }
+    if mark == 0x309A {
+      switch base {
+      case 0x306F, 0x3072, 0x3075, 0x3078, 0x307B,
+        0x30CF, 0x30D2, 0x30D5, 0x30D8, 0x30DB:
+        return base + 2
+      default:
+        return nil
+      }
+    }
+    return nil
+  }
+
+  /// Single canonical decomposition step for precomposed folded lowercase
+  /// Latin starters so mixed-composition sequences (e.g. `é\u{0323}` vs
+  /// `e\u{0323}\u{0301}` or `ê\u{0323}` vs `ệ`) sort marks by combining class
+  /// and recompose to identical NFC keys.
+  private static func decomposeLatinStep(_ unit: UInt16) -> (base: UInt16, mark: UInt16)? {
+    switch unit {
+    case 0x00E0: return (0x0061, 0x0300)
+    case 0x00E1: return (0x0061, 0x0301)
+    case 0x00E2: return (0x0061, 0x0302)
+    case 0x00E3: return (0x0061, 0x0303)
+    case 0x00E4: return (0x0061, 0x0308)
+    case 0x00E5: return (0x0061, 0x030A)
+    case 0x00E7: return (0x0063, 0x0327)
+    case 0x00E8: return (0x0065, 0x0300)
+    case 0x00E9: return (0x0065, 0x0301)
+    case 0x00EA: return (0x0065, 0x0302)
+    case 0x00EB: return (0x0065, 0x0308)
+    case 0x00EC: return (0x0069, 0x0300)
+    case 0x00ED: return (0x0069, 0x0301)
+    case 0x00EE: return (0x0069, 0x0302)
+    case 0x00EF: return (0x0069, 0x0308)
+    case 0x00F1: return (0x006E, 0x0303)
+    case 0x00F2: return (0x006F, 0x0300)
+    case 0x00F3: return (0x006F, 0x0301)
+    case 0x00F4: return (0x006F, 0x0302)
+    case 0x00F5: return (0x006F, 0x0303)
+    case 0x00F6: return (0x006F, 0x0308)
+    case 0x00F9: return (0x0075, 0x0300)
+    case 0x00FA: return (0x0075, 0x0301)
+    case 0x00FB: return (0x0075, 0x0302)
+    case 0x00FC: return (0x0075, 0x0308)
+    case 0x00FD: return (0x0079, 0x0301)
+    case 0x00FF: return (0x0079, 0x0308)
+    case 0x0101: return (0x0061, 0x0304)
+    case 0x0103: return (0x0061, 0x0306)
+    case 0x0105: return (0x0061, 0x0328)
+    case 0x0107: return (0x0063, 0x0301)
+    case 0x0109: return (0x0063, 0x0302)
+    case 0x010B: return (0x0063, 0x0307)
+    case 0x010D: return (0x0063, 0x030C)
+    case 0x010F: return (0x0064, 0x030C)
+    case 0x0113: return (0x0065, 0x0304)
+    case 0x0115: return (0x0065, 0x0306)
+    case 0x0117: return (0x0065, 0x0307)
+    case 0x0119: return (0x0065, 0x0328)
+    case 0x011B: return (0x0065, 0x030C)
+    case 0x011D: return (0x0067, 0x0302)
+    case 0x011F: return (0x0067, 0x0306)
+    case 0x0121: return (0x0067, 0x0307)
+    case 0x0123: return (0x0067, 0x0327)
+    case 0x0125: return (0x0068, 0x0302)
+    case 0x0129: return (0x0069, 0x0303)
+    case 0x012B: return (0x0069, 0x0304)
+    case 0x012D: return (0x0069, 0x0306)
+    case 0x012F: return (0x0069, 0x0328)
+    case 0x0135: return (0x006A, 0x0302)
+    case 0x0137: return (0x006B, 0x0327)
+    case 0x013A: return (0x006C, 0x0301)
+    case 0x013C: return (0x006C, 0x0327)
+    case 0x013E: return (0x006C, 0x030C)
+    case 0x0144: return (0x006E, 0x0301)
+    case 0x0146: return (0x006E, 0x0327)
+    case 0x0148: return (0x006E, 0x030C)
+    case 0x014D: return (0x006F, 0x0304)
+    case 0x014F: return (0x006F, 0x0306)
+    case 0x0151: return (0x006F, 0x030B)
+    case 0x0155: return (0x0072, 0x0301)
+    case 0x0157: return (0x0072, 0x0327)
+    case 0x0159: return (0x0072, 0x030C)
+    case 0x015B: return (0x0073, 0x0301)
+    case 0x015D: return (0x0073, 0x0302)
+    case 0x015F: return (0x0073, 0x0327)
+    case 0x0161: return (0x0073, 0x030C)
+    case 0x0163: return (0x0074, 0x0327)
+    case 0x0165: return (0x0074, 0x030C)
+    case 0x0169: return (0x0075, 0x0303)
+    case 0x016B: return (0x0075, 0x0304)
+    case 0x016D: return (0x0075, 0x0306)
+    case 0x016F: return (0x0075, 0x030A)
+    case 0x0171: return (0x0075, 0x030B)
+    case 0x0173: return (0x0075, 0x0328)
+    case 0x0175: return (0x0077, 0x0302)
+    case 0x0177: return (0x0079, 0x0302)
+    case 0x017A: return (0x007A, 0x0301)
+    case 0x017C: return (0x007A, 0x0307)
+    case 0x017E: return (0x007A, 0x030C)
+    case 0x01A1: return (0x006F, 0x031B)
+    case 0x01B0: return (0x0075, 0x031B)
+    case 0x01CE: return (0x0061, 0x030C)
+    case 0x01D0: return (0x0069, 0x030C)
+    case 0x01D2: return (0x006F, 0x030C)
+    case 0x01D4: return (0x0075, 0x030C)
+    case 0x01D6: return (0x00FC, 0x0304)
+    case 0x01D8: return (0x00FC, 0x0301)
+    case 0x01DA: return (0x00FC, 0x030C)
+    case 0x01DC: return (0x00FC, 0x0300)
+    case 0x01DF: return (0x00E4, 0x0304)
+    case 0x01E1: return (0x0227, 0x0304)
+    case 0x01E3: return (0x00E6, 0x0304)
+    case 0x01E7: return (0x0067, 0x030C)
+    case 0x01E9: return (0x006B, 0x030C)
+    case 0x01EB: return (0x006F, 0x0328)
+    case 0x01ED: return (0x01EB, 0x0304)
+    case 0x01EF: return (0x0292, 0x030C)
+    case 0x01F0: return (0x006A, 0x030C)
+    case 0x01F5: return (0x0067, 0x0301)
+    case 0x01F9: return (0x006E, 0x0300)
+    case 0x01FB: return (0x00E5, 0x0301)
+    case 0x01FD: return (0x00E6, 0x0301)
+    case 0x01FF: return (0x00F8, 0x0301)
+    case 0x0201: return (0x0061, 0x030F)
+    case 0x0203: return (0x0061, 0x0311)
+    case 0x0205: return (0x0065, 0x030F)
+    case 0x0207: return (0x0065, 0x0311)
+    case 0x0209: return (0x0069, 0x030F)
+    case 0x020B: return (0x0069, 0x0311)
+    case 0x020D: return (0x006F, 0x030F)
+    case 0x020F: return (0x006F, 0x0311)
+    case 0x0211: return (0x0072, 0x030F)
+    case 0x0213: return (0x0072, 0x0311)
+    case 0x0215: return (0x0075, 0x030F)
+    case 0x0217: return (0x0075, 0x0311)
+    case 0x0219: return (0x0073, 0x0326)
+    case 0x021B: return (0x0074, 0x0326)
+    case 0x021F: return (0x0068, 0x030C)
+    case 0x0227: return (0x0061, 0x0307)
+    case 0x0229: return (0x0065, 0x0327)
+    case 0x022B: return (0x00F6, 0x0304)
+    case 0x022D: return (0x00F5, 0x0304)
+    case 0x022F: return (0x006F, 0x0307)
+    case 0x0231: return (0x022F, 0x0304)
+    case 0x0233: return (0x0079, 0x0304)
+    case 0x1E01: return (0x0061, 0x0325)
+    case 0x1E03: return (0x0062, 0x0307)
+    case 0x1E05: return (0x0062, 0x0323)
+    case 0x1E07: return (0x0062, 0x0331)
+    case 0x1E09: return (0x00E7, 0x0301)
+    case 0x1E0B: return (0x0064, 0x0307)
+    case 0x1E0D: return (0x0064, 0x0323)
+    case 0x1E0F: return (0x0064, 0x0331)
+    case 0x1E11: return (0x0064, 0x0327)
+    case 0x1E13: return (0x0064, 0x032D)
+    case 0x1E15: return (0x0113, 0x0300)
+    case 0x1E17: return (0x0113, 0x0301)
+    case 0x1E19: return (0x0065, 0x032D)
+    case 0x1E1B: return (0x0065, 0x0330)
+    case 0x1E1D: return (0x0229, 0x0306)
+    case 0x1E1F: return (0x0066, 0x0307)
+    case 0x1E21: return (0x0067, 0x0304)
+    case 0x1E23: return (0x0068, 0x0307)
+    case 0x1E25: return (0x0068, 0x0323)
+    case 0x1E27: return (0x0068, 0x0308)
+    case 0x1E29: return (0x0068, 0x0327)
+    case 0x1E2B: return (0x0068, 0x032E)
+    case 0x1E2D: return (0x0069, 0x0330)
+    case 0x1E2F: return (0x00EF, 0x0301)
+    case 0x1E31: return (0x006B, 0x0301)
+    case 0x1E33: return (0x006B, 0x0323)
+    case 0x1E35: return (0x006B, 0x0331)
+    case 0x1E37: return (0x006C, 0x0323)
+    case 0x1E39: return (0x1E37, 0x0304)
+    case 0x1E3B: return (0x006C, 0x0331)
+    case 0x1E3D: return (0x006C, 0x032D)
+    case 0x1E3F: return (0x006D, 0x0301)
+    case 0x1E41: return (0x006D, 0x0307)
+    case 0x1E43: return (0x006D, 0x0323)
+    case 0x1E45: return (0x006E, 0x0307)
+    case 0x1E47: return (0x006E, 0x0323)
+    case 0x1E49: return (0x006E, 0x0331)
+    case 0x1E4B: return (0x006E, 0x032D)
+    case 0x1E4D: return (0x00F5, 0x0301)
+    case 0x1E4F: return (0x00F5, 0x0308)
+    case 0x1E51: return (0x014D, 0x0300)
+    case 0x1E53: return (0x014D, 0x0301)
+    case 0x1E55: return (0x0070, 0x0301)
+    case 0x1E57: return (0x0070, 0x0307)
+    case 0x1E59: return (0x0072, 0x0307)
+    case 0x1E5B: return (0x0072, 0x0323)
+    case 0x1E5D: return (0x1E5B, 0x0304)
+    case 0x1E5F: return (0x0072, 0x0331)
+    case 0x1E61: return (0x0073, 0x0307)
+    case 0x1E63: return (0x0073, 0x0323)
+    case 0x1E65: return (0x015B, 0x0307)
+    case 0x1E67: return (0x0161, 0x0307)
+    case 0x1E69: return (0x1E63, 0x0307)
+    case 0x1E6B: return (0x0074, 0x0307)
+    case 0x1E6D: return (0x0074, 0x0323)
+    case 0x1E6F: return (0x0074, 0x0331)
+    case 0x1E71: return (0x0074, 0x032D)
+    case 0x1E73: return (0x0075, 0x0324)
+    case 0x1E75: return (0x0075, 0x0330)
+    case 0x1E77: return (0x0075, 0x032D)
+    case 0x1E79: return (0x0169, 0x0301)
+    case 0x1E7B: return (0x016B, 0x0308)
+    case 0x1E7D: return (0x0076, 0x0303)
+    case 0x1E7F: return (0x0076, 0x0323)
+    case 0x1E81: return (0x0077, 0x0300)
+    case 0x1E83: return (0x0077, 0x0301)
+    case 0x1E85: return (0x0077, 0x0308)
+    case 0x1E87: return (0x0077, 0x0307)
+    case 0x1E89: return (0x0077, 0x0323)
+    case 0x1E8B: return (0x0078, 0x0307)
+    case 0x1E8D: return (0x0078, 0x0308)
+    case 0x1E8F: return (0x0079, 0x0307)
+    case 0x1E91: return (0x007A, 0x0302)
+    case 0x1E93: return (0x007A, 0x0323)
+    case 0x1E95: return (0x007A, 0x0331)
+    case 0x1E96: return (0x0068, 0x0331)
+    case 0x1E97: return (0x0074, 0x0308)
+    case 0x1E98: return (0x0077, 0x030A)
+    case 0x1E99: return (0x0079, 0x030A)
+    case 0x1EA1: return (0x0061, 0x0323)
+    case 0x1EA3: return (0x0061, 0x0309)
+    case 0x1EA5: return (0x00E2, 0x0301)
+    case 0x1EA7: return (0x00E2, 0x0300)
+    case 0x1EA9: return (0x00E2, 0x0309)
+    case 0x1EAB: return (0x00E2, 0x0303)
+    case 0x1EAD: return (0x1EA1, 0x0302)
+    case 0x1EAF: return (0x0103, 0x0301)
+    case 0x1EB1: return (0x0103, 0x0300)
+    case 0x1EB3: return (0x0103, 0x0309)
+    case 0x1EB5: return (0x0103, 0x0303)
+    case 0x1EB7: return (0x1EA1, 0x0306)
+    case 0x1EB9: return (0x0065, 0x0323)
+    case 0x1EBB: return (0x0065, 0x0309)
+    case 0x1EBD: return (0x0065, 0x0303)
+    case 0x1EBF: return (0x00EA, 0x0301)
+    case 0x1EC1: return (0x00EA, 0x0300)
+    case 0x1EC3: return (0x00EA, 0x0309)
+    case 0x1EC5: return (0x00EA, 0x0303)
+    case 0x1EC7: return (0x1EB9, 0x0302)
+    case 0x1EC9: return (0x0069, 0x0309)
+    case 0x1ECB: return (0x0069, 0x0323)
+    case 0x1ECD: return (0x006F, 0x0323)
+    case 0x1ECF: return (0x006F, 0x0309)
+    case 0x1ED1: return (0x00F4, 0x0301)
+    case 0x1ED3: return (0x00F4, 0x0300)
+    case 0x1ED5: return (0x00F4, 0x0309)
+    case 0x1ED7: return (0x00F4, 0x0303)
+    case 0x1ED9: return (0x1ECD, 0x0302)
+    case 0x1EDB: return (0x01A1, 0x0301)
+    case 0x1EDD: return (0x01A1, 0x0300)
+    case 0x1EDF: return (0x01A1, 0x0309)
+    case 0x1EE1: return (0x01A1, 0x0303)
+    case 0x1EE3: return (0x01A1, 0x0323)
+    case 0x1EE5: return (0x0075, 0x0323)
+    case 0x1EE7: return (0x0075, 0x0309)
+    case 0x1EE9: return (0x01B0, 0x0301)
+    case 0x1EEB: return (0x01B0, 0x0300)
+    case 0x1EED: return (0x01B0, 0x0309)
+    case 0x1EEF: return (0x01B0, 0x0303)
+    case 0x1EF1: return (0x01B0, 0x0323)
+    case 0x1EF3: return (0x0079, 0x0300)
+    case 0x1EF5: return (0x0079, 0x0323)
+    case 0x1EF7: return (0x0079, 0x0309)
+    case 0x1EF9: return (0x0079, 0x0303)
+    default: return nil
     }
   }
 
@@ -304,13 +645,14 @@ public enum TEISearchNormalization {
     }
   }
 
-  /// Pure WASI-safe NFC canonical composition for common folded lowercase
-  /// Latin, Greek, Cyrillic, Indic and Arabic starter + mark pairs.
+  /// Pure WASI-safe NFC canonical composition for folded lowercase
+  /// Latin, Kana, Greek, Cyrillic, Indic and Arabic starter + mark pairs.
   private static func composeFoldedPair(_ base: UInt16, _ mark: UInt16) -> UInt16? {
+    if mark == 0x3099 || mark == 0x309A { return composeKanaPair(base, mark) }
     if base >= 0x0900 && base < 0x0E00 { return composeIndicPair(base, mark) }
     switch base {
-    // Latin vowels & consonants
-    case 0x0061:  // a
+    // Latin vowels & consonants (full BMP Latin lowercase canonical pairs)
+    case 0x0061:
       switch mark {
       case 0x0300: return 0x00E0
       case 0x0301: return 0x00E1
@@ -318,12 +660,26 @@ public enum TEISearchNormalization {
       case 0x0303: return 0x00E3
       case 0x0304: return 0x0101
       case 0x0306: return 0x0103
+      case 0x0307: return 0x0227
       case 0x0308: return 0x00E4
+      case 0x0309: return 0x1EA3
       case 0x030A: return 0x00E5
+      case 0x030C: return 0x01CE
+      case 0x030F: return 0x0201
+      case 0x0311: return 0x0203
+      case 0x0323: return 0x1EA1
+      case 0x0325: return 0x1E01
       case 0x0328: return 0x0105
       default: return nil
       }
-    case 0x0063:  // c
+    case 0x0062:
+      switch mark {
+      case 0x0307: return 0x1E03
+      case 0x0323: return 0x1E05
+      case 0x0331: return 0x1E07
+      default: return nil
+      }
+    case 0x0063:
       switch mark {
       case 0x0301: return 0x0107
       case 0x0302: return 0x0109
@@ -332,13 +688,17 @@ public enum TEISearchNormalization {
       case 0x0327: return 0x00E7
       default: return nil
       }
-    case 0x0064:  // d
+    case 0x0064:
       switch mark {
+      case 0x0307: return 0x1E0B
       case 0x030C: return 0x010F
       case 0x0323: return 0x1E0D
+      case 0x0327: return 0x1E11
+      case 0x032D: return 0x1E13
+      case 0x0331: return 0x1E0F
       default: return nil
       }
-    case 0x0065:  // e
+    case 0x0065:
       switch mark {
       case 0x0300: return 0x00E8
       case 0x0301: return 0x00E9
@@ -348,25 +708,42 @@ public enum TEISearchNormalization {
       case 0x0306: return 0x0115
       case 0x0307: return 0x0117
       case 0x0308: return 0x00EB
+      case 0x0309: return 0x1EBB
       case 0x030C: return 0x011B
+      case 0x030F: return 0x0205
+      case 0x0311: return 0x0207
+      case 0x0323: return 0x1EB9
+      case 0x0327: return 0x0229
       case 0x0328: return 0x0119
+      case 0x032D: return 0x1E19
+      case 0x0330: return 0x1E1B
       default: return nil
       }
-    case 0x0067:  // g
+    case 0x0066: return mark == 0x0307 ? 0x1E1F : nil
+    case 0x0067:
       switch mark {
+      case 0x0301: return 0x01F5
       case 0x0302: return 0x011D
+      case 0x0304: return 0x1E21
       case 0x0306: return 0x011F
       case 0x0307: return 0x0121
+      case 0x030C: return 0x01E7
       case 0x0327: return 0x0123
       default: return nil
       }
-    case 0x0068:  // h
+    case 0x0068:
       switch mark {
       case 0x0302: return 0x0125
+      case 0x0307: return 0x1E23
+      case 0x0308: return 0x1E27
+      case 0x030C: return 0x021F
       case 0x0323: return 0x1E25
+      case 0x0327: return 0x1E29
+      case 0x032E: return 0x1E2B
+      case 0x0331: return 0x1E96
       default: return nil
       }
-    case 0x0069:  // i
+    case 0x0069:
       switch mark {
       case 0x0300: return 0x00EC
       case 0x0301: return 0x00ED
@@ -375,37 +752,61 @@ public enum TEISearchNormalization {
       case 0x0304: return 0x012B
       case 0x0306: return 0x012D
       case 0x0308: return 0x00EF
+      case 0x0309: return 0x1EC9
+      case 0x030C: return 0x01D0
+      case 0x030F: return 0x0209
+      case 0x0311: return 0x020B
+      case 0x0323: return 0x1ECB
       case 0x0328: return 0x012F
+      case 0x0330: return 0x1E2D
       default: return nil
       }
-    case 0x006A:  // j
-      return mark == 0x0302 ? 0x0135 : nil
-    case 0x1E37: return mark == 0x0304 ? 0x1E39 : nil
-    case 0x1E5B: return mark == 0x0304 ? 0x1E5D : nil
-    case 0x006B:  // k
-      return mark == 0x0327 ? 0x0137 : nil
-    case 0x006C:  // l
+    case 0x006A:
+      switch mark {
+      case 0x0302: return 0x0135
+      case 0x030C: return 0x01F0
+      default: return nil
+      }
+    case 0x006B:
+      switch mark {
+      case 0x0301: return 0x1E31
+      case 0x030C: return 0x01E9
+      case 0x0323: return 0x1E33
+      case 0x0327: return 0x0137
+      case 0x0331: return 0x1E35
+      default: return nil
+      }
+    case 0x006C:
       switch mark {
       case 0x0301: return 0x013A
       case 0x030C: return 0x013E
       case 0x0323: return 0x1E37
       case 0x0327: return 0x013C
+      case 0x032D: return 0x1E3D
+      case 0x0331: return 0x1E3B
       default: return nil
       }
-    case 0x006D:  // m
-      if mark == 0x0307 { return 0x1E41 }
-      return mark == 0x0323 ? 0x1E43 : nil
-    case 0x006E:  // n
+    case 0x006D:
       switch mark {
+      case 0x0301: return 0x1E3F
+      case 0x0307: return 0x1E41
+      case 0x0323: return 0x1E43
+      default: return nil
+      }
+    case 0x006E:
+      switch mark {
+      case 0x0300: return 0x01F9
       case 0x0301: return 0x0144
       case 0x0303: return 0x00F1
       case 0x0307: return 0x1E45
       case 0x030C: return 0x0148
       case 0x0323: return 0x1E47
       case 0x0327: return 0x0146
+      case 0x032D: return 0x1E4B
+      case 0x0331: return 0x1E49
       default: return nil
       }
-    case 0x006F:  // o
+    case 0x006F:
       switch mark {
       case 0x0300: return 0x00F2
       case 0x0301: return 0x00F3
@@ -413,36 +814,60 @@ public enum TEISearchNormalization {
       case 0x0303: return 0x00F5
       case 0x0304: return 0x014D
       case 0x0306: return 0x014F
+      case 0x0307: return 0x022F
       case 0x0308: return 0x00F6
+      case 0x0309: return 0x1ECF
       case 0x030B: return 0x0151
+      case 0x030C: return 0x01D2
+      case 0x030F: return 0x020D
+      case 0x0311: return 0x020F
+      case 0x031B: return 0x01A1
+      case 0x0323: return 0x1ECD
       case 0x0328: return 0x01EB
       default: return nil
       }
-    case 0x0072:  // r
+    case 0x0070:
       switch mark {
-      case 0x0301: return 0x0155
-      case 0x030C: return 0x0159
-      case 0x0323: return 0x1E5B
-      case 0x0327: return 0x0157
+      case 0x0301: return 0x1E55
+      case 0x0307: return 0x1E57
       default: return nil
       }
-    case 0x0073:  // s
+    case 0x0072:
+      switch mark {
+      case 0x0301: return 0x0155
+      case 0x0307: return 0x1E59
+      case 0x030C: return 0x0159
+      case 0x030F: return 0x0211
+      case 0x0311: return 0x0213
+      case 0x0323: return 0x1E5B
+      case 0x0327: return 0x0157
+      case 0x0331: return 0x1E5F
+      default: return nil
+      }
+    case 0x0073:
       switch mark {
       case 0x0301: return 0x015B
       case 0x0302: return 0x015D
+      case 0x0307: return 0x1E61
       case 0x030C: return 0x0161
       case 0x0323: return 0x1E63
+      case 0x0326: return 0x0219
       case 0x0327: return 0x015F
       default: return nil
       }
-    case 0x0074:  // t
+    case 0x0074:
       switch mark {
+      case 0x0307: return 0x1E6B
+      case 0x0308: return 0x1E97
       case 0x030C: return 0x0165
       case 0x0323: return 0x1E6D
+      case 0x0326: return 0x021B
       case 0x0327: return 0x0163
+      case 0x032D: return 0x1E71
+      case 0x0331: return 0x1E6F
       default: return nil
       }
-    case 0x0075:  // u
+    case 0x0075:
       switch mark {
       case 0x0300: return 0x00F9
       case 0x0301: return 0x00FA
@@ -451,28 +876,176 @@ public enum TEISearchNormalization {
       case 0x0304: return 0x016B
       case 0x0306: return 0x016D
       case 0x0308: return 0x00FC
+      case 0x0309: return 0x1EE7
       case 0x030A: return 0x016F
       case 0x030B: return 0x0171
+      case 0x030C: return 0x01D4
+      case 0x030F: return 0x0215
+      case 0x0311: return 0x0217
+      case 0x031B: return 0x01B0
+      case 0x0323: return 0x1EE5
+      case 0x0324: return 0x1E73
       case 0x0328: return 0x0173
+      case 0x032D: return 0x1E77
+      case 0x0330: return 0x1E75
       default: return nil
       }
-    case 0x0077:  // w
-      return mark == 0x0302 ? 0x0175 : nil
-    case 0x0079:  // y
+    case 0x0076:
       switch mark {
+      case 0x0303: return 0x1E7D
+      case 0x0323: return 0x1E7F
+      default: return nil
+      }
+    case 0x0077:
+      switch mark {
+      case 0x0300: return 0x1E81
+      case 0x0301: return 0x1E83
+      case 0x0302: return 0x0175
+      case 0x0307: return 0x1E87
+      case 0x0308: return 0x1E85
+      case 0x030A: return 0x1E98
+      case 0x0323: return 0x1E89
+      default: return nil
+      }
+    case 0x0078:
+      switch mark {
+      case 0x0307: return 0x1E8B
+      case 0x0308: return 0x1E8D
+      default: return nil
+      }
+    case 0x0079:
+      switch mark {
+      case 0x0300: return 0x1EF3
       case 0x0301: return 0x00FD
       case 0x0302: return 0x0177
+      case 0x0303: return 0x1EF9
+      case 0x0304: return 0x0233
+      case 0x0307: return 0x1E8F
       case 0x0308: return 0x00FF
+      case 0x0309: return 0x1EF7
+      case 0x030A: return 0x1E99
+      case 0x0323: return 0x1EF5
       default: return nil
       }
-    case 0x007A:  // z
+    case 0x007A:
       switch mark {
       case 0x0301: return 0x017A
+      case 0x0302: return 0x1E91
       case 0x0307: return 0x017C
       case 0x030C: return 0x017E
       case 0x0323: return 0x1E93
+      case 0x0331: return 0x1E95
       default: return nil
       }
+    case 0x00E2:
+      switch mark {
+      case 0x0300: return 0x1EA7
+      case 0x0301: return 0x1EA5
+      case 0x0303: return 0x1EAB
+      case 0x0309: return 0x1EA9
+      default: return nil
+      }
+    case 0x00E4: return mark == 0x0304 ? 0x01DF : nil
+    case 0x00E5: return mark == 0x0301 ? 0x01FB : nil
+    case 0x00E6:
+      switch mark {
+      case 0x0301: return 0x01FD
+      case 0x0304: return 0x01E3
+      default: return nil
+      }
+    case 0x00E7: return mark == 0x0301 ? 0x1E09 : nil
+    case 0x00EA:
+      switch mark {
+      case 0x0300: return 0x1EC1
+      case 0x0301: return 0x1EBF
+      case 0x0303: return 0x1EC5
+      case 0x0309: return 0x1EC3
+      default: return nil
+      }
+    case 0x00EF: return mark == 0x0301 ? 0x1E2F : nil
+    case 0x00F4:
+      switch mark {
+      case 0x0300: return 0x1ED3
+      case 0x0301: return 0x1ED1
+      case 0x0303: return 0x1ED7
+      case 0x0309: return 0x1ED5
+      default: return nil
+      }
+    case 0x00F5:
+      switch mark {
+      case 0x0301: return 0x1E4D
+      case 0x0304: return 0x022D
+      case 0x0308: return 0x1E4F
+      default: return nil
+      }
+    case 0x00F6: return mark == 0x0304 ? 0x022B : nil
+    case 0x00F8: return mark == 0x0301 ? 0x01FF : nil
+    case 0x00FC:
+      switch mark {
+      case 0x0300: return 0x01DC
+      case 0x0301: return 0x01D8
+      case 0x0304: return 0x01D6
+      case 0x030C: return 0x01DA
+      default: return nil
+      }
+    case 0x0103:
+      switch mark {
+      case 0x0300: return 0x1EB1
+      case 0x0301: return 0x1EAF
+      case 0x0303: return 0x1EB5
+      case 0x0309: return 0x1EB3
+      default: return nil
+      }
+    case 0x0113:
+      switch mark {
+      case 0x0300: return 0x1E15
+      case 0x0301: return 0x1E17
+      default: return nil
+      }
+    case 0x014D:
+      switch mark {
+      case 0x0300: return 0x1E51
+      case 0x0301: return 0x1E53
+      default: return nil
+      }
+    case 0x015B: return mark == 0x0307 ? 0x1E65 : nil
+    case 0x0161: return mark == 0x0307 ? 0x1E67 : nil
+    case 0x0169: return mark == 0x0301 ? 0x1E79 : nil
+    case 0x016B: return mark == 0x0308 ? 0x1E7B : nil
+    case 0x01A1:
+      switch mark {
+      case 0x0300: return 0x1EDD
+      case 0x0301: return 0x1EDB
+      case 0x0303: return 0x1EE1
+      case 0x0309: return 0x1EDF
+      case 0x0323: return 0x1EE3
+      default: return nil
+      }
+    case 0x01B0:
+      switch mark {
+      case 0x0300: return 0x1EEB
+      case 0x0301: return 0x1EE9
+      case 0x0303: return 0x1EEF
+      case 0x0309: return 0x1EED
+      case 0x0323: return 0x1EF1
+      default: return nil
+      }
+    case 0x01EB: return mark == 0x0304 ? 0x01ED : nil
+    case 0x0227: return mark == 0x0304 ? 0x01E1 : nil
+    case 0x0229: return mark == 0x0306 ? 0x1E1D : nil
+    case 0x022F: return mark == 0x0304 ? 0x0231 : nil
+    case 0x0292: return mark == 0x030C ? 0x01EF : nil
+    case 0x1E37: return mark == 0x0304 ? 0x1E39 : nil
+    case 0x1E5B: return mark == 0x0304 ? 0x1E5D : nil
+    case 0x1E63: return mark == 0x0307 ? 0x1E69 : nil
+    case 0x1EA1:
+      switch mark {
+      case 0x0302: return 0x1EAD
+      case 0x0306: return 0x1EB7
+      default: return nil
+      }
+    case 0x1EB9: return mark == 0x0302 ? 0x1EC7 : nil
+    case 0x1ECD: return mark == 0x0302 ? 0x1ED9 : nil
     // Greek monotonic, dialytika & polytonic
     case 0x03B1:  // α
       switch mark {
@@ -669,9 +1242,10 @@ public enum TEISearchNormalization {
   /// Applies canonical combining-class ordering and NFC composition in place on
   /// a sequence of folded BMP UTF-16 code units.
   private static func composeInPlace(_ out: inout [UInt16]) {
-    var i = 0
-    var write = 0
     let count = out.count
+    var result: [UInt16] = []
+    result.reserveCapacity(count)
+    var i = 0
     while i < count {
       let starter = out[i]
       let hasStarter = combiningClass(starter) == 0
@@ -681,37 +1255,77 @@ public enum TEISearchNormalization {
         markEnd += 1
       }
       if markEnd == markStart {
-        out[write] = starter
-        write += 1
+        result.append(starter)
         i += 1
         continue
       }
-      // Stable order also applies to marks at the start of a fragment.
-      if markEnd - markStart > 1 {
-        out[markStart..<markEnd].sort { combiningClass($0) < combiningClass($1) }
+      var base = starter
+      var marks: [UInt16] = []
+      if hasStarter, let step = decomposeLatinStep(base) {
+        var reversedMarks: [UInt16] = [step.mark]
+        base = step.base
+        while let next = decomposeLatinStep(base) {
+          reversedMarks.append(next.mark)
+          base = next.base
+        }
+        var r = reversedMarks.count
+        while r > 0 {
+          r -= 1
+          marks.append(reversedMarks[r])
+        }
       }
-      let starterIndex = write
+      var k = markStart
+      while k < markEnd {
+        marks.append(out[k])
+        k += 1
+      }
+      // Stable insertion sort by canonical combining class (zero allocation,
+      // WASI/Embedded Swift safe).
+      if marks.count > 1 {
+        var m = 1
+        while m < marks.count {
+          let current = marks[m]
+          let currentCCC = combiningClass(current)
+          var j = m
+          while j > 0 && combiningClass(marks[j - 1]) > currentCCC {
+            marks[j] = marks[j - 1]
+            j -= 1
+          }
+          marks[j] = current
+          m += 1
+        }
+      }
       if hasStarter {
-        out[write] = starter
-        write += 1
-      }
-      var lastCCC: UInt8 = 0
-      for index in markStart..<markEnd {
-        let mark = out[index]
-        let mc = combiningClass(mark)
-        if hasStarter, lastCCC < mc, let composed = composeFoldedPair(out[starterIndex], mark) {
-          out[starterIndex] = composed
-        } else {
-          out[write] = mark
-          write += 1
-          lastCCC = mc
+        var lastCCC: UInt8 = 0
+        var leftovers: [UInt16] = []
+        var m = 0
+        while m < marks.count {
+          let mark = marks[m]
+          let mc = combiningClass(mark)
+          if lastCCC < mc, let composed = composeFoldedPair(base, mark) {
+            base = composed
+          } else {
+            leftovers.append(mark)
+            lastCCC = mc
+          }
+          m += 1
+        }
+        result.append(base)
+        var l = 0
+        while l < leftovers.count {
+          result.append(leftovers[l])
+          l += 1
+        }
+      } else {
+        var m = 0
+        while m < marks.count {
+          result.append(marks[m])
+          m += 1
         }
       }
       i = markEnd
     }
-    if write < count {
-      out.removeSubrange(write..<count)
-    }
+    out = result
   }
 
   /// Normalizes UTF-16 code units for search matching (collapsing runs of
@@ -1030,6 +1644,9 @@ public enum TEIRenderer {
       struct Entry: Sendable {
         let markup: String
         let ancestors: [TEIMarkup.Ancestor]
+        let unclosedChoices: [TEIMarkup.ChoiceResolution]
+        let joinsPrevious: Bool
+        let joinsNext: Bool
         let structure: Structure
       }
 
@@ -1056,6 +1673,8 @@ public enum TEIRenderer {
 
     let structure: Structure
     let ancestors: [TEIMarkup.Ancestor]
+    let unclosedChoices: [TEIMarkup.ChoiceResolution]
+    let exactRenditions: [[UInt8]: (id: String, tokens: String)]
     let effectiveMarkup: String
     let documentContext: DocumentContext?
     /// Absolute 0-based page ordinal within the parsed document, independent of
@@ -1064,20 +1683,34 @@ public enum TEIRenderer {
     /// Normalized IIIF service locator for this page's facsimile URL, kept
     /// separate from the page's unique ordinal `pageIndex`.
     public var serviceID: String { TEIRenderer.serviceID(ofFacsimile: facsimileURL) }
+    /// Occurrence-aware identity of this page within its document.
+    public var pageKey: TEIPageKey { TEIPageKey(serviceID: serviceID, pageIndex: pageIndex ?? 0) }
+    /// Whether this page's opening `<pb facs="..." break="no"/>` continues the
+    /// preceding page's word without introducing a word break.
+    public let joinsPrevious: Bool
+    /// Whether the following page's opening `<pb facs="..." break="no"/>`
+    /// continues this page's final word without introducing a word break.
+    let joinsNext: Bool
     /// Zone IDs belonging to this page's own `<surface>` (plus any referenced
     /// in its markup) when parsed from a multi-page document; `nil` when all
     /// entries in `zones` belong to this page.
     let ownZoneIDs: Set<String>?
 
     func parsedRoot() -> TEIMarkup.Element {
-      TEIMarkup.document(TEIProjection.normalized(effectiveMarkup), ancestors: ancestors)
+      TEIMarkup.document(
+        TEIProjection.normalized(effectiveMarkup), ancestors: ancestors, unclosedChoices: unclosedChoices)
     }
 
     var projection: TEIProjection {
-      structure.projection.value { TEIProjection.of(markup: effectiveMarkup, ancestors: ancestors) }
+      structure.projection.value {
+        TEIProjection.of(
+          markup: effectiveMarkup, ancestors: ancestors, unclosedChoices: unclosedChoices)
+      }
     }
     var analysis: TEIProjection.Analysis {
-      structure.analysis.value { projection.analyze() }
+      structure.analysis.value {
+        projection.analyze(joinsPrevious: joinsPrevious, joinsNext: joinsNext)
+      }
     }
     var units: [TEIProjection.Unit] { analysis.units }
     var leadingContinuation: TEIProjection.LeadingContinuation { analysis.leadingContinuation }
@@ -1094,8 +1727,9 @@ public enum TEIRenderer {
       let entry = documentContext.entries[target]
       return entry.structure.analysis.value {
         entry.structure.projection.value {
-          TEIProjection.of(markup: entry.markup, ancestors: entry.ancestors)
-        }.analyze()
+          TEIProjection.of(
+            markup: entry.markup, ancestors: entry.ancestors, unclosedChoices: entry.unclosedChoices)
+        }.analyze(joinsPrevious: entry.joinsPrevious, joinsNext: entry.joinsNext)
       }
     }
 
@@ -1145,34 +1779,43 @@ public enum TEIRenderer {
       zoneIDs: Set<String>? = nil, renditions: [String: String] = [:], textBlock: TEITextBlock? = nil,
       workPage: (width: Double, height: Double)? = nil, ink: String? = nil, documentLanguage: String = "",
       inheritedLang: String? = nil, inheritedSpace: String? = nil,
-      namespaceBindings: [(prefix: String, uri: String)] = [], ancestorContext: [String] = []
+      namespaceBindings: [(prefix: String, uri: String)] = [], ancestorContext: [String] = [],
+      joinsPrevious: Bool = false
     ) {
       self.init(
         label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
         renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink,
         documentLanguage: documentLanguage, inheritedLang: inheritedLang, inheritedSpace: inheritedSpace,
-        namespaceBindings: namespaceBindings, ancestorContext: ancestorContext
+        namespaceBindings: namespaceBindings, ancestorContext: ancestorContext,
+        joinsPrevious: joinsPrevious
       ) { lines }
     }
 
     init(
       label: String, facsimileURL: String, markup: String, zones: [String: TEIZone], zoneIDs: Set<String>? = nil,
-      renditions: [String: String] = [:], textBlock: TEITextBlock? = nil,
+      renditions: [String: String] = [:], exactRenditions: [[UInt8]: (id: String, tokens: String)] = [:],
+      textBlock: TEITextBlock? = nil,
       workPage: (width: Double, height: Double)? = nil, ink: String? = nil,
       documentLanguage: String = "",
       inheritedLang: String? = nil, inheritedSpace: String? = nil,
       namespaceBindings: [(prefix: String, uri: String)] = [], ancestorContext: [String] = [],
       leadingSpacePreserved: Bool = false, trailingSpacePreserved: Bool = false,
+      joinsPrevious: Bool = false, joinsNext: Bool = false,
       structure: Structure = Structure(), ancestors: [TEIMarkup.Ancestor] = [],
+      unclosedChoices: [TEIMarkup.ChoiceResolution] = [],
       effectiveMarkup: String? = nil, documentContext: DocumentContext? = nil, pageIndex: Int? = nil,
       ownZoneIDs: Set<String>? = nil,
       read: @escaping @Sendable () -> [TEILine]
     ) {
       self.structure = structure
       self.ancestors = ancestors
+      self.unclosedChoices = unclosedChoices
+      self.exactRenditions = exactRenditions
       self.effectiveMarkup = effectiveMarkup ?? markup
       self.documentContext = documentContext
       self.pageIndex = pageIndex
+      self.joinsPrevious = joinsPrevious
+      self.joinsNext = joinsNext
       self.ownZoneIDs = ownZoneIDs
       self.label = label
       self.facsimileURL = facsimileURL
@@ -1340,60 +1983,66 @@ public enum TEIRenderer {
     ) -> (left: Double, right: Double) {
       var deepestLeft = 0.0
       var deepestRight = 0.0
-      let isVertical = writingMode.isVertical
+      func lengthInRem(_ raw: String, scale: Double) -> Double? {
+        guard let length = TEIRendition.Length(raw) else { return nil }
+        if length.value == 0 { return 0 }
+        if length.unit == "rem" { return length.value }
+        if length.unit == "em" { return length.value * scale }
+        return nil
+      }
       for line in lines {
         let setting = TEIRendition.Setting(line.rend)
-        // Under vertical writing modes, logical `margin-inline-start` runs along
-        // the vertical top-to-bottom inline axis rather than horizontal margins,
-        // so only physical `margin-left` widens horizontal page margins.
-        let entry: (length: TEIRendition.Length, isLogical: Bool)?
-        if !isVertical, let logical = setting.length("margin-inline-start") {
-          entry = (logical, true)
-        } else if let physical = setting.length("margin-left") {
-          entry = (physical, false)
-        } else {
-          entry = nil
-        }
-        guard let entry else { continue }
         let scale = TEIRendition.fontSize(of: line.rend) ?? 1.0
-        let startEms: Double
-        if entry.length.unit == "rem" {
-          startEms = entry.length.value
-        } else if entry.length.unit == "em" {
-          startEms = entry.length.value * scale
-        } else {
-          continue
-        }
-        // Logical `margin-inline-start` maps to physical right on RTL pages
-        // (`< 0` overhangs right, `>= measure` overhangs left); physical
-        // `margin-left` always maps to physical left regardless of direction.
-        let mapsToRTL = entry.isLogical && isRTL
-        if startEms < 0 {
-          let overhang = -startEms
-          if mapsToRTL {
-            if overhang > deepestRight { deepestRight = overhang }
-          } else {
-            if overhang > deepestLeft { deepestLeft = overhang }
-          }
-        } else if measure > 0, startEms >= measure {
-          let widthEms: Double
-          if let inlineSize = setting.length("inline-size") ?? setting.length("width"), inlineSize.value > 0 {
-            if inlineSize.unit == "rem" {
-              widthEms = inlineSize.value
-            } else if inlineSize.unit == "em" {
-              widthEms = inlineSize.value * scale
-            } else {
-              widthEms = 1.0
+        let lineMode = TEIRenderer.writingMode(in: line.rend) ?? writingMode
+        let lineIsRTL = lineMode.isVertical ? false : (TEIRenderer.direction(in: line.rend) ?? isRTL)
+        var physicalLeft: Double?
+        var physicalRight: Double?
+        var explicitWidth: Double?
+        // Resolve physical and logical margin declarations in source order onto
+        // physical left/right edges under the line's effective writing-mode and direction.
+        for entry in setting.entries where entry.key.hasPrefix("css:") {
+          let property = String(entry.key.dropFirst(4))
+          let rawValue = String(entry.token.dropFirst(5 + property.count))
+          switch property {
+          case "margin-left":
+            if let rem = lengthInRem(rawValue, scale: scale) { physicalLeft = rem }
+          case "margin-right":
+            if let rem = lengthInRem(rawValue, scale: scale) { physicalRight = rem }
+          case "margin-inline-start" where !lineMode.isVertical:
+            if let rem = lengthInRem(rawValue, scale: scale) {
+              if lineIsRTL { physicalRight = rem } else { physicalLeft = rem }
             }
-          } else {
-            let chars = max(1, line.text.filter { !$0.isWhitespace }.count)
-            widthEms = max(1.0, Double(chars) * 0.6 * scale)
+          case "margin-inline-end" where !lineMode.isVertical:
+            if let rem = lengthInRem(rawValue, scale: scale) {
+              if lineIsRTL { physicalLeft = rem } else { physicalRight = rem }
+            }
+          case "inline-size" where !lineMode.isVertical, "width":
+            if let rem = lengthInRem(rawValue, scale: scale), rem > 0 { explicitWidth = rem }
+          default:
+            break
           }
-          let overhang = (startEms - measure) + widthEms
-          if mapsToRTL {
+        }
+        func widthEms() -> Double {
+          if let explicitWidth { return explicitWidth }
+          let chars = max(1, line.text.filter { !$0.isWhitespace }.count)
+          return max(1.0, Double(chars) * 0.6 * scale)
+        }
+        if let left = physicalLeft {
+          if left < 0 {
+            let overhang = -left
             if overhang > deepestLeft { deepestLeft = overhang }
-          } else {
+          } else if measure > 0, left >= measure {
+            let overhang = (left - measure) + widthEms()
             if overhang > deepestRight { deepestRight = overhang }
+          }
+        }
+        if let right = physicalRight {
+          if right < 0 {
+            let overhang = -right
+            if overhang > deepestRight { deepestRight = overhang }
+          } else if measure > 0, right >= measure {
+            let overhang = (right - measure) + widthEms()
+            if overhang > deepestLeft { deepestLeft = overhang }
           }
         }
       }
@@ -1522,6 +2171,7 @@ public enum TEIRenderer {
       let scale = leafWidth / (leaf.right - leaf.left)
       let placesLines = !lines.contains(where: isMainText)
       var blockCursor: Double?
+      var activeWritingMode = writingMode
       var lastPlaced = false
       return lines.map { line in
         let zone: TEIZone
@@ -1543,17 +2193,23 @@ public enum TEIRenderer {
           lastPlaced = false
           return line
         }
+        let lineMode = TEIRenderer.writingMode(in: line.rend) ?? writingMode
+        let lineIsRTL = lineMode.isVertical ? false : (TEIRenderer.direction(in: line.rend) ?? isRTL)
+        if lineMode != activeWritingMode {
+          blockCursor = nil
+          activeWritingMode = lineMode
+        }
         let left = box.x / 100 * block.frameWidth
         let top = box.y / 100 * block.frameHeight
         let width = box.width / 100 * block.frameWidth
         let height = box.height / 100 * block.frameHeight
-        let inlineSizeEm = (writingMode.isVertical ? height : width) * scale
-        let blockSizeEm = (writingMode.isVertical ? width : height) * scale
+        let inlineSizeEm = (lineMode.isVertical ? height : width) * scale
+        let blockSizeEm = (lineMode.isVertical ? width : height) * scale
         let inlineStartEm: Double
         let blockStartEm: Double
-        switch writingMode {
+        switch lineMode {
         case .horizontalTB:
-          inlineStartEm = isRTL
+          inlineStartEm = lineIsRTL
             ? (leaf.right - (left + width)) * scale - typeArea.right
             : (left - leaf.left) * scale - typeArea.left
           blockStartEm = blockCursor.map { (top - $0) * scale } ?? ((top - leaf.top) * scale - typeArea.head)
@@ -2031,6 +2687,7 @@ public enum TEIRenderer {
       /// Its tokens' runs, in reading order.
       public var runs: [TEILine.Run] {
         switch self {
+        case .element(let name, _, _) where name == "mphantom": return []
         case .element(_, _, let children), .enclose(_, _, let children): return children.flatMap(\.runs)
         case .token(_, _, let runs): return runs
         case .gap: return []
@@ -2210,8 +2867,8 @@ public enum TEIRenderer {
           return nil
         }
         let header = String(document[span.full])
-        let root = TEIMarkup.document(header, initialBindings: span.outerBindings)
-        return TEIRendition.declarations(in: root).isEmpty ? nil : XMLFormatter.prettified(header)
+        let root = TEIMarkup.document(header, exactInitialBindings: span.exactOuterBindings)
+        return TEIRendition.exactDeclarations(in: root).isEmpty ? nil : XMLFormatter.prettified(header)
       }
     }
 
@@ -2236,7 +2893,7 @@ public enum TEIRenderer {
       // a page of a long book read its page list several times a request
       // (user, 2026-10-11). Its lines are read once too (`TEIPage.lines`).
       guard xml.utf8.count >= PageIndex.threshold else {
-        return readPages(in: xml, highlights: highlights, marksWords: marksWords)
+        return readPages(in: xml, highlights: highlights, pageHighlights: nil, marksWords: marksWords)
       }
       let pages: [TEIPage]
       if let found = PageIndex.shared.pages(of: xml, marksWords: marksWords) {
@@ -2247,15 +2904,51 @@ public enum TEIRenderer {
         if let other = PageIndex.shared.pages(of: xml, marksWords: !marksWords) {
           pages = other.map { reading($0, highlights: [], marksWords: marksWords) }
         } else {
-          pages = readPages(in: xml, highlights: [:], marksWords: marksWords)
+          pages = readPages(in: xml, highlights: [:], pageHighlights: nil, marksWords: marksWords)
         }
         PageIndex.shared.keep(pages, of: xml, marksWords: marksWords)
       }
       guard !highlights.isEmpty else { return pages }
+      var serviceCounts: [String: Int] = [:]
+      serviceCounts.reserveCapacity(pages.count)
+      for page in pages {
+        serviceCounts[serviceID(ofFacsimile: page.facsimileURL), default: 0] += 1
+      }
       // Quote marks belong to this response alone. Only pages with marks
       // need a different lazy reading. Never put their lines in PageIndex.
       return pages.map { page in
-        guard let marks = highlights[serviceID(ofFacsimile: page.facsimileURL)], !marks.isEmpty else { return page }
+        let count = serviceCounts[serviceID(ofFacsimile: page.facsimileURL)] ?? 1
+        let marks = Self.highlights(for: page, in: highlights, serviceCount: count)
+        guard !marks.isEmpty else { return page }
+        return reading(page, highlights: marks, marksWords: marksWords)
+      }
+    }
+
+    /// Occurrence-aware overload of `pages(in:)` accepting highlights keyed by
+    /// `TEIPageKey`, preserving distinct targeting when cropped IIIF regions
+    /// share one image service on both sides of the page-cache threshold.
+    public static func pages(
+      in xml: String, pageHighlights: [TEIPageKey: [TEIHighlight]], marksWords: Bool = false
+    ) -> [TEIPage] {
+      var xml = xml
+      xml.makeContiguousUTF8()
+      guard xml.utf8.count >= PageIndex.threshold else {
+        return readPages(in: xml, highlights: [:], pageHighlights: pageHighlights, marksWords: marksWords)
+      }
+      let pages: [TEIPage]
+      if let found = PageIndex.shared.pages(of: xml, marksWords: marksWords) {
+        pages = found
+      } else {
+        if let other = PageIndex.shared.pages(of: xml, marksWords: !marksWords) {
+          pages = other.map { reading($0, highlights: [], marksWords: marksWords) }
+        } else {
+          pages = readPages(in: xml, highlights: [:], pageHighlights: nil, marksWords: marksWords)
+        }
+        PageIndex.shared.keep(pages, of: xml, marksWords: marksWords)
+      }
+      guard !pageHighlights.isEmpty else { return pages }
+      return pages.map { page in
+        guard let marks = pageHighlights[page.pageKey], !marks.isEmpty else { return page }
         return reading(page, highlights: marks, marksWords: marksWords)
       }
     }
@@ -2329,7 +3022,8 @@ public enum TEIRenderer {
     }
 
     private static func readPages(
-      in xml: String, highlights: [String: [TEIHighlight]], marksWords: Bool
+      in xml: String, highlights: [String: [TEIHighlight]],
+      pageHighlights: [TEIPageKey: [TEIHighlight]]?, marksWords: Bool
     ) -> [TEIPage] {
       let facsimile = TEIFacsimile.blocks(in: xml)
       let measured = TEIFacsimile.surfaceMeasurements(in: facsimile, for: .both)
@@ -2338,7 +3032,12 @@ public enum TEIRenderer {
       let zones = TEIFacsimile.indexed(boxes)
       let zoneIDs = TEIFacsimile.zoneIDs(in: facsimile)
       let workPage = TEIFacsimile.workPage(of: textBlocks)
-      let renditions = TEIRendition.declarations(of: xml)
+      let exactRenditions = TEIRendition.exactDeclarations(of: xml)
+      var renditions: [String: String] = [:]
+      renditions.reserveCapacity(exactRenditions.count)
+      for entry in exactRenditions.values {
+        renditions[entry.id] = entry.tokens
+      }
       let documentLanguage = Self.language(in: xml) ?? ""
       // Preserve the first unambiguous block for an image or an unillustrated label.
       // Walking the full list for every page normalized the same URLs O(n²) times.
@@ -2411,8 +3110,16 @@ public enum TEIRenderer {
       }
       let context = TEIPage.DocumentContext(
         entries: prepared.map {
-          .init(markup: $0.effectiveMarkup, ancestors: $0.span.ancestors, structure: $0.structure)
+          .init(
+            markup: $0.effectiveMarkup, ancestors: $0.span.ancestors,
+            unclosedChoices: $0.span.unclosedChoices, joinsPrevious: $0.span.joinsPrevious,
+            joinsNext: $0.span.joinsNext, structure: $0.structure)
         })
+      var serviceCounts: [String: Int] = [:]
+      serviceCounts.reserveCapacity(prepared.count)
+      for item in prepared {
+        serviceCounts[serviceID(ofFacsimile: item.span.facsimileURL), default: 0] += 1
+      }
       return prepared.enumerated().map { index, item in
         let id = serviceID(ofFacsimile: item.span.facsimileURL)
         let ownZoneIDs: Set<String>?
@@ -2433,16 +3140,26 @@ public enum TEIRenderer {
         let inheritedSpace = Self.inheritedSpaceValue(in: item.span.ancestors)
         let inheritedLang = Self.inheritedLangValue(in: item.span.ancestors)
         let ancestorContext = Self.renderedAncestorContext(of: item.span.ancestors)
+        let pageMarks: [TEIHighlight]
+        if let pageHighlights {
+          pageMarks = pageHighlights[TEIPageKey(serviceID: id, pageIndex: index)] ?? []
+        } else {
+          pageMarks = Self.highlights(
+            forService: id, pageIndex: index, facsimileURL: item.span.facsimileURL,
+            in: highlights, serviceCount: serviceCounts[id] ?? 1)
+        }
         return reading(
           label: item.span.label, facsimileURL: item.span.facsimileURL, markup: item.markup, zones: zones,
-          zoneIDs: zoneIDs, renditions: renditions, textBlock: resolvedBlock,
-          workPage: workPage, ink: TEIPage.ink(ofBreak: String(xml[item.span.tag])),
+          zoneIDs: zoneIDs, renditions: renditions, exactRenditions: exactRenditions,
+          textBlock: resolvedBlock, workPage: workPage, ink: TEIPage.ink(ofBreak: String(xml[item.span.tag])),
           documentLanguage: documentLanguage,
           inheritedLang: inheritedLang, inheritedSpace: inheritedSpace,
           namespaceBindings: item.span.namespaceBindings, ancestorContext: ancestorContext,
           leadingSpacePreserved: item.span.leadingPreserved, trailingSpacePreserved: item.span.trailingPreserved,
-          highlights: highlights[id] ?? [], marksWords: marksWords, structure: item.structure,
-          ancestors: item.span.ancestors, effectiveMarkup: item.effectiveMarkup,
+          joinsPrevious: item.span.joinsPrevious, joinsNext: item.span.joinsNext,
+          highlights: pageMarks, marksWords: marksWords, structure: item.structure,
+          ancestors: item.span.ancestors, unclosedChoices: item.span.unclosedChoices,
+          effectiveMarkup: item.effectiveMarkup,
           documentContext: context, pageIndex: index, ownZoneIDs: ownZoneIDs)
       }
     }
@@ -2450,44 +3167,52 @@ public enum TEIRenderer {
     private static func reading(_ page: TEIPage, highlights: [TEIHighlight], marksWords: Bool) -> TEIPage {
       reading(
         label: page.label, facsimileURL: page.facsimileURL, markup: page.markup, zones: page.zones, zoneIDs: page.zoneIDs,
-        renditions: page.renditions, textBlock: page.textBlock, workPage: page.workPage, ink: page.ink,
-        documentLanguage: page.documentLanguage,
+        renditions: page.renditions, exactRenditions: page.exactRenditions, textBlock: page.textBlock,
+        workPage: page.workPage, ink: page.ink, documentLanguage: page.documentLanguage,
         inheritedLang: page.inheritedLang, inheritedSpace: page.inheritedSpace,
         namespaceBindings: page.namespaceBindings, ancestorContext: page.ancestorContext,
         leadingSpacePreserved: page.leadingSpacePreserved, trailingSpacePreserved: page.trailingSpacePreserved,
+        joinsPrevious: page.joinsPrevious, joinsNext: page.joinsNext,
         highlights: highlights, marksWords: marksWords, structure: page.structure, ancestors: page.ancestors,
-        effectiveMarkup: page.effectiveMarkup, documentContext: page.documentContext, pageIndex: page.pageIndex,
-        ownZoneIDs: page.ownZoneIDs)
+        unclosedChoices: page.unclosedChoices, effectiveMarkup: page.effectiveMarkup,
+        documentContext: page.documentContext, pageIndex: page.pageIndex, ownZoneIDs: page.ownZoneIDs)
     }
 
     private static func reading(
       label: String, facsimileURL: String, markup: String, zones: [String: TEIZone], zoneIDs: Set<String>,
-      renditions: [String: String], textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?,
+      renditions: [String: String], exactRenditions: [[UInt8]: (id: String, tokens: String)] = [:],
+      textBlock: TEITextBlock?, workPage: (width: Double, height: Double)?,
       ink: String?, documentLanguage: String = "",
       inheritedLang: String? = nil, inheritedSpace: String? = nil,
       namespaceBindings: [(prefix: String, uri: String)] = [], ancestorContext: [String] = [],
       leadingSpacePreserved: Bool = false, trailingSpacePreserved: Bool = false,
+      joinsPrevious: Bool = false, joinsNext: Bool = false,
       highlights: [TEIHighlight], marksWords: Bool,
       structure: TEIPage.Structure = .init(),
-      ancestors: [TEIMarkup.Ancestor] = [], effectiveMarkup: String? = nil,
+      ancestors: [TEIMarkup.Ancestor] = [], unclosedChoices: [TEIMarkup.ChoiceResolution] = [],
+      effectiveMarkup: String? = nil,
       documentContext: TEIPage.DocumentContext? = nil, pageIndex: Int? = nil,
       ownZoneIDs: Set<String>? = nil
     ) -> TEIPage {
       let renderSource = effectiveMarkup ?? markup
       return TEIPage(
         label: label, facsimileURL: facsimileURL, markup: markup, zones: zones, zoneIDs: zoneIDs,
-        renditions: renditions, textBlock: textBlock, workPage: workPage, ink: ink,
+        renditions: renditions, exactRenditions: exactRenditions, textBlock: textBlock, workPage: workPage, ink: ink,
         documentLanguage: documentLanguage,
         inheritedLang: inheritedLang, inheritedSpace: inheritedSpace,
         namespaceBindings: namespaceBindings, ancestorContext: ancestorContext,
         leadingSpacePreserved: leadingSpacePreserved, trailingSpacePreserved: trailingSpacePreserved,
+        joinsPrevious: joinsPrevious, joinsNext: joinsNext,
         structure: structure,
-        ancestors: ancestors, effectiveMarkup: renderSource, documentContext: documentContext, pageIndex: pageIndex,
-        ownZoneIDs: ownZoneIDs
+        ancestors: ancestors, unclosedChoices: unclosedChoices, effectiveMarkup: renderSource,
+        documentContext: documentContext, pageIndex: pageIndex, ownZoneIDs: ownZoneIDs
       ) {
         let read = lines(
-          in: renderSource, ancestors: ancestors, highlights: highlights, marksWords: marksWords, zones: zones,
-          renditions: renditions, textBlock: textBlock, documentLanguage: documentLanguage)
+          in: renderSource, ancestors: ancestors, unclosedChoices: unclosedChoices,
+          joinsPrevious: joinsPrevious, joinsNext: joinsNext,
+          highlights: highlights, marksWords: marksWords, zones: zones,
+          renditions: renditions, exactRenditions: exactRenditions,
+          textBlock: textBlock, documentLanguage: documentLanguage)
         let direction = pageLayoutDirection(
           documentLanguage: documentLanguage, renditions: renditions, lines: read)
         let area = TEIPage.leafTypeArea(of: textBlock, lines: read)
@@ -2542,10 +3267,14 @@ public enum TEIRenderer {
       public let serviceToIndex: [String: Int]
       /// Selective facsimile map: surface `xml:id` and descendant zone `xml:id` -> `<surface>` range.
       public let surfaceByID: [String: Range<String.Index>]
+      /// Byte-exact selective facsimile ID lookup preventing canonical NFC/NFD collisions.
+      let surfaceByIDBytes: [[UInt8]: Range<String.Index>]
       /// Selective facsimile map: surface `<graphic>` IIIF service ID -> `<surface>` range.
       public let surfaceByService: [String: Range<String.Index>]
       /// Surfaces without `<graphic>` uniquely indexed by raw and expanded `n` label.
       let surfaceByLabel: [String: Range<String.Index>]
+      /// Effective namespace bindings active immediately outside each indexed `<surface>`.
+      let surfaceBindingsByLower: [String.Index: [TEIMarkup.NamespaceBinding]]
       let rootOpen: String
       let rootClose: String
       let textOpen: String
@@ -2574,11 +3303,14 @@ public enum TEIRenderer {
       var foundFacsimile = false
 
       var surfaceByID: [String: Range<String.Index>] = [:]
+      var surfaceByIDBytes: [[UInt8]: Range<String.Index>] = [:]
       var surfaceByService: [String: Range<String.Index>] = [:]
       var surfaceByLabel: [String: Range<String.Index>] = [:]
+      var surfaceBindingsByLower: [String.Index: [TEIMarkup.NamespaceBinding]] = [:]
       var ambiguousSurfaceLabels: Set<String> = []
       var surfaceDepth = 0
       var surfaceStart: String.Index?
+      var surfaceOuterBindings: [TEIMarkup.NamespaceBinding] = []
       var surfaceID = ""
       var surfaceLabel = ""
       var surfaceGraphic = ""
@@ -2612,11 +3344,16 @@ public enum TEIRenderer {
       var prevTagEnd: String.Index?
 
       func recordSurface(_ fullRange: Range<String.Index>) {
-        if !surfaceID.isEmpty, surfaceByID[surfaceID] == nil {
-          surfaceByID[surfaceID] = fullRange
+        surfaceBindingsByLower[fullRange.lowerBound] = surfaceOuterBindings
+        if !surfaceID.isEmpty {
+          if surfaceByID[surfaceID] == nil { surfaceByID[surfaceID] = fullRange }
+          let key = Array(surfaceID.utf8)
+          if surfaceByIDBytes[key] == nil { surfaceByIDBytes[key] = fullRange }
         }
-        for zid in surfaceZoneIDs where surfaceByID[zid] == nil {
-          surfaceByID[zid] = fullRange
+        for zid in surfaceZoneIDs {
+          if surfaceByID[zid] == nil { surfaceByID[zid] = fullRange }
+          let key = Array(zid.utf8)
+          if surfaceByIDBytes[key] == nil { surfaceByIDBytes[key] = fullRange }
         }
         if !surfaceGraphic.isEmpty {
           let sid = serviceID(ofFacsimile: surfaceGraphic)
@@ -2640,7 +3377,7 @@ public enum TEIRenderer {
       func updateBalanceStack(token: Substring, rawName: String, isClosing: Bool, isSelfClosing: Bool) {
         guard !isSelfClosing, !token.hasPrefix("<!"), !token.hasPrefix("<?") else { return }
         if isClosing {
-          if let idx = balanceStack.lastIndex(where: { $0.name == rawName }) {
+          if let idx = balanceStack.lastIndex(where: { XMLFormatter.bytesEqual($0.name, rawName) }) {
             balanceStack.removeSubrange(idx...)
           }
         } else {
@@ -2650,8 +3387,9 @@ public enum TEIRenderer {
 
       func emptyIndex() -> PageRangeIndex {
         PageRangeIndex(
-          header: "", ranges: [], serviceToIndex: [:], surfaceByID: [:], surfaceByService: [:],
-          surfaceByLabel: [:], rootOpen: rootOpen, rootClose: rootClose, textOpen: textOpen,
+          header: "", ranges: [], serviceToIndex: [:], surfaceByID: [:], surfaceByIDBytes: [:],
+          surfaceByService: [:], surfaceByLabel: [:], surfaceBindingsByLower: [:],
+          rootOpen: rootOpen, rootClose: rootClose, textOpen: textOpen,
           textClose: textClose, facsimileOpen: facsimileOpen, facsimileClose: facsimileClose, hasText: false)
       }
 
@@ -2696,6 +3434,7 @@ public enum TEIRenderer {
               if surfaceDepth == 0, let start = surfaceStart {
                 recordSurface(start..<range.upperBound)
                 surfaceStart = nil
+                surfaceOuterBindings = []
                 surfaceID = ""
                 surfaceLabel = ""
                 surfaceGraphic = ""
@@ -2724,7 +3463,7 @@ public enum TEIRenderer {
           }
           if foundText && !textClosed && !breaks.isEmpty {
             if isTEI && documentContainers.contains(info.name) {
-              if let matchIdx = ns.frames.lastIndex(where: { $0.rawName == info.rawName }),
+              if let matchIdx = ns.frames.lastIndex(where: { XMLFormatter.bytesEqual($0.rawName, info.rawName) }),
                 matchIdx < lastBreakFrameCount
               {
                 if trailingStart == nil {
@@ -2751,14 +3490,15 @@ public enum TEIRenderer {
           return emptyIndex()
         }
 
+        let hasXML = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+        let exactOwn = hasXML ? TEIMarkup.NamespaceStack.exactNamespaceBindings(in: token) : []
         let needsAttrs =
-          TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+          hasXML
           || info.name == "surface"
           || (surfaceDepth > 0 && (info.name == "graphic" || info.name == "zone"))
           || (foundText && !textClosed && info.name == "pb")
         let parsedAttrs = needsAttrs ? TEIMarkup.attributes(in: token) : nil
-        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindingList: exactOwn)
 
         if isTEI {
           if !foundRoot && info.name == "TEI" {
@@ -2788,17 +3528,20 @@ public enum TEIRenderer {
           } else if info.name == "surface" {
             if info.isSelfClosing {
               if surfaceDepth == 0 {
+                surfaceOuterBindings = ns.exactActiveBindings
                 surfaceID = parsedAttrs?["xml:id"] ?? ""
                 surfaceLabel = parsedAttrs?["n"] ?? ""
                 surfaceGraphic = ""
                 surfaceZoneIDs.removeAll(keepingCapacity: true)
                 recordSurface(range)
+                surfaceOuterBindings = []
                 surfaceID = ""
                 surfaceLabel = ""
               }
             } else {
               if surfaceDepth == 0 {
                 surfaceStart = range.lowerBound
+                surfaceOuterBindings = ns.exactActiveBindings
                 surfaceID = parsedAttrs?["xml:id"] ?? ""
                 surfaceLabel = parsedAttrs?["n"] ?? ""
                 surfaceGraphic = ""
@@ -2898,7 +3641,9 @@ public enum TEIRenderer {
       guard foundText, !breaks.isEmpty else {
         return PageRangeIndex(
           header: header, ranges: [], serviceToIndex: [:], surfaceByID: surfaceByID,
+          surfaceByIDBytes: surfaceByIDBytes,
           surfaceByService: surfaceByService, surfaceByLabel: surfaceByLabel,
+          surfaceBindingsByLower: surfaceBindingsByLower,
           rootOpen: rootOpen, rootClose: rootClose, textOpen: textOpen, textClose: textClose,
           facsimileOpen: facsimileOpen, facsimileClose: facsimileClose, hasText: foundText && textContentEnd != nil)
       }
@@ -2952,8 +3697,10 @@ public enum TEIRenderer {
         ranges: ranges,
         serviceToIndex: serviceToIndex,
         surfaceByID: surfaceByID,
+        surfaceByIDBytes: surfaceByIDBytes,
         surfaceByService: surfaceByService,
         surfaceByLabel: surfaceByLabel,
+        surfaceBindingsByLower: surfaceBindingsByLower,
         rootOpen: rootOpen,
         rootClose: rootClose,
         textOpen: textOpen,
@@ -2966,7 +3713,9 @@ public enum TEIRenderer {
     /// Assembles a `<facsimile>...</facsimile>` containing ONLY the distinct
     /// `<surface>` elements referenced by `pages` (by IIIF service ID, local `#id`
     /// pointers on the `<pb>` marker itself, unique unillustrated surface label,
-    /// or `facs="#..."` zone/surface pointers in page content), in document order.
+    /// or `facs="#..."` zone/surface pointers in page content), in document order,
+    /// materializing any namespace bindings inherited from intermediate wrappers
+    /// (such as `<surfaceGrp xmlns:t="...">`) that differ from destination scope.
     static func selectiveFacsimile(for pages: [PageRange], in xml: String, index: PageRangeIndex) -> String {
       guard !index.surfaceByService.isEmpty || !index.surfaceByID.isEmpty || !index.surfaceByLabel.isEmpty else {
         return ""
@@ -2978,9 +3727,9 @@ public enum TEIRenderer {
           selectedByLower[bySvc.lowerBound] = bySvc
           matchedDirect = true
         }
-        if !index.surfaceByID.isEmpty {
+        if !index.surfaceByIDBytes.isEmpty {
           for ref in TEIFacsimile.references(in: xml[page.tag], ancestors: page.ancestors) {
-            if let byID = index.surfaceByID[ref] {
+            if let byID = index.surfaceByIDBytes[Array(ref.utf8)] {
               selectedByLower[byID.lowerBound] = byID
               matchedDirect = true
             }
@@ -2993,22 +3742,99 @@ public enum TEIRenderer {
             selectedByLower[byRaw.lowerBound] = byRaw
           }
         }
-        if !index.surfaceByID.isEmpty {
+        if !index.surfaceByIDBytes.isEmpty {
           for ref in TEIFacsimile.references(in: xml[page.rawRange], ancestors: page.ancestors) {
-            if let byID = index.surfaceByID[ref] {
+            if let byID = index.surfaceByIDBytes[Array(ref.utf8)] {
               selectedByLower[byID.lowerBound] = byID
             }
           }
         }
       }
       guard !selectedByLower.isEmpty else { return "" }
+      // Compute the effective namespace bindings active inside the emitted
+      // `<rootOpen><facsimileOpen>` destination container.
+      var destNS = TEIMarkup.NamespaceStack()
+      if let rootInfo = TEIMarkup.tagInfo(of: index.rootOpen[...]) {
+        destNS.push(
+          rawName: rootInfo.rawName, localName: rootInfo.name, prefix: rootInfo.prefix,
+          token: index.rootOpen[...])
+      }
+      if let facInfo = TEIMarkup.tagInfo(of: index.facsimileOpen[...]) {
+        destNS.push(
+          rawName: facInfo.rawName, localName: facInfo.name, prefix: facInfo.prefix,
+          token: index.facsimileOpen[...])
+      }
+      var destByBytes: [[UInt8]: TEIMarkup.NamespaceBinding] = [:]
+      for binding in destNS.exactActiveBindings {
+        destByBytes[Array(binding.prefix.utf8)] = binding
+      }
+
       let ordered = selectedByLower.values.sorted { $0.lowerBound < $1.lowerBound }
       var capacity = index.facsimileOpen.utf8.count + index.facsimileClose.utf8.count
       for r in ordered { capacity += xml.utf8.distance(from: r.lowerBound, to: r.upperBound) }
       var out = ""
       out.reserveCapacity(capacity)
       out += index.facsimileOpen
-      for r in ordered { out += xml[r] }
+      for r in ordered {
+        let inherited = index.surfaceBindingsByLower[r.lowerBound] ?? []
+        guard let openClose = TEIMarkup.tagCloseIndex(in: xml, from: r.lowerBound),
+          openClose < r.upperBound
+        else {
+          out += xml[r]
+          continue
+        }
+        let openEnd = xml.utf8.index(after: openClose)
+        let openTag = xml[r.lowerBound..<openEnd]
+        let ownBindings = TEIMarkup.NamespaceStack.exactNamespaceBindings(in: openTag)
+        var ownKeys: Set<[UInt8]> = []
+        ownKeys.reserveCapacity(ownBindings.count)
+        for b in ownBindings { ownKeys.insert(Array(b.prefix.utf8)) }
+
+        var toInject: [TEIMarkup.NamespaceBinding] = []
+        var sawDefaultInInherited = false
+        for binding in inherited {
+          if binding.prefix.isEmpty { sawDefaultInInherited = true }
+          if XMLFormatter.bytesEqual(binding.prefix, "xml") { continue }
+          let key = Array(binding.prefix.utf8)
+          if ownKeys.contains(key) { continue }
+          if let dest = destByBytes[key] {
+            if !XMLFormatter.bytesEqual(dest.uri, binding.uri) {
+              toInject.append(binding)
+            }
+          } else if !binding.prefix.isEmpty || !binding.uri.isEmpty {
+            toInject.append(binding)
+          }
+        }
+        if !sawDefaultInInherited && !ownKeys.contains([]),
+          let destDefault = destByBytes[[]], !destDefault.uri.isEmpty
+        {
+          toInject.append(TEIMarkup.NamespaceBinding(prefix: "", uri: ""))
+        }
+        if toInject.isEmpty {
+          out += xml[r]
+          continue
+        }
+        toInject.sort { lhs, rhs in
+          if !XMLFormatter.bytesEqual(lhs.prefix, rhs.prefix) {
+            return lhs.prefix.utf8.lexicographicallyPrecedes(rhs.prefix.utf8)
+          }
+          return lhs.uri.utf8.lexicographicallyPrecedes(rhs.uri.utf8)
+        }
+        var extra = ""
+        for binding in toInject {
+          let escaped = XMLFormatter.escapingAttribute(binding.uri)
+          if binding.prefix.isEmpty {
+            extra += " xmlns=\"\(escaped)\""
+          } else {
+            extra += " xmlns:\(binding.prefix)=\"\(escaped)\""
+          }
+        }
+        let isSelfClosing = openTag.hasSuffix("/>")
+        let insertAt = isSelfClosing ? xml.utf8.index(before: openClose) : openClose
+        out += xml[r.lowerBound..<insertAt]
+        out += extra
+        out += xml[insertAt..<r.upperBound]
+      }
       out += index.facsimileClose
       return out
     }
@@ -3246,17 +4072,7 @@ public enum TEIRenderer {
       openInfo: (name: String, prefix: String?, rawName: String, isClosing: Bool, isSelfClosing: Bool),
       in xml: Substring
     ) -> (marker: Range<String.Index>, nextIndex: Int) {
-      let openRange = tagRanges[index]
-      if !openInfo.isSelfClosing, index + 1 < tagRanges.count {
-        let nextRange = tagRanges[index + 1]
-        if isXMLWhitespaceOnly(xml[openRange.upperBound..<nextRange.lowerBound]),
-          let closeInfo = TEIMarkup.tagInfo(of: xml[nextRange]),
-          closeInfo.isClosing, closeInfo.rawName == openInfo.rawName
-        {
-          return (openRange.lowerBound..<nextRange.upperBound, index + 2)
-        }
-      }
-      return (openRange, index + 1)
+      TEIMarkup.completeEmptyMilestone(tagRanges: tagRanges, at: index, openInfo: openInfo, in: xml)
     }
 
     private static func inheritedLangValue(in ancestors: [TEIMarkup.Ancestor]) -> String? {
@@ -3278,13 +4094,13 @@ public enum TEIRenderer {
       return nil
     }
 
-    private static func canonicalBindings(of bindings: [String: String]) -> [(prefix: String, uri: String)] {
-      bindings.compactMap { prefix, uri -> (prefix: String, uri: String)? in
-        guard prefix != "xml" else { return nil }
-        return (prefix: prefix, uri: uri)
+    private static func canonicalBindings(of bindings: [TEIMarkup.NamespaceBinding]) -> [(prefix: String, uri: String)] {
+      bindings.compactMap { binding -> (prefix: String, uri: String)? in
+        guard !XMLFormatter.bytesEqual(binding.prefix, "xml") else { return nil }
+        return (prefix: binding.prefix, uri: binding.uri)
       }
       .sorted { lhs, rhs in
-        if lhs.prefix != rhs.prefix {
+        if !XMLFormatter.bytesEqual(lhs.prefix, rhs.prefix) {
           return lhs.prefix.utf8.lexicographicallyPrecedes(rhs.prefix.utf8)
         }
         return lhs.uri.utf8.lexicographicallyPrecedes(rhs.uri.utf8)
@@ -3302,6 +4118,10 @@ public enum TEIRenderer {
           if let value = ancestor.attributes[key] {
             entry += "|\(key)=\(value.utf8.count):\(value)"
           }
+        }
+        if let choice = ancestor.choiceResolution {
+          let idxText = choice.selectedChildIndex.map(String.init) ?? "nil"
+          entry += "|choice=\(idxText):\(ancestor.choiceChildOffset):\(choice.alternative.utf8.count):\(choice.alternative)"
         }
         return entry
       }
@@ -3329,9 +4149,12 @@ public enum TEIRenderer {
       let division: String
       let range: Range<String.Index>
       let ancestors: [TEIMarkup.Ancestor]
+      let unclosedChoices: [TEIMarkup.ChoiceResolution]
       let namespaceBindings: [(prefix: String, uri: String)]
       let leadingPreserved: Bool
       let trailingPreserved: Bool
+      let joinsPrevious: Bool
+      let joinsNext: Bool
     }
 
     private static func pageSpans(in xml: String) -> [PageSpan] {
@@ -3345,16 +4168,64 @@ public enum TEIRenderer {
         let label: String
         let facsimileURL: String
         let division: String
-        let ancestors: [TEIMarkup.Ancestor]
+        var ancestors: [TEIMarkup.Ancestor]
+        var unclosedChoiceEntries: [(frameIndex: Int, resolution: TEIMarkup.ChoiceResolution)] = []
         let namespaceBindings: [(prefix: String, uri: String)]
         let leadingPreserved: Bool
         var trailingPreserved = false
+        let joinsPrevious: Bool
+        var joinsNext = false
+      }
+      struct OpenChoice {
+        let openStart: String.Index
+        let frameIndex: Int
+        let outerBindings: [TEIMarkup.NamespaceBinding]
+        let openedOnBreakIndex: Int?
+        var branchCount: Int = 0
+        var insideDirectBranch: Bool = false
+        var crossesPage: Bool = false
+        var continuationEntries: [(breakIndex: Int, ancestorIndex: Int, childOffset: Int)] = []
       }
       var breaks: [RawBreak] = []
+      var openChoices: [OpenChoice] = []
       var lastBreakFrameCount = 0
       var trailingStart: String.Index?
       var trailingPreservedState: Bool?
       var prevTagEnd: String.Index?
+
+      func resolveClosedChoice(_ choice: OpenChoice, end: String.Index) {
+        guard choice.crossesPage else { return }
+        let slice = String(xml[choice.openStart..<end])
+        let doc = TEIMarkup.document(slice, exactInitialBindings: choice.outerBindings)
+        let resolution =
+          doc.elements.first.map(TEIMarkup.resolveChoice)
+          ?? TEIMarkup.ChoiceResolution(selectedChildIndex: nil, alternative: "")
+        if let openBreak = choice.openedOnBreakIndex, breaks.indices.contains(openBreak) {
+          breaks[openBreak].unclosedChoiceEntries.append((choice.frameIndex, resolution))
+        }
+        for entry in choice.continuationEntries where breaks.indices.contains(entry.breakIndex) {
+          guard breaks[entry.breakIndex].ancestors.indices.contains(entry.ancestorIndex) else { continue }
+          let existing = breaks[entry.breakIndex].ancestors[entry.ancestorIndex]
+          breaks[entry.breakIndex].ancestors[entry.ancestorIndex] = TEIMarkup.Ancestor(
+            name: existing.name, rawName: existing.rawName, namespaceURI: existing.namespaceURI,
+            isTEI: existing.isTEI, bindings: existing.bindings, exactBindings: existing.exactBindings,
+            language: existing.language, space: existing.space, type: existing.type, place: existing.place,
+            attributes: existing.attributes, choiceResolution: resolution,
+            choiceChildOffset: entry.childOffset)
+        }
+      }
+
+      func unwindChoices(afterPoppingTo newFrameCount: Int, closeEnd: String.Index) {
+        while let top = openChoices.last, top.frameIndex >= newFrameCount {
+          let closed = openChoices.removeLast()
+          resolveClosedChoice(closed, end: closeEnd)
+        }
+        if let topIdx = openChoices.indices.last, openChoices[topIdx].insideDirectBranch,
+          newFrameCount <= openChoices[topIdx].frameIndex + 1
+        {
+          openChoices[topIdx].insideDirectBranch = false
+        }
+      }
 
       let tags = TEIMarkup.tagRanges(in: xml)
       var tagCursor = 0
@@ -3387,6 +4258,7 @@ public enum TEIRenderer {
           if foundText && info.name == "text" && isTEI {
             let preservedBeforeClose = ns.isPreservingSpace
             ns.pop(rawName: info.rawName, localName: info.name)
+            unwindChoices(afterPoppingTo: ns.frames.count, closeEnd: range.lowerBound)
             textDepth -= 1
             if textDepth == 0 {
               textContentEnd = range.lowerBound
@@ -3406,7 +4278,7 @@ public enum TEIRenderer {
           }
           if foundText && !breaks.isEmpty {
             if isTEI && documentContainers.contains(info.name) {
-              if let matchIdx = ns.frames.lastIndex(where: { $0.rawName == info.rawName }),
+              if let matchIdx = ns.frames.lastIndex(where: { XMLFormatter.bytesEqual($0.rawName, info.rawName) }),
                 matchIdx < lastBreakFrameCount
               {
                 if trailingStart == nil {
@@ -3421,13 +4293,18 @@ public enum TEIRenderer {
             }
           }
           ns.pop(rawName: info.rawName, localName: info.name)
+          unwindChoices(afterPoppingTo: ns.frames.count, closeEnd: range.upperBound)
           prevTagEnd = range.upperBound
           tagCursor += 1
           continue
         }
-        let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
-        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        if ns.frames.count >= TEIMarkup.maxNestingDepth {
+          return []
+        }
+        let hasXML = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+        let exactOwn = hasXML ? TEIMarkup.NamespaceStack.exactNamespaceBindings(in: token) : []
+        let parsedAttrs = hasXML ? TEIMarkup.attributes(in: token) : nil
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindingList: exactOwn)
         if !foundText {
           if info.name == "text" && isTEI {
             if info.isSelfClosing { return [] }
@@ -3452,8 +4329,19 @@ public enum TEIRenderer {
           let (markerRange, nextIdx) = completePBMarker(
             tagRanges: tags, at: tagCursor, openInfo: info, in: xml[...])
           if !facs.isEmpty {
+            let joins = trimmingXMLWhitespace(attrs["break"] ?? "") == "no"
+            let newBreakIdx = breaks.count
             if !breaks.isEmpty {
               breaks[breaks.count - 1].trailingPreserved = ns.isPreservingSpace
+              breaks[breaks.count - 1].joinsNext = joins
+            }
+            for choiceIdx in openChoices.indices {
+              openChoices[choiceIdx].crossesPage = true
+              let childOffset = openChoices[choiceIdx].insideDirectBranch
+                ? max(0, openChoices[choiceIdx].branchCount - 1)
+                : openChoices[choiceIdx].branchCount
+              openChoices[choiceIdx].continuationEntries.append(
+                (newBreakIdx, openChoices[choiceIdx].frameIndex, childOffset))
             }
             let rawLabel = attrs["n"] ?? ""
             let division = ns.frames.last(where: {
@@ -3467,8 +4355,9 @@ public enum TEIRenderer {
                 facsimileURL: facs,
                 division: division,
                 ancestors: ns.ancestors,
-                namespaceBindings: canonicalBindings(of: ns.activeBindings),
-                leadingPreserved: ns.isPreservingSpace))
+                namespaceBindings: canonicalBindings(of: ns.exactActiveBindings),
+                leadingPreserved: ns.isPreservingSpace,
+                joinsPrevious: joins))
             lastBreakFrameCount = ns.frames.count
             trailingStart = nil
             trailingPreservedState = nil
@@ -3484,10 +4373,29 @@ public enum TEIRenderer {
           trailingStart = nil
           trailingPreservedState = nil
         }
+        if let lastChoiceIdx = openChoices.indices.last,
+          ns.frames.count == openChoices[lastChoiceIdx].frameIndex + 1,
+          isTEI, !TEIMarkup.emptyElements.contains(info.name)
+        {
+          openChoices[lastChoiceIdx].branchCount += 1
+          if !info.isSelfClosing {
+            openChoices[lastChoiceIdx].insideDirectBranch = true
+          }
+        }
+        let isOpenChoice = info.name == "choice" && isTEI && !info.isSelfClosing
+        let choiceOuterBindings = isOpenChoice ? ns.exactActiveBindings : []
+        let choiceFrameIndex = ns.frames.count
         if !info.isSelfClosing && !(isTEI && TEIMarkup.emptyElements.contains(info.name)) {
           ns.push(
             rawName: info.rawName, localName: info.name, prefix: info.prefix, token: token,
             parsedAttributes: parsedAttrs)
+          if isOpenChoice {
+            openChoices.append(
+              OpenChoice(
+                openStart: range.lowerBound, frameIndex: choiceFrameIndex,
+                outerBindings: choiceOuterBindings,
+                openedOnBreakIndex: breaks.isEmpty ? nil : breaks.count - 1))
+          }
         }
         prevTagEnd = range.upperBound
         tagCursor += 1
@@ -3497,6 +4405,9 @@ public enum TEIRenderer {
         breaks[breaks.count - 1].trailingPreserved = trailingPreservedState ?? ns.isPreservingSpace
       }
       let endOfText = trailingStart ?? textContentEnd ?? xml.endIndex
+      for choice in openChoices.reversed() {
+        resolveClosedChoice(choice, end: textContentEnd ?? xml.endIndex)
+      }
       return breaks.indices.map { index in
         let item = breaks[index]
         let start = item.tag.upperBound
@@ -3506,11 +4417,16 @@ public enum TEIRenderer {
         } else {
           range = start..<endOfText
         }
+        let unclosedChoices = item.unclosedChoiceEntries
+          .sorted { $0.frameIndex < $1.frameIndex }
+          .map(\.resolution)
         return PageSpan(
           tag: item.tag, rawLabel: item.rawLabel, label: item.label, facsimileURL: item.facsimileURL,
           division: item.division, range: range, ancestors: item.ancestors,
+          unclosedChoices: unclosedChoices,
           namespaceBindings: item.namespaceBindings, leadingPreserved: item.leadingPreserved,
-          trailingPreserved: item.trailingPreserved)
+          trailingPreserved: item.trailingPreserved, joinsPrevious: item.joinsPrevious,
+          joinsNext: item.joinsNext)
       }
     }
 
@@ -3562,30 +4478,14 @@ public enum TEIRenderer {
         return (nil, trimmed)
       }
       let attrs = TEIMarkup.attributes(in: openSlice)
-      let bindings = TEIMarkup.NamespaceStack.namespaceBindings(in: attrs)
-      guard TEIMarkup.NamespaceStack(ancestors: ancestors).isTEI(prefix: info.prefix, ownBindings: bindings) else {
+      let exactOwn = TEIMarkup.NamespaceStack.exactNamespaceBindings(in: openSlice)
+      guard TEIMarkup.NamespaceStack(ancestors: ancestors).isTEI(prefix: info.prefix, ownBindingList: exactOwn) else {
         return (nil, trimmed)
       }
       guard (attrs["facs"] ?? "").isEmpty else { return (nil, trimmed) }
-      var markerEnd = openEnd
-      if !info.isSelfClosing {
-        let utf8 = trimmed.utf8
-        var afterWS = openEnd
-        while afterWS < utf8.endIndex && isXMLWhitespaceByte(utf8[afterWS]) {
-          utf8.formIndex(after: &afterWS)
-        }
-        if afterWS < utf8.endIndex && utf8[afterWS] == 0x3C,
-          let closeEnd = TEIMarkup.tagCloseIndex(in: trimmed, from: afterWS)
-        {
-          let afterClose = trimmed.utf8.index(after: closeEnd)
-          let closeSlice = trimmed[afterWS..<afterClose]
-          if let closeInfo = TEIMarkup.tagInfo(of: closeSlice),
-            closeInfo.isClosing, closeInfo.rawName == info.rawName
-          {
-            markerEnd = afterClose
-          }
-        }
-      }
+      let markerEnd = info.isSelfClosing
+        ? openEnd
+        : TEIMarkup.emptyMilestoneEnd(after: openEnd, rawName: info.rawName, in: trimmed[...])
       return (String(trimmed[trimmed.startIndex..<markerEnd]), trimmingXMLWhitespace(trimmed[markerEnd...]))
     }
 
@@ -3874,9 +4774,13 @@ public enum TEIRenderer {
           tagCursor += 1
           continue
         }
-        let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token) ? TEIMarkup.attributes(in: token) : nil
-        let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-        let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+        if ns.frames.count >= TEIMarkup.maxNestingDepth {
+          return []
+        }
+        let hasXML = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+        let exactOwn = hasXML ? TEIMarkup.NamespaceStack.exactNamespaceBindings(in: token) : []
+        let parsedAttrs = hasXML ? TEIMarkup.attributes(in: token) : nil
+        let isTEI = ns.isTEI(prefix: info.prefix, ownBindingList: exactOwn)
         if info.name == "pb" && isTEI {
           let attrs = parsedAttrs ?? TEIMarkup.attributes(in: token)
           let facs = attrs["facs"] ?? ""
@@ -3917,33 +4821,55 @@ public enum TEIRenderer {
     }
 
     static func lines(
-      in markup: String, ancestors: [TEIMarkup.Ancestor], highlights: [TEIHighlight] = [],
+      in markup: String, ancestors: [TEIMarkup.Ancestor],
+      unclosedChoices: [TEIMarkup.ChoiceResolution] = [],
+      joinsPrevious: Bool = false, joinsNext: Bool = false,
+      highlights: [TEIHighlight] = [],
       marksWords: Bool = false, zones: [String: TEIZone]? = nil,
-      renditions: [String: String] = [:], textBlock: TEITextBlock? = nil, documentLanguage: String? = nil
+      renditions: [String: String] = [:],
+      exactRenditions: [[UInt8]: (id: String, tokens: String)] = [:],
+      textBlock: TEITextBlock? = nil, documentLanguage: String? = nil
     ) -> [TEILine] {
       let facsimile = zones == nil ? TEIFacsimile.blocks(in: markup) : ""
       let zones = zones ?? TEIFacsimile.zones(in: facsimile)
       let textBlock = textBlock ?? (facsimile.isEmpty ? nil : TEIFacsimile.textBlocks(in: facsimile).first)
-      let root = TEIMarkup.document(TEIProjection.normalized(markup), ancestors: ancestors)
+      let root = TEIMarkup.document(
+        TEIProjection.normalized(markup), ancestors: ancestors, unclosedChoices: unclosedChoices)
       // Check all expansions together before constructing any rendered
       // spaces or lines, including expansions in nested tables and figures.
       guard spacesAreBounded(in: root) else { return [] }
-      let settings = renditions.merging(TEIRendition.declarations(in: root)) { _, local in local }
+      var exactSettings = exactRenditions
+      if exactSettings.isEmpty && !renditions.isEmpty {
+        exactSettings.reserveCapacity(renditions.count)
+        for (id, tokens) in renditions {
+          exactSettings[Array(id.utf8)] = (id, tokens)
+        }
+      }
+      for (key, entry) in TEIRendition.exactDeclarations(in: root) {
+        exactSettings[key] = entry
+      }
+      var settings = renditions
+      for entry in exactSettings.values {
+        settings[entry.id] = entry.tokens
+      }
       let rootLanguage = (documentLanguage ?? Self.language(in: markup) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
       guard !highlights.isEmpty || marksWords else {
         return dropped(
           rendering(
             from: root, zones: zones, inheritedLanguage: rootLanguage, rootLanguage: rootLanguage,
-            renditions: settings, textBlock: textBlock))
+            renditions: settings, exactRenditions: exactSettings, textBlock: textBlock,
+            initialBreakInWord: joinsPrevious))
       }
       let projection = TEIProjection(root)
       let highlightMap = HighlightMap(highlights)
+      let units = projection.analyze(joinsPrevious: joinsPrevious, joinsNext: joinsNext).units
       return dropped(
         rendering(
-          from: root, highlights: highlightMap, words: marksWords ? Words(projection.units, root: root) : nil,
+          from: root, highlights: highlightMap, words: marksWords ? Words(units, root: root) : nil,
           zones: zones, inheritedLanguage: rootLanguage, rootLanguage: rootLanguage,
-          renditions: settings, textBlock: textBlock))
+          renditions: settings, exactRenditions: exactSettings, textBlock: textBlock,
+          initialBreakInWord: joinsPrevious))
     }
 
     /// Maximum element nesting depth accepted by the preflight validator.
@@ -4487,7 +5413,9 @@ public enum TEIRenderer {
       zones: [String: TEIZone] = [:], inheritedPreservation: Bool = false,
       inheritedLanguage: String = "", rootLanguage: String = "",
       renditions: [String: String] = [:],
-      textBlock: TEITextBlock? = nil, nestingDepth: Int = 0
+      exactRenditions: [[UInt8]: (id: String, tokens: String)] = [:],
+      textBlock: TEITextBlock? = nil, initialRend: String = "",
+      initialBreakInWord: Bool = false, nestingDepth: Int = 0
     ) -> [TEILine] {
       guard !owner.exceededNestingLimit, nestingDepth <= maxNestingDepth else { return [] }
       /// The zone an element names by `facs="#…"`.
@@ -4552,6 +5480,10 @@ public enum TEIRenderer {
       // line was set, and whether it fell inside a word.
       var lineBroken = true
       var breakInWord = false
+      // Word-join continuation from an image-level `<pb facs="..." break="no"/>`
+      // opening this page; preserved past non-synthetic running furniture and
+      // any leading line-start `<lb/>` until the first continued line flushes.
+      var pendingPageJoin = initialBreakInWord
       // Whether the next line flushed inside its block starts a deliberate
       // structural unit (e.g. a verse `<l>` or `<stage>` on a measured page)
       // that keeps its line break in Reflow (`TEILine.breaksReflow`).
@@ -4604,9 +5536,30 @@ public enum TEIRenderer {
         let text = runs.map(\.text).joined()
         if !text.isEmpty || hasVisibleContent(runs) {
           if lineBroken { closeAtBreak() }
+          let isSyntheticForme = stack.contains {
+            $0.owner.isSynthetic && $0.owner.isTEI && $0.owner.name == "fw"
+          }
+          let isNonSyntheticForme: Bool
+          if case .forme = currentKind, !isSyntheticForme {
+            isNonSyntheticForme = true
+          } else {
+            isNonSyntheticForme = false
+          }
+          let effectiveJoinsPrevious: Bool
+          if breakInWord {
+            effectiveJoinsPrevious = true
+          } else if pendingPageJoin && !isNonSyntheticForme {
+            effectiveJoinsPrevious = true
+            pendingPageJoin = false
+          } else {
+            effectiveJoinsPrevious = false
+          }
+          if !isNonSyntheticForme {
+            pendingPageJoin = false
+          }
           var line = TEILine(
             kind: currentKind, text: text, rend: currentRend, runs: runs, opensBlock: blockPending,
-            opensParagraph: paragraphPending, sharesLine: !lineBroken, joinsPrevious: breakInWord)
+            opensParagraph: paragraphPending, sharesLine: !lineBroken, joinsPrevious: effectiveJoinsPrevious)
           line.boxFrames = boxStack
           line.columnPath = columnStack
           if blockPending {
@@ -4615,7 +5568,7 @@ public enum TEIRenderer {
           }
           line.part = blockPart
           line.zone = breakZone
-          line.breaksReflow = breakReflow && !blockPending && lineBroken && !breakInWord
+          line.breaksReflow = breakReflow && !blockPending && lineBroken && !effectiveJoinsPrevious
           breakZone = nil
           lines.append(line)
           blockPending = false
@@ -4710,6 +5663,7 @@ public enum TEIRenderer {
         blockPending = true
         lineBroken = true
         breakInWord = false
+        pendingPageJoin = false
         breakReflow = false
         reflowBreakOnNextLB = false
       }
@@ -4727,7 +5681,13 @@ public enum TEIRenderer {
           return ""
         }
         let referenced = element.attribute("rendition").split(whereSeparator: \.isWhitespace)
-          .compactMap { renditions[String($0.dropFirst())] }.joined(separator: " ")
+          .compactMap { pointer -> String? in
+            let id = String(pointer.dropFirst())
+            if !exactRenditions.isEmpty {
+              return exactRenditions[Array(id.utf8)]?.tokens
+            }
+            return renditions[id]
+          }.joined(separator: " ")
         let raw = element.attribute("rend").split(whereSeparator: \.isWhitespace)
           .filter { !$0.lowercased().hasPrefix("css:") }.joined(separator: " ")
         return [raw, referenced, TEIRendition.tokens(element.attribute("style"))]
@@ -4850,7 +5810,78 @@ public enum TEIRenderer {
         return false
       }
 
-      descend(owner)
+      func buildTable(
+        from element: TEIMarkup.Element, inheritedRend: String, inheritedPreserved: Bool,
+        inheritedLanguage: String, opened: Int, isSynthetic: Bool
+      ) {
+        flush()
+        let tableOwnRend = setting(of: element)
+        let tableSetting = isSynthetic
+          ? TEIRendition.laterLine(TEIRendition.cascade(inheritedRend, tableOwnRend, .block(first: false)))
+          : TEIRendition.cascade(
+            inheritedRend, tableOwnRend, .block(first: lines.count == opened && runs.isEmpty))
+        let tableInnerSetting = TEIRendition.inside(box: tableSetting)
+        let tablePreserves = preserves(element, inheriting: inheritedPreserved)
+        let tableLanguage = effectiveLanguage(of: element, inheriting: inheritedLanguage)
+        let children = element.elements.filter(\.isTEI)
+        var consumedJoin = false
+        func takeJoinIfNeeded(for child: TEIMarkup.Element) -> Bool {
+          guard pendingPageJoin, !consumedJoin, child.isSynthetic else { return false }
+          consumedJoin = true
+          pendingPageJoin = false
+          return true
+        }
+        let caption: [TEILine] = children.filter { $0.name == "head" }.flatMap { head in
+          let headOwn = setting(of: head)
+          let headCascaded = TEIRendition.cascade(tableInnerSetting, headOwn, .block(first: !head.isSynthetic))
+          let headRend = head.isSynthetic ? TEIRendition.laterLine(headCascaded) : headCascaded
+          let headLines = rendering(
+            from: head, highlights: highlights, words: words, zones: zones,
+            inheritedPreservation: preserves(head, inheriting: tablePreserves),
+            inheritedLanguage: effectiveLanguage(of: head, inheriting: tableLanguage),
+            rootLanguage: rootLanguage, renditions: renditions, exactRenditions: exactRenditions,
+            textBlock: textBlock, initialRend: headRend,
+            initialBreakInWord: takeJoinIfNeeded(for: head), nestingDepth: nestingDepth + 1)
+          return head.isSynthetic && headLines.isEmpty ? [] : headLines
+        }
+        var rows: [TEITable.Row] = []
+        for row in children where row.name == "row" {
+          let rowOwn = setting(of: row)
+          let rowCascaded = TEIRendition.cascade(tableInnerSetting, rowOwn, .block(first: !row.isSynthetic))
+          let rowRend = row.isSynthetic ? TEIRendition.laterLine(rowCascaded) : rowCascaded
+          let rowPreserves = preserves(row, inheriting: tablePreserves)
+          let rowLanguage = effectiveLanguage(of: row, inheriting: tableLanguage)
+          var cells: [TEITable.Cell] = []
+          for cell in row.elements where cell.isTEI && cell.name == "cell" {
+            let cellOwn = setting(of: cell)
+            let cellCascaded = TEIRendition.cascade(rowRend, cellOwn, .block(first: !cell.isSynthetic))
+            let cellRend = cell.isSynthetic ? TEIRendition.laterLine(cellCascaded) : cellCascaded
+            let cellLines = rendering(
+              from: cell, highlights: highlights, words: words, zones: zones,
+              inheritedPreservation: preserves(cell, inheriting: rowPreserves),
+              inheritedLanguage: effectiveLanguage(of: cell, inheriting: rowLanguage),
+              rootLanguage: rootLanguage, renditions: renditions, exactRenditions: exactRenditions,
+              textBlock: textBlock, initialRend: cellRend,
+              initialBreakInWord: takeJoinIfNeeded(for: cell), nestingDepth: nestingDepth + 1)
+            if cell.isSynthetic && cellLines.isEmpty { continue }
+            cells.append(
+              TEITable.Cell(
+                lines: cellLines,
+                isLabel: row.attribute("role") == "label" || cell.attribute("role") == "label",
+                rows: max(1, Int(cell.attribute("rows")) ?? 1),
+                columns: max(1, Int(cell.attribute("cols")) ?? 1)))
+          }
+          if row.isSynthetic && cells.isEmpty { continue }
+          rows.append(TEITable.Row(cells: cells))
+        }
+        if isSynthetic && caption.isEmpty && rows.isEmpty { return }
+        let table = TEITable(caption: caption, rows: rows, type: element.attribute("type"))
+        let text = (caption + rows.flatMap { $0.cells.flatMap(\.lines) }).map(\.text).joined(
+          separator: " ")
+        append(.init(kind: .table(table), text: text, rend: tableSetting))
+      }
+
+      descend(owner, rend: initialRend)
       while let frame = stack.last {
         let owner = frame.owner
         let index = frame.next
@@ -4926,6 +5957,24 @@ public enum TEIRenderer {
             let closesBlock = element.closedInFragment && syntheticLineBlocks.contains(element.name)
             let ownRend = setting(of: element)
             switch element.name {
+            case "choice":
+              let choice = element.resolvedChoice()
+              if choice.hasSelectedBranch {
+                if let surface = choice.selected {
+                  let alt = choice.alternative.isEmpty ? alternative : choice.alternative
+                  descend(
+                    surface, kind: kind, rend: rend, inlineRend: inlineRend,
+                    alternative: alt, zone: initialZone, gloss: gloss, opened: opened, through: element)
+                }
+              } else {
+                descend(
+                  element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
+                  zone: initialZone, gloss: gloss, opened: opened)
+              }
+            case "table":
+              buildTable(
+                from: element, inheritedRend: rend, inheritedPreserved: frame.preserved,
+                inheritedLanguage: frame.language, opened: opened, isSynthetic: true)
             case "hi":
               let initial = ownRend.split(whereSeparator: \.isWhitespace).contains("initial")
               descend(
@@ -5169,23 +6218,14 @@ public enum TEIRenderer {
             // The surface reading (orig, sic, abbr, or first competing unclear)
             // is the reading; the regularized, corrected, expanded, or competing
             // alternative readings ride beside it.
-            let children = element.elements.filter(\.isTEI)
-            let surface = element.choiceReading
-            let counterpart = ["orig": "reg", "sic": "corr", "abbr": "expan"]
-            let beside = surface.flatMap { reading in
-              children.first { $0.name == counterpart[reading.name] }
-            }
-            let unclearAlternatives: String? = {
-              guard beside == nil, let surface, surface.name == "unclear" else { return nil }
-              let others = children.dropFirst().filter { $0.name == "unclear" }.map(\.textContent)
-                .filter { !$0.isEmpty }
-              return others.isEmpty ? nil : others.joined(separator: " / ")
-            }()
-            if let surface {
-              descend(
-                surface, kind: kind, rend: rend, inlineRend: inlineRend,
-                alternative: beside.map { $0.textContent } ?? unclearAlternatives ?? alternative,
-                zone: initialZone, gloss: glossing(surface), through: element)
+            let choice = element.resolvedChoice()
+            if choice.hasSelectedBranch {
+              if let surface = choice.selected {
+                let alt = choice.alternative.isEmpty ? alternative : choice.alternative
+                descend(
+                  surface, kind: kind, rend: rend, inlineRend: inlineRend,
+                  alternative: alt, zone: initialZone, gloss: glossing(surface), through: element)
+              }
             } else {
               descend(
                 element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
@@ -5267,6 +6307,7 @@ public enum TEIRenderer {
             }
           case "cb":
             flush()
+            let priorColumnPart = columnPart
             // A block the column break falls inside runs on into the
             // next column, as a paragraph runs on across a page break:
             // its lines before the break its initial part, after it its
@@ -5312,7 +6353,7 @@ public enum TEIRenderer {
               if ownerIndex < stack.count {
                 stack[ownerIndex].ownsColumnScope = true
                 stack[ownerIndex].savedColumnStack = columnStack
-                stack[ownerIndex].savedColumnPart = columnPart
+                stack[ownerIndex].savedColumnPart = priorColumnPart
               }
               nextColumnGroupID += 1
               let containerRend = ownerIndex < stack.count ? stack[ownerIndex].rend : rend
@@ -5361,6 +6402,7 @@ public enum TEIRenderer {
             reflowBreakOnNextLB = false
             let label = expandedLeafLabel(element.attribute("n"))
             if !label.isEmpty { append(.init(kind: .mark, text: label, element: words?.index(of: element))) }
+            pendingPageJoin = false
             breakInWord = element.attribute("break") == "no"
           case "gap":
             if holdsText() || hasVisibleTextOnCurrentLine(in: owner, after: frame.next) {
@@ -5548,38 +6590,9 @@ public enum TEIRenderer {
               if element.name != "fw" { lineBroken = true }
             }
           case "table":
-            flush()
-            let tablePreserves = preserves(element, inheriting: frame.preserved)
-            let tableLanguage = effectiveLanguage(of: element, inheriting: frame.language)
-            let children = element.elements.filter(\.isTEI)
-            let caption = children.filter { $0.name == "head" }.flatMap {
-              rendering(
-                from: $0, highlights: highlights, words: words, zones: zones,
-                inheritedPreservation: tablePreserves, inheritedLanguage: tableLanguage,
-                rootLanguage: rootLanguage, renditions: renditions,
-                nestingDepth: nestingDepth + 1)
-            }
-            let rows = children.filter { $0.name == "row" }.map { row in
-              let rowLanguage = effectiveLanguage(of: row, inheriting: tableLanguage)
-              return TEITable.Row(
-                cells: row.elements.filter { $0.isTEI && $0.name == "cell" }.map { cell in
-                  TEITable.Cell(
-                    lines: rendering(
-                      from: cell, highlights: highlights, words: words, zones: zones,
-                      inheritedPreservation: preserves(row, inheriting: tablePreserves),
-                      inheritedLanguage: rowLanguage, rootLanguage: rootLanguage, renditions: renditions,
-                      nestingDepth: nestingDepth + 1),
-                    isLabel: row.attribute("role") == "label"
-                      || cell.attribute("role") == "label",
-                    rows: max(1, Int(cell.attribute("rows")) ?? 1),
-                    columns: max(1, Int(cell.attribute("cols")) ?? 1)
-                  )
-                })
-            }
-            let table = TEITable(caption: caption, rows: rows, type: element.attribute("type"))
-            let text = (caption + rows.flatMap { $0.cells.flatMap(\.lines) }).map(\.text).joined(
-              separator: " ")
-            append(.init(kind: .table(table), text: text, rend: blockRend()))
+            buildTable(
+              from: element, inheritedRend: rend, inheritedPreserved: frame.preserved,
+              inheritedLanguage: frame.language, opened: opened, isSynthetic: false)
           case "figure":
             flush()
             let figureLanguage = effectiveLanguage(of: element, inheriting: frame.language)
@@ -5590,7 +6603,8 @@ public enum TEIRenderer {
               rendering(
                 from: $0, inheritedPreservation: preserves(element, inheriting: frame.preserved),
                 inheritedLanguage: figureLanguage, rootLanguage: rootLanguage,
-                renditions: renditions, nestingDepth: nestingDepth + 1)
+                renditions: renditions, exactRenditions: exactRenditions,
+                nestingDepth: nestingDepth + 1)
             }.map(\.text)
               .joined(separator: " ")
             let drawing = element.elements.first {
@@ -5733,27 +6747,101 @@ public enum TEIRenderer {
       return (first.lowercased(), script)
     }
 
-    private static func writingModeInRenditions(_ renditions: [String: String]) -> PageWritingMode? {
-      for key in renditions.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
-        guard let value = renditions[key], !value.isEmpty else { continue }
-        let lower = value.lowercased()
-        guard lower.contains("writing-mode") else { continue }
-        for token in lower.split(whereSeparator: \.isWhitespace) where token.hasPrefix("css:writing-mode=") {
-          let mode = token.dropFirst("css:writing-mode=".count)
-          if mode == "vertical-rl" { return .verticalRL }
-          if mode == "vertical-lr" { return .verticalLR }
+    /// Returns the last valid `writing-mode` declared in `value` (supporting
+    /// tokenized `css:writing-mode=...` and raw CSS `writing-mode:...;`),
+    /// including explicit `horizontal-tb`.
+    static func writingMode(in value: String) -> PageWritingMode? {
+      guard !value.isEmpty else { return nil }
+      let lower = value.lowercased()
+      guard lower.contains("writing-mode") else { return nil }
+      var resolved: PageWritingMode?
+      for segment in lower.split(separator: ";") {
+        var matchedToken = false
+        for token in segment.split(whereSeparator: \.isWhitespace) where token.hasPrefix("css:writing-mode=") {
+          matchedToken = true
+          switch token.dropFirst("css:writing-mode=".count) {
+          case "vertical-rl": resolved = .verticalRL
+          case "vertical-lr": resolved = .verticalLR
+          case "horizontal-tb": resolved = .horizontalTB
+          default: break
+          }
         }
-        for declaration in lower.split(separator: ";") {
-          let pair = declaration.split(separator: ":", maxSplits: 1)
-          guard pair.count == 2,
+        if !matchedToken {
+          let pair = segment.split(separator: ":", maxSplits: 1)
+          if pair.count == 2,
             pair[0].trimmingCharacters(in: .whitespacesAndNewlines) == "writing-mode"
-          else { continue }
-          let mode = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
-          if mode == "vertical-rl" { return .verticalRL }
-          if mode == "vertical-lr" { return .verticalLR }
+          {
+            switch pair[1].trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "vertical-rl": resolved = .verticalRL
+            case "vertical-lr": resolved = .verticalLR
+            case "horizontal-tb": resolved = .horizontalTB
+            default: break
+            }
+          }
         }
       }
-      return nil
+      return resolved
+    }
+
+    /// Returns the last valid `direction` declared in `value` (`true` for
+    /// `rtl`, `false` for `ltr`, `nil` if absent).
+    static func direction(in value: String) -> Bool? {
+      guard !value.isEmpty else { return nil }
+      let lower = value.lowercased()
+      guard lower.contains("direction") else { return nil }
+      var resolved: Bool?
+      for segment in lower.split(separator: ";") {
+        var matchedToken = false
+        for token in segment.split(whereSeparator: \.isWhitespace) where token.hasPrefix("css:direction=") {
+          matchedToken = true
+          switch token.dropFirst("css:direction=".count) {
+          case "rtl": resolved = true
+          case "ltr": resolved = false
+          default: break
+          }
+        }
+        if !matchedToken {
+          let pair = segment.split(separator: ":", maxSplits: 1)
+          if pair.count == 2,
+            pair[0].trimmingCharacters(in: .whitespacesAndNewlines) == "direction"
+          {
+            switch pair[1].trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "rtl": resolved = true
+            case "ltr": resolved = false
+            default: break
+            }
+          }
+        }
+      }
+      return resolved
+    }
+
+    private static func writingModeInRenditions(_ renditions: [String: String]) -> PageWritingMode? {
+      if let textBlock = renditions[TEIRendition.typeAreaID],
+        let explicit = writingMode(in: textBlock)
+      {
+        return explicit
+      }
+      var resolved: PageWritingMode?
+      for key in renditions.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+        guard let value = renditions[key], let mode = writingMode(in: value) else { continue }
+        resolved = mode
+      }
+      return resolved
+    }
+
+    private static func directionInRenditions(_ renditions: [String: String]) -> Bool? {
+      if let textBlock = renditions[TEIRendition.typeAreaID],
+        let explicit = direction(in: textBlock)
+      {
+        return explicit
+      }
+      var resolved: Bool?
+      for key in renditions.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+        guard let value = renditions[key], let isRTL = direction(in: value) else { continue }
+        resolved = isRTL
+      }
+      return resolved
     }
 
     /// Resolves a page's `(writingMode, isRTL)` from its explicit renditions,
@@ -5765,8 +6853,17 @@ public enum TEIRenderer {
       documentLanguage: String, renditions: [String: String], lines: [TEILine] = []
     ) -> (writingMode: PageWritingMode, isRTL: Bool) {
       let parts = bcp47Parts(of: documentLanguage)
+      var lineWritingMode: PageWritingMode?
+      var lineDirection: Bool?
+      for line in lines {
+        if case .note(let place) = line.kind, place.hasPrefix("margin") { continue }
+        if let wm = writingMode(in: line.rend) { lineWritingMode = wm }
+        if let dir = direction(in: line.rend) { lineDirection = dir }
+      }
       let writingMode: PageWritingMode
-      if let explicit = writingModeInRenditions(renditions) {
+      if let explicitLine = lineWritingMode {
+        writingMode = explicitLine
+      } else if let explicit = writingModeInRenditions(renditions) {
         writingMode = explicit
       } else if let script = parts.script, verticalLRScripts.contains(script) {
         writingMode = .verticalLR
@@ -5779,7 +6876,11 @@ public enum TEIRenderer {
         return (writingMode, false)
       }
       let isRTL: Bool
-      if let script = parts.script {
+      if let explicitLineDir = lineDirection {
+        isRTL = explicitLineDir
+      } else if let explicitRendDir = directionInRenditions(renditions) {
+        isRTL = explicitRendDir
+      } else if let script = parts.script {
         isRTL = rightToLeftScripts.contains(script) || isFirstStrongRTL(lines)
       } else if rightToLeftPrimaryLanguages.contains(parts.primary) {
         isRTL = true
@@ -5791,16 +6892,38 @@ public enum TEIRenderer {
 
     /// Whether a block's setting narrows its inline measure below the page's
     /// main text block (so the text block's far edge is not this block's).
-    private static func hasNarrowedMeasure(_ setting: String, isVertical: Bool = false) -> Bool {
+    private static func hasNarrowedMeasure(
+      _ setting: String, isVertical: Bool = false, isRTL: Bool = false
+    ) -> Bool {
       let s = TEIRendition.Setting(setting)
       if s.value("inline-size") != nil || s.value(isVertical ? "height" : "width") != nil { return true }
-      let endProperties = isVertical
-        ? ["margin-inline-end", "margin-bottom", "padding-inline-end", "padding-bottom"]
-        : ["margin-inline-end", "margin-right", "padding-inline-end", "padding-right"]
-      for property in endProperties {
-        if let length = s.length(property), length.value > 0.5 { return true }
+      var endMargin: Double?
+      var endPadding: Double?
+      for entry in s.entries where entry.key.hasPrefix("css:") {
+        let property = String(entry.key.dropFirst(4))
+        let rawValue = String(entry.token.dropFirst(5 + property.count))
+        guard let length = TEIRendition.Length(rawValue) else { continue }
+        if isVertical {
+          if property == "margin-inline-end" || property == "margin-bottom" {
+            endMargin = length.value
+          } else if property == "padding-inline-end" || property == "padding-bottom" {
+            endPadding = length.value
+          }
+        } else if isRTL {
+          if property == "margin-inline-end" || property == "margin-left" {
+            endMargin = length.value
+          } else if property == "padding-inline-end" || property == "padding-left" {
+            endPadding = length.value
+          }
+        } else {
+          if property == "margin-inline-end" || property == "margin-right" {
+            endMargin = length.value
+          } else if property == "padding-inline-end" || property == "padding-right" {
+            endPadding = length.value
+          }
+        }
       }
-      return false
+      return (endMargin ?? 0) > 0.5 || (endPadding ?? 0) > 0.5
     }
 
     /// Returns `true` when the first strong directional letter or explicit
@@ -5862,22 +6985,39 @@ public enum TEIRenderer {
       writingMode: PageWritingMode = .horizontalTB, isRTL: Bool = false
     ) {
       guard lines.count - entry >= 2 else { return }
-      let tokens = setting.split(whereSeparator: \.isWhitespace)
-      if tokens.contains("align(justify)") { return }
-      let centered = tokens.contains("align(center)")
-      let explicitRight = tokens.contains("align(right)")
-      let explicitLeft = tokens.contains("align(left)")
-      let isVertical = writingMode.isVertical
-      let narrowed = hasNarrowedMeasure(setting, isVertical: isVertical)
+      enum BlockAlignment { case start, end, left, right, center, justify }
+      var alignment: BlockAlignment?
+      for token in setting.split(whereSeparator: \.isWhitespace) {
+        switch token {
+        case "align(justify)", "css:text-align=justify": alignment = .justify
+        case "align(center)", "css:text-align=center": alignment = .center
+        case "align(right)", "css:text-align=right": alignment = .right
+        case "align(left)", "css:text-align=left": alignment = .left
+        case "css:text-align=start": alignment = .start
+        case "css:text-align=end": alignment = .end
+        default: break
+        }
+      }
+      if alignment == .justify { return }
+      let effectiveWritingMode = Self.writingMode(in: setting) ?? writingMode
+      let isVertical = effectiveWritingMode.isVertical
+      // Explicit CSS `direction` on the block overrides page/script defaults;
+      // otherwise detect strong RTL script so horizontal trailing room is measured on the left.
+      let blockIsRTL: Bool
+      if isVertical {
+        blockIsRTL = false
+      } else if let explicitDirection = Self.direction(in: setting) {
+        blockIsRTL = explicitDirection
+      } else {
+        blockIsRTL = isRTL || Self.isFirstStrongRTL(lines[entry..<lines.count])
+      }
+      let narrowed = hasNarrowedMeasure(setting, isVertical: isVertical, isRTL: blockIsRTL)
 
       let blockCorners: [Double]? = {
         guard !narrowed, let tb = textBlock, !tb.derived else { return nil }
         let fractions = tb.fractions
         return fractions.count == 8 ? fractions : nil
       }()
-
-      // Detect strong RTL script in this block so horizontal trailing room is measured on the left.
-      let blockIsRTL = !isVertical && (isRTL || Self.isFirstStrongRTL(lines[entry..<lines.count]))
 
       // Per-column inline extents (0..1 surface fractions) from this block's non-shared lines,
       // used for multi-column blocks, narrowed boxes, or pages without a measured text block.
@@ -5972,12 +7112,19 @@ public enum TEIRenderer {
           continue
         }
         let remaining: Double
-        if centered {
+        switch alignment {
+        case .center:
           remaining = (measure.end - measure.start) - prevSpan
-        } else if (blockIsRTL && !explicitLeft) || (!blockIsRTL && explicitRight) {
-          remaining = prevStart - measure.start
-        } else {
+        case .left:
           remaining = measure.end - prevEnd
+        case .right:
+          remaining = prevStart - measure.start
+        case .end:
+          remaining = blockIsRTL ? (measure.end - prevEnd) : (prevStart - measure.start)
+        case .start, nil:
+          remaining = blockIsRTL ? (prevStart - measure.start) : (measure.end - prevEnd)
+        case .justify:
+          continue
         }
         let totalChars = prev.text.count + cur.text.count
         let tokenCount = firstTokenCount(in: cur.text)
@@ -6176,7 +7323,9 @@ public enum TEIRenderer {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? rootLanguage : trimmed
       }
-      func node(_ element: TEIMarkup.Element, depth: Int, language currentLanguage: String) -> TEIMath.Node? {
+      func node(
+        _ element: TEIMarkup.Element, depth: Int, language currentLanguage: String, inPhantom: Bool = false
+      ) -> TEIMath.Node? {
         guard !element.exceededNestingLimit, depth <= maxNestingDepth, element.isMathML else { return nil }
         let nextLanguage = effectiveLanguage(of: element, inheriting: currentLanguage)
         let attributes = element.attributes.filter { TEIMath.allowedAttributes.contains($0.key) }
@@ -6191,9 +7340,11 @@ public enum TEIRenderer {
           return .gap(reason: gap?.attribute("reason") ?? "")
         case "semantics":
           for annotation in element.elements.dropFirst() {
-            _ = node(annotation, depth: depth + 1, language: nextLanguage)
+            _ = node(annotation, depth: depth + 1, language: nextLanguage, inPhantom: inPhantom)
           }
-          return element.elements.first.flatMap { node($0, depth: depth + 1, language: nextLanguage) }
+          return element.elements.first.flatMap {
+            node($0, depth: depth + 1, language: nextLanguage, inPhantom: inPhantom)
+          }
         case "mfenced":
           let open = (element.attributes["open"] ?? "(").trimmingCharacters(in: .whitespacesAndNewlines)
           let close = (element.attributes["close"] ?? ")").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6201,7 +7352,7 @@ public enum TEIRenderer {
           let separators = separatorsAttr.filter { !$0.isWhitespace }.map(String.init)
           var lowered: [TEIMath.Node] = []
           if !open.isEmpty {
-            text += open
+            if !inPhantom { text += open }
             lowered.append(
               .token(
                 name: "mo",
@@ -6211,11 +7362,14 @@ public enum TEIRenderer {
           var emittedChildren = 0
           for childElement in element.elements {
             let textInsertOffset = text.utf8.count
-            guard let rendered = node(childElement, depth: depth + 1, language: nextLanguage) else { continue }
+            guard let rendered = node(childElement, depth: depth + 1, language: nextLanguage, inPhantom: inPhantom)
+            else { continue }
             if emittedChildren > 0 && !separators.isEmpty {
               let sep = separators[min(emittedChildren - 1, separators.count - 1)]
-              let insertIndex = text.utf8.index(text.startIndex, offsetBy: textInsertOffset)
-              text.insert(contentsOf: sep, at: insertIndex)
+              if !inPhantom {
+                let insertIndex = text.utf8.index(text.startIndex, offsetBy: textInsertOffset)
+                text.insert(contentsOf: sep, at: insertIndex)
+              }
               lowered.append(
                 .token(
                   name: "mo",
@@ -6226,7 +7380,7 @@ public enum TEIRenderer {
             emittedChildren += 1
           }
           if !close.isEmpty {
-            text += close
+            if !inPhantom { text += close }
             lowered.append(
               .token(
                 name: "mo",
@@ -6243,7 +7397,9 @@ public enum TEIRenderer {
             notations.append(token)
           }
           if notations.isEmpty { notations = ["longdiv"] }
-          let renderedChildren = element.elements.compactMap { node($0, depth: depth + 1, language: nextLanguage) }
+          let renderedChildren = element.elements.compactMap {
+            node($0, depth: depth + 1, language: nextLanguage, inPhantom: inPhantom)
+          }
           if notations == ["radical"] {
             return .element(name: "msqrt", attributes: attributes, children: renderedChildren)
           }
@@ -6257,17 +7413,24 @@ public enum TEIRenderer {
           var runs: [TEILine.Run] = []
           for (index, child) in element.children.enumerated() {
             guard case .text(let value) = child, !value.isEmpty else { continue }
-            text += value
-            for piece in pieces(of: value, at: element.projected[index], in: highlights, words: words) {
-              runs.append(
-                .init(text: piece.text, highlight: piece.highlight, word: piece.word, language: nextLanguage))
+            if inPhantom {
+              runs.append(.init(text: value, highlight: nil, word: nil, language: nextLanguage))
+            } else {
+              text += value
+              for piece in pieces(of: value, at: element.projected[index], in: highlights, words: words) {
+                runs.append(
+                  .init(text: piece.text, highlight: piece.highlight, word: piece.word, language: nextLanguage))
+              }
             }
           }
           return .token(name: name, attributes: attributes, runs: runs)
         case let name:
+          let childPhantom = inPhantom || name == "mphantom"
           return .element(
             name: TEIMath.elements.contains(name) ? name : "mrow", attributes: attributes,
-            children: element.elements.compactMap { node($0, depth: depth + 1, language: nextLanguage) })
+            children: element.elements.compactMap {
+              node($0, depth: depth + 1, language: nextLanguage, inPhantom: childPhantom)
+            })
         }
       }
       let mathLanguage = math.map { effectiveLanguage(of: $0, inheriting: language) } ?? language
@@ -6426,17 +7589,27 @@ public enum TEIRenderer {
       return "pct:\(horizontal.origin),\(vertical.origin),\(horizontal.extent),\(vertical.extent)"
     }
 
+    /// Builds canonical searchable plain text for a parsed `TEIPage`, preserving
+    /// inherited ancestor context and pre-resolved cross-page `<choice>` branches.
+    public static func searchablePageText(of page: TEIPage) -> String {
+      searchablePageText(root: page.parsedRoot(), estimatedUTF8Count: page.effectiveMarkup.utf8.count)
+    }
+
     /// Builds canonical searchable plain text for a TEI page fragment using the
     /// shared TEI XML tokenizer (`TEIMarkup.document`) and original-reading
     /// `<choice>` selection logic (`orig`/`sic`/`abbr`, else first TEI child),
     /// decoding named and numeric character references, respecting spaced
     /// `break = "no"` attributes, stripping at most one trailing line-break
-    /// hyphen before joining, and distinguishing `</p>` from `</pc>`.
+    /// hyphen before joining, preserving explicit `<space/>` boundaries, and
+    /// distinguishing `</p>` from `</pc>`.
     public static func searchablePageText(of teiFragment: String) -> String {
-      let root = TEIMarkup.document(teiFragment)
+      searchablePageText(root: TEIMarkup.document(teiFragment), estimatedUTF8Count: teiFragment.utf8.count)
+    }
+
+    private static func searchablePageText(root: TEIMarkup.Element, estimatedUTF8Count: Int) -> String {
       guard !root.exceededNestingLimit else { return "" }
       var out: [UInt8] = []
-      out.reserveCapacity(teiFragment.utf8.count / 2)
+      out.reserveCapacity(estimatedUTF8Count / 2)
       let space = UInt8(ascii: " ")
       let ignoredElements: Set<String> = [
         "facsimile", "teiHeader", "tagsDecl", "rendition", "standOff", "figDesc", "desc",
@@ -6447,6 +7620,10 @@ public enum TEIRenderer {
         "epigraph", "argument", "imprimatur",
       ]
       var joiningWord = false
+      // Byte floor placed after an explicit TEI `<space/>` so a following
+      // nonbreaking milestone never erases the explicit space or strips a
+      // hyphen across it.
+      var explicitSpaceFloor = 0
       func putSpace() {
         joiningWord = false
         if let last = out.last, last != space { out.append(space) }
@@ -6469,7 +7646,9 @@ public enum TEIRenderer {
       }
       func visitMath(_ element: TEIMarkup.Element, depth: Int) {
         guard depth <= maxNestingDepth, !element.exceededNestingLimit else { return }
-        if element.isMathML && (element.name == "annotation" || element.name == "annotation-xml") {
+        if element.isMathML
+          && (element.name == "annotation" || element.name == "annotation-xml" || element.name == "mphantom")
+        {
           return
         }
         if element.isMathML && element.name == "semantics" && TEIProjection.isMathGap(element) {
@@ -6497,8 +7676,12 @@ public enum TEIRenderer {
           case "lb", "pb", "cb":
             let brk = element.attribute("break").trimmingCharacters(in: .whitespacesAndNewlines)
             if brk == "no" {
-              while let last = out.last, last == space { out.removeLast() }
-              if !joiningWord { TEISearchNormalization.stripTrailingLineBreakHyphen(from: &out) }
+              while out.count > explicitSpaceFloor, let last = out.last, last == space {
+                out.removeLast()
+              }
+              if !joiningWord && out.count > explicitSpaceFloor {
+                TEISearchNormalization.stripTrailingLineBreakHyphen(from: &out)
+              }
               joiningWord = true
             } else {
               putSpace()
@@ -6506,10 +7689,14 @@ public enum TEIRenderer {
             return
           case "space":
             putSpace()
+            explicitSpaceFloor = out.count
             return
           case "choice":
-            if let chosen = element.choiceReading {
-              visit(chosen, depth: depth + 1)
+            let choice = element.resolvedChoice()
+            if choice.hasSelectedBranch {
+              if let chosen = choice.selected {
+                visit(chosen, depth: depth + 1)
+              }
               return
             }
           case "formula":

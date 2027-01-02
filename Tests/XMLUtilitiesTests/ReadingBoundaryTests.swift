@@ -171,5 +171,139 @@ final class ReadingBoundaryTests: XCTestCase {
     XCTAssertNotEqual(original, token("1r", "urn:other"))
     XCTAssertNotEqual(original, token("1r", TEIMarkup.teiNamespace, id: "other"))
   }
+
+  func testCrossPageChoicePreservesSelectedBranchAndAlternativeAcrossAllPairs() throws {
+    let cases: [(name: String, choiceXML: String, p1Text: String, p2Text: String, fullWord: String, alt: String)] = [
+      (
+        "orig-reg",
+        #"<choice><orig>ol<pb facs="https://example.org/iiif/b/full/max/0/default.jpg" break="no"/>de</orig><reg>old</reg></choice>"#,
+        "ol", "de", "olde", "old"
+      ),
+      (
+        "sic-corr",
+        #"<choice><sic>wr<pb facs="https://example.org/iiif/b/full/max/0/default.jpg" break="no"/>ong</sic><corr>right</corr></choice>"#,
+        "wr", "ong", "wrong", "right"
+      ),
+      (
+        "abbr-expan",
+        #"<choice><abbr>M<pb facs="https://example.org/iiif/b/full/max/0/default.jpg" break="no"/>r</abbr><expan>Mister</expan></choice>"#,
+        "M", "r", "Mr", "Mister"
+      ),
+      (
+        "competing-unclear",
+        #"<choice><unclear>fo<pb facs="https://example.org/iiif/b/full/max/0/default.jpg" break="no"/>o</unclear><unclear>bar</unclear></choice>"#,
+        "fo", "o", "foo", "bar"
+      ),
+    ]
+    for item in cases {
+      let xml = """
+        <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>\
+        <pb facs="https://example.org/iiif/a/full/max/0/default.jpg"/>\
+        <p>\(item.choiceXML)</p>\
+        </body></text></TEI>
+        """
+      let pages = TEIRenderer.pages(in: xml, marksWords: true)
+      XCTAssertEqual(pages.count, 2, item.name)
+      XCTAssertEqual(pages[0].lines.map(\.text), [item.p1Text], item.name)
+      XCTAssertEqual(pages[1].lines.map(\.text), [item.p2Text], item.name)
+      XCTAssertEqual(pages[0].lines.first?.runs.first?.alternative, item.alt, item.name)
+      XCTAssertEqual(pages[1].lines.first?.runs.first?.alternative, item.alt, item.name)
+      XCTAssertEqual(TEIRenderer.searchablePageText(of: pages[0]), item.p1Text, item.name)
+      XCTAssertEqual(TEIRenderer.searchablePageText(of: pages[1]), item.p2Text, item.name)
+      XCTAssertEqual(TEIRenderer.words(of: pages[0]).map(\.surface), [item.p1Text], item.name)
+      XCTAssertEqual(TEIRenderer.words(of: pages[1]).map(\.surface), [], item.name)
+
+      let anchor = TEIWordPosition(line: 1, word: 1, surface: item.fullWord)
+      let marks = try XCTUnwrap(
+        TEIRenderer.quote(in: pages, frameID: "https://example.org/iiif/a", start: anchor, end: anchor),
+        item.name)
+      XCTAssertEqual(
+        marks["https://example.org/iiif/a"]?.filter { $0.kind == .title }.map(\.range),
+        [0..<item.p1Text.unicodeScalars.count], item.name)
+      XCTAssertEqual(
+        marks["https://example.org/iiif/b"]?.filter { $0.kind == .title }.map(\.range),
+        [0..<item.p2Text.unicodeScalars.count], item.name)
+    }
+
+    // Reversed branch order: <reg> crosses the page break while <orig> lands on page 2.
+    let reversedXML = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+        <pb facs="https://example.org/iiif/a/full/max/0/default.jpg"/>
+        <p><choice><reg>ol<pb facs="https://example.org/iiif/b/full/max/0/default.jpg"/>d</reg><orig>olde</orig></choice></p>
+      </body></text></TEI>
+      """#
+    let reversedPages = TEIRenderer.pages(in: reversedXML)
+    XCTAssertEqual(reversedPages.count, 2)
+    XCTAssertEqual(reversedPages[0].lines.map(\.text), [])
+    XCTAssertEqual(reversedPages[1].lines.map(\.text), ["olde"])
+    XCTAssertEqual(reversedPages[1].lines.first?.runs.first?.alternative, "old")
+    XCTAssertEqual(TEIRenderer.searchablePageText(of: reversedPages[0]), "")
+    XCTAssertEqual(TEIRenderer.searchablePageText(of: reversedPages[1]), "olde")
+  }
+
+  func testCanonicallyEquivalentRenditionIDsAndNamespacePrefixesStayDistinct() throws {
+    let nfc = "\u{00E9}"
+    let nfd = "e\u{0301}"
+    let xml = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0" xmlns:\(nfc)="http://www.tei-c.org/ns/1.0" xmlns:\(nfd)="urn:other">
+        <teiHeader><encodingDesc><tagsDecl>
+          <rendition xml:id="\(nfc)" scheme="css">font-size:1.25rem</rendition>
+          <rendition xml:id="\(nfd)" scheme="css">letter-spacing:0.2em</rendition>
+        </tagsDecl></encodingDesc></teiHeader>
+        <text><body>
+          <pb facs="https://example.org/iiif/canon/full/max/0/default.jpg"/>
+          <\(nfc):p rendition="#\(nfc)">First</\(nfc):p>
+          <\(nfc):p rendition="#\(nfd)"><\(nfd):p>Second</\(nfd):p></\(nfc):p>
+        </body></text>
+      </TEI>
+      """
+    let exact = TEIRendition.exactDeclarations(of: xml)
+    XCTAssertEqual(exact.count, 2)
+    XCTAssertEqual(exact[Array(nfc.utf8)]?.tokens, "css:font-size=1.25rem")
+    XCTAssertEqual(exact[Array(nfd.utf8)]?.tokens, "css:letter-spacing=0.2em")
+
+    let page = try XCTUnwrap(TEIRenderer.pages(in: xml).first)
+    XCTAssertEqual(page.lines.count, 2)
+    XCTAssertEqual(page.lines[0].text, "First")
+    XCTAssertTrue(page.lines[0].rend.contains("css:font-size=1.25em"), page.lines[0].rend)
+    XCTAssertFalse(page.lines[0].rend.contains("letter-spacing"), page.lines[0].rend)
+    XCTAssertEqual(page.lines[1].text, "Second")
+    XCTAssertTrue(page.lines[1].rend.contains("css:letter-spacing=0.2em"), page.lines[1].rend)
+    XCTAssertFalse(page.lines[1].rend.contains("font-size"), page.lines[1].rend)
+
+    // Snapshot tokens stay distinct when only the NFD declaration changes.
+    let modified = xml.replacingOccurrences(of: "letter-spacing:0.2em", with: "letter-spacing:0.4em")
+    let page2 = try XCTUnwrap(TEIRenderer.pages(in: modified).first)
+    XCTAssertNotEqual(TEIPageSnapshot.token(of: page), TEIPageSnapshot.token(of: page2))
+  }
+
+  func testMathPhantomPreservesGeometryWithoutSearchWordsOrHighlights() throws {
+    let xml = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+        <pb facs="https://example.org/iiif/math/full/max/0/default.jpg"/>
+        <p><formula notation="mathml"><math xmlns="http://www.w3.org/1998/Math/MathML">
+          <mrow><mphantom><mrow><mi>x</mi><mo>+</mo><mn>1</mn></mrow></mphantom><mi>y</mi></mrow>
+        </math></formula></p>
+      </body></text></TEI>
+      """#
+    let pages = TEIRenderer.pages(in: xml, marksWords: true)
+    let page = try XCTUnwrap(pages.first)
+    XCTAssertEqual(TEIRenderer.searchablePageText(of: page), "y")
+    XCTAssertEqual(TEIRenderer.words(of: page).map(\.surface), ["y"])
+
+    let pos = TEIWordPosition(line: 1, word: 1, surface: "y")
+    let marks = try XCTUnwrap(
+      TEIRenderer.quote(in: pages, frameID: "https://example.org/iiif/math", start: pos, end: pos))
+    let highlightedPages = TEIRenderer.pages(in: xml, highlights: marks, marksWords: true)
+    let line = try XCTUnwrap(highlightedPages.first?.lines.first)
+    XCTAssertEqual(line.text, "y")
+    let run = try XCTUnwrap(line.runs.first)
+    guard case .math(let math) = run.kind else { return XCTFail("Expected math run") }
+    XCTAssertTrue(math.markup.contains("<mphantom>"), math.markup)
+    XCTAssertTrue(math.markup.contains("<mi>x</mi>"), math.markup)
+    XCTAssertEqual(math.runs.map(\.text), ["y"])
+    XCTAssertEqual(math.runs.map(\.highlight), [.title])
+    XCTAssertEqual(math.runs.map(\.word), [TEIWordPlace(line: 1, word: 1)])
+  }
 }
 #endif

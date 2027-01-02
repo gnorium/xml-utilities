@@ -1,5 +1,5 @@
 import XCTest
-import XMLUtilities
+@testable import XMLUtilities
 
 /// Unit tests for `XMLUtilities` search folding, phrases, language inheritance, and MathML:
 /// - Shared WASI-safe `TEIRenderer` / `TEISearchNormalization` folding,
@@ -235,5 +235,67 @@ final class TEISearchPhrasesLangAndMathMLTests: XCTestCase {
 
     // Astral 4-byte UTF-8 scalars round-trip cleanly through search folding.
     XCTAssertEqual(TEIRenderer.foldSearchText("  𝕳  𝔽  "), "𝕳 𝔽")
+  }
+
+  func testSharedIIIFServiceRegionsTargetQuotesHighlightsAndWordsIndependently() throws {
+    let service = "https://iiif.example/opening1"
+    let region1 = "\(service)/0,0,500,800/full/0/default.jpg"
+    let region2 = "\(service)/500,0,500,800/full/0/default.jpg"
+
+    func verify(padding: String, label: String) throws {
+      let xml = """
+        <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>\
+        <pb n="1v" facs="\(region1)"/><p><s><w>alpha</w> <w>first</w></s></p>\
+        <pb n="2r" facs="\(region2)"/><p><s><w>beta</w> <w>second</w></s></p>\(padding)\
+        </body></text></TEI>
+        """
+      let pages = TEIRenderer.pages(in: xml, marksWords: true)
+      XCTAssertEqual(pages.count, 2, label)
+      XCTAssertEqual(pages[0].pageIndex, 0, label)
+      XCTAssertEqual(pages[1].pageIndex, 1, label)
+
+      let region2Word = TEIWordPosition(line: 1, word: 2, surface: "second")
+      let marks = try XCTUnwrap(
+        TEIRenderer.quote(in: pages, frameID: service, start: region2Word, end: region2Word, pageIndex: 1),
+        label)
+      let keyedMarks = try XCTUnwrap(
+        TEIRenderer.quoteHighlights(in: pages, page: pages[1].pageKey, start: region2Word, end: region2Word),
+        label)
+      XCTAssertNil(keyedMarks[pages[0].pageKey], label)
+      XCTAssertNotNil(keyedMarks[pages[1].pageKey], label)
+
+      // Exact region URL also targets region 2 directly without an explicit pageIndex.
+      XCTAssertEqual(
+        TEIRenderer.quote(in: pages, frameID: region2, start: region2Word, end: region2Word),
+        marks, label)
+
+      // Highlights must apply ONLY to region 2 and never bleed onto region 1.
+      for highlighted in [
+        TEIRenderer.pages(in: xml, highlights: marks, marksWords: true),
+        TEIRenderer.pages(in: xml, pageHighlights: keyedMarks, marksWords: true),
+      ] {
+        XCTAssertTrue(
+          highlighted[0].lines.flatMap(\.runs).allSatisfy { $0.highlight == nil },
+          "Region 1 must receive no highlights (\(label))")
+        let region2Titles = highlighted[1].lines.flatMap(\.runs).filter { $0.highlight == .title }.map(\.text)
+        XCTAssertEqual(region2Titles, ["second"], label)
+      }
+
+      // quoteWords returns ONLY region 2's words, never region 1's.
+      let words = TEIRenderer.quoteWords(
+        in: pages, frameID: service, start: region2Word, end: region2Word, pageIndex: 1)
+      XCTAssertEqual(words.map(\.word.surface), ["beta", "second"], label)
+      XCTAssertEqual(words.map(\.isTitle), [false, true], label)
+
+      let keyedWords = TEIRenderer.quoteWords(
+        in: pages, page: pages[1].pageKey, start: region2Word, end: region2Word)
+      XCTAssertEqual(keyedWords.map(\.page), [pages[1].pageKey, pages[1].pageKey], label)
+      XCTAssertEqual(keyedWords.map(\.word.surface), ["beta", "second"], label)
+    }
+
+    // Exercise both uncached (< 256 KiB) and PageIndex-cached (>= 256 KiB) paths.
+    try verify(padding: "", label: "uncached")
+    let commentPadding = "<!--" + String(repeating: "x", count: TEIRenderer.PageIndex.threshold + 1024) + "-->"
+    try verify(padding: commentPadding, label: "cached")
   }
 }

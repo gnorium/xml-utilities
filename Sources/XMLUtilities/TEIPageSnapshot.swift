@@ -34,14 +34,16 @@
       feed(page.documentLanguage, into: &hasher)
       feedOptional(page.inheritedLang, into: &hasher)
 
-      // 4. Inherited xml:space state at page start and end
+      // 4. Inherited xml:space state and word-join continuation flags at page boundaries
       feedOptional(page.inheritedSpace, into: &hasher)
       feed(page.leadingSpacePreserved ? "1" : "0", into: &hasher)
       feed(page.trailingSpacePreserved ? "1" : "0", into: &hasher)
+      feed(page.joinsPrevious ? "1" : "0", into: &hasher)
+      feed(page.joinsNext ? "1" : "0", into: &hasher)
 
       // 5. Sorted canonical in-scope namespace bindings (prefix, uri)
       let sortedBindings = page.namespaceBindings.sorted { lhs, rhs in
-        if lhs.prefix != rhs.prefix {
+        if !XMLFormatter.bytesEqual(lhs.prefix, rhs.prefix) {
           return lhs.prefix.utf8.lexicographicallyPrecedes(rhs.prefix.utf8)
         }
         return lhs.uri.utf8.lexicographicallyPrecedes(rhs.uri.utf8)
@@ -52,12 +54,18 @@
       }
       feed(bindingsField, into: &hasher)
 
-      // 6. Ordered ancestor rendering context stack
+      // 6. Ordered ancestor rendering context stack and cross-page choice resolutions
       var ancestorsField = "\(page.ancestorContext.count)\n"
       for entry in page.ancestorContext {
         ancestorsField += "\(entry.utf8.count):\(entry)\n"
       }
       feed(ancestorsField, into: &hasher)
+      var choicesField = "\(page.unclosedChoices.count)\n"
+      for choice in page.unclosedChoices {
+        let idxText = choice.selectedChildIndex.map(String.init) ?? "nil"
+        choicesField += "\(idxText)|\(choice.alternative.utf8.count):\(choice.alternative)\n"
+      }
+      feed(choicesField, into: &hasher)
 
       // Page-level ink
       feedOptional(page.ink, into: &hasher)
@@ -83,7 +91,11 @@
         zonesField += "\(formatCoordinate(zone.surfaceLRX)),\(formatCoordinate(zone.surfaceLRY))|"
         zonesField += "\(zone.type.utf8.count):\(zone.type)|"
         zonesField += "\(zone.rendition.utf8.count):\(zone.rendition)|"
-        zonesField += "\(zone.surfaceRendition.utf8.count):\(zone.surfaceRendition)\n"
+        zonesField += "\(zone.surfaceRendition.utf8.count):\(zone.surfaceRendition)"
+        if !zone.points.isEmpty {
+          zonesField += "|\(zone.points.map(formatCoordinate).joined(separator: ","))"
+        }
+        zonesField += "\n"
       }
       feed(zonesField, into: &hasher)
 
@@ -117,9 +129,18 @@
 
       // 8. Sorted effective renditions
       var renditionsField = ""
-      for id in page.renditions.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
-        let declaration = page.renditions[id] ?? ""
-        renditionsField += "\(id.utf8.count):\(id)=\(declaration.utf8.count):\(declaration)\n"
+      if !page.exactRenditions.isEmpty {
+        let sortedEntries = page.exactRenditions.values.sorted {
+          $0.id.utf8.lexicographicallyPrecedes($1.id.utf8)
+        }
+        for entry in sortedEntries {
+          renditionsField += "\(entry.id.utf8.count):\(entry.id)=\(entry.tokens.utf8.count):\(entry.tokens)\n"
+        }
+      } else {
+        for id in page.renditions.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+          let declaration = page.renditions[id] ?? ""
+          renditionsField += "\(id.utf8.count):\(id)=\(declaration.utf8.count):\(declaration)\n"
+        }
       }
       feed(renditionsField, into: &hasher)
 
@@ -158,17 +179,17 @@
     private static func headerSlice(of header: String?) -> String {
       guard let header, !header.isEmpty else { return "" }
       let scope: String
-      let scopeBindings: [String: String]
+      let exactScopeBindings: [TEIMarkup.NamespaceBinding]
       if let headerSpan = TEIMarkup.elementSpans(named: "teiHeader", in: header, teiOnly: true).first {
         scope = String(header[headerSpan.full])
-        scopeBindings = headerSpan.outerBindings
+        exactScopeBindings = headerSpan.exactOuterBindings
       } else {
         scope = header
-        scopeBindings = [:]
+        exactScopeBindings = []
       }
       // Collect profileDesc, langUsage, taxonomy, and tagsDecl in document order
       // while preserving inherited namespace bindings from outside <teiHeader>.
-      var ns = TEIMarkup.NamespaceStack(initialBindings: scopeBindings)
+      var ns = TEIMarkup.NamespaceStack(exactBindings: exactScopeBindings)
       var items: [(name: String, xml: String)] = []
       var openName: String?
       var openStart: String.Index?
@@ -183,10 +204,10 @@
             continue
           }
           if ns.frames.count >= TEIMarkup.maxNestingDepth { break }
-          let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
-            ? TEIMarkup.attributes(in: token) : nil
-          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          let hasXML = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+          let exactOwn = hasXML ? TEIMarkup.NamespaceStack.exactNamespaceBindings(in: token) : []
+          let parsedAttrs = hasXML ? TEIMarkup.attributes(in: token) : nil
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindingList: exactOwn)
           if isTEI && headerContextElements.contains(info.name) {
             if info.isSelfClosing {
               items.append((info.name, String(scope[range])))
@@ -219,10 +240,10 @@
           }
         } else {
           if ns.frames.count >= TEIMarkup.maxNestingDepth { break }
-          let parsedAttrs = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
-            ? TEIMarkup.attributes(in: token) : nil
-          let ownBindings = parsedAttrs.map(TEIMarkup.NamespaceStack.namespaceBindings) ?? [:]
-          let isTEI = ns.isTEI(prefix: info.prefix, ownBindings: ownBindings)
+          let hasXML = TEIMarkup.NamespaceStack.hasXMLAttribute(in: token)
+          let exactOwn = hasXML ? TEIMarkup.NamespaceStack.exactNamespaceBindings(in: token) : []
+          let parsedAttrs = hasXML ? TEIMarkup.attributes(in: token) : nil
+          let isTEI = ns.isTEI(prefix: info.prefix, ownBindingList: exactOwn)
           if isTEI && info.name == openName && !info.isSelfClosing {
             openDepth += 1
           }

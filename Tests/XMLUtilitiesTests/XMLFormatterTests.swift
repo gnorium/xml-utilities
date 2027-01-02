@@ -376,4 +376,34 @@ final class XMLFormatterTests: XCTestCase {
     let formattedAttr = XMLFormatter.formatted(quotedAttrCombining)
     XCTAssertEqual(formattedAttr, "<div>\n  <p rend=\"a\"\u{0301} n='1'\u{093E}>ok</p>\n</div>")
   }
+
+  func testEntityDecoderRequiresLowercaseHexIntroducer() {
+    XCTAssertEqual(XMLFormatter.decodingEntities("&#X41;"), "&#X41;")
+    XCTAssertEqual(XMLFormatter.decodingEntities("&#X1F600;"), "&#X1F600;")
+    XCTAssertEqual(XMLFormatter.decodingEntities("&#x41;"), "A")
+    XCTAssertEqual(XMLFormatter.decodingEntities("&#x1F600;"), "\u{1F600}")
+    XCTAssertEqual(XMLFormatter.decodingEntities("&#x1f600;"), "\u{1F600}")
+    XCTAssertEqual(XMLFormatter.attribute("n", in: #"<p n="&#X41; &#x41; &#x1F600;"/>"#), "&#X41; A \u{1F600}")
+  }
+
+  func testPairedEmptyMilestonesWithCommentsStayAtomicWhenFormatted() {
+    let pageBreakWithComment = #"<div><pb facs="a"><!--scan--></pb><p>Old</p></div>"#
+    let expectedPageBreak = "<div>\n  <pb facs=\"a\"><!--scan--></pb>\n  <p>Old</p>\n</div>"
+    XCTAssertEqual(XMLFormatter.formatted(pageBreakWithComment), expectedPageBreak)
+    XCTAssertEqual(XMLFormatter.prettified(pageBreakWithComment), expectedPageBreak)
+    XCTAssertEqual(XMLFormatter.formatted(expectedPageBreak), expectedPageBreak)
+
+    let qualifiedWithComments =
+      #"<tei:div xmlns:tei="http://www.tei-c.org/ns/1.0"><tei:pb facs="a"> <!--c1--> <!--c2--> </tei:pb><tei:p>Text</tei:p></tei:div>"#
+    let expectedQualified =
+      "<tei:div xmlns:tei=\"http://www.tei-c.org/ns/1.0\">\n  <tei:pb facs=\"a\"> <!--c1--> <!--c2--> </tei:pb>\n  <tei:p>Text</tei:p>\n</tei:div>"
+    XCTAssertEqual(XMLFormatter.formatted(qualifiedWithComments), expectedQualified)
+    XCTAssertEqual(XMLFormatter.prettified(qualifiedWithComments), expectedQualified)
+
+    // Comment content inside a paired line break must not masquerade as attributes on the opening tag.
+    let fakeBreakAttr = #"<p>one<lb><!-- break="no" --></lb>two<lb break="no"><!--keep--></lb>three</p>"#
+    XCTAssertEqual(
+      XMLFormatter.prettified(fakeBreakAttr),
+      "<p>one<lb><!-- break=\"no\" --></lb>\ntwo<lb break=\"no\"><!--keep--></lb>three</p>")
+  }
 }

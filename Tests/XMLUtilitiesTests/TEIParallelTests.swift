@@ -63,7 +63,7 @@ final class TEIParallelTests: XCTestCase {
       "\(read[0].lines.first?.kind ?? .text)", "\(TEIRenderer.pages(in: source)[0].lines.first?.kind ?? .text)")
   }
 
-  func testATranslationThatLosesAPlaceholderOrASegmentIsRefused() {
+  func testATranslationThatLosesAPlaceholderOrASegmentIsRefused() throws {
     let parallel = TEIParallel(source: source)
     let lost = ["s1": "Book of the abacus", "s2": "Here begins the rule of three, x ⟦4⟧."]
     XCTAssertThrowsError(try parallel.translatedPage(0, texts: lost))
@@ -72,6 +72,38 @@ final class TEIParallelTests: XCTestCase {
       ["segment s9 is not on the page"])
     XCTAssertEqual(
       TEIParallel.violations(of: [:], for: parallel.pages[1].segments), ["segment s1 (p) is missing"])
+
+    // Placeholder-only and whitespace-between-placeholder translations must be refused
+    // so structural placeholders cannot silently erase all source text.
+    let inlineSource = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>\
+      <pb n="1" facs="https://example.org/iiif/p1/full/1300,/0/default.jpg"/>\
+      <p>Hello <hi>world</hi></p>\
+      </body></text></TEI>
+      """
+    let inlineParallel = TEIParallel(source: inlineSource)
+    let inlineSegments = inlineParallel.pages[0].segments
+    XCTAssertEqual(inlineSegments.map(\.text), ["Hello ⟦1⟧world⟦2⟧"])
+
+    for blank in ["⟦1⟧⟦2⟧", "  ⟦1⟧ \n\t ⟦2⟧  "] {
+      XCTAssertFalse(
+        TEIParallel.violations(of: ["s1": blank], for: inlineSegments).isEmpty,
+        "Expected placeholder-only translation to be rejected: \(blank)")
+      XCTAssertThrowsError(
+        try TEIParallel.strictPageSegments(entries: [(key: "s1", text: blank)], for: inlineSegments))
+      XCTAssertThrowsError(try inlineParallel.translatedPage(0, texts: ["s1": blank])) { error in
+        XCTAssertTrue(error is TEIParallel.Broken)
+      }
+    }
+
+    // Escaped literal bracket notation remains valid non-empty translated text.
+    let literalBracket = "⟦1⟧⟦⟦1⟧⟦2⟧"
+    XCTAssertEqual(TEIParallel.violations(of: ["s1": literalBracket], for: inlineSegments), [])
+    XCTAssertEqual(
+      try TEIParallel.strictPageSegments(entries: [(key: "s1", text: literalBracket)], for: inlineSegments),
+      ["s1": literalBracket])
+    let translatedLiteral = try inlineParallel.translatedPage(0, texts: ["s1": literalBracket])
+    XCTAssertTrue(translatedLiteral.contains(">⟦1⟧</hi>"), translatedLiteral)
   }
 
   func testTranslatedTextCanAddNoMarkup() throws {
@@ -194,5 +226,125 @@ final class TEIParallelTests: XCTestCase {
       sourceSegments: nil)
     XCTAssertFalse(violations.isEmpty)
     XCTAssertTrue(violations.contains { $0.contains("#src-p1") && $0.contains("#wrong") }, "\(violations)")
+  }
+
+  func testMathMLFormulaIdentityTranslationPreservesForeignSubtreeAndPassesPolicy() throws {
+    let mathBlock = """
+      <math xmlns="http://www.w3.org/1998/Math/MathML" display="inline">\
+      <semantics><mrow><mi>x</mi><mo>+</mo><mn>1</mn>\
+      <semantics><mrow/><annotation-xml encoding="application/tei+xml">\
+      <gap xmlns="http://www.tei-c.org/ns/1.0" reason="illegible"/>\
+      </annotation-xml></semantics></mrow>\
+      <annotation encoding="application/x-tex">x+1</annotation></semantics></math>
+      """
+    let prefixedMath = """
+      <m:math xmlns:m="http://www.w3.org/1998/Math/MathML"><m:mrow><m:mi>y</m:mi></m:mrow></m:math>
+      """
+    let mathSource = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>\
+      <pb n="1r" facs="https://example.org/iiif/m1/full/1300,/0/default.jpg"/>\
+      <p>Let <formula notation="mathml">\(mathBlock)</formula> and <formula notation="mathml">\(prefixedMath)</formula> hold.</p>\
+      </body></text></TEI>
+      """
+
+    let parallel = TEIParallel(source: mathSource)
+    let segments = parallel.pages[0].segments
+    XCTAssertEqual(segments.map(\.text), ["Let ⟦1⟧ and ⟦2⟧ hold."])
+    let identity = Dictionary(uniqueKeysWithValues: segments.map { ($0.key, $0.text) })
+    let page = try parallel.translatedPage(0, texts: identity)
+    let doc = parallel.document(
+      pages: [page], title: "MathML",
+      responsibility: .init(language: "en", languageName: "English", translator: "t", model: "m", source: "s"))
+
+    XCTAssertEqual(TEIParallel.check(translation: doc, of: mathSource), [], doc)
+    XCTAssertNil(TEISecurityPolicy.validate(doc, context: .document), doc)
+    XCTAssertTrue(doc.contains(##"<formula notation="mathml" corresp="#m1.e3">"##), doc)
+    XCTAssertTrue(doc.contains(mathBlock), "MathML subtree must remain byte-for-byte unchanged: \(doc)")
+    XCTAssertTrue(doc.contains(prefixedMath), "Prefixed MathML subtree must remain unchanged: \(doc)")
+
+    // Injecting an unqualified corresp attribute onto a MathML element fails both checks.
+    let corrupted = doc.replacingOccurrences(of: "<mi>x</mi>", with: ##"<mi corresp="#m1.e99">x</mi>"##)
+    XCTAssertFalse(TEIParallel.check(translation: corrupted, of: mathSource).isEmpty)
+    XCTAssertNotNil(TEISecurityPolicy.validate(corrupted, context: .document))
+  }
+
+  func testDictionaryProfileTreatsForeignInlineSpansAsOpaquePlaceholders() throws {
+    let entry = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><entry xml:id="salut">\
+      <sense xml:id="salut-1">\
+      <def>A <foreign xml:lang="fr">bonjour</foreign> greeting.</def>\
+      <note xml:lang="en">See <foreign xml:lang="fr">bonjour</foreign> and <hi xml:lang="de">Hallo <emph>Welt</emph></hi> or <foreign xml:lang="en">hello</foreign>.</note>\
+      <note xml:lang="en"><foreign xml:lang="fr">seulement français</foreign></note>\
+      <etym xml:lang="en">From French <foreign xml:lang="fr">bon jour</foreign>.</etym>\
+      </sense></entry></body></text></TEI>
+      """
+
+    let parallel = TEIParallel(source: entry, profile: .dictionary)
+    let segments = parallel.pages[0].segments
+    XCTAssertEqual(segments.map(\.element), ["def", "note", "etym"])
+    XCTAssertEqual(segments[0].text, "A ⟦1⟧bonjour⟦2⟧ greeting.")
+    XCTAssertEqual(segments[1].text, "See ⟦1⟧ and ⟦2⟧ or ⟦3⟧hello⟦4⟧.")
+    XCTAssertEqual(segments[2].text, "From French ⟦1⟧.")
+    XCTAssertFalse(segments[1].text.contains("bonjour"))
+    XCTAssertFalse(segments[1].text.contains("Hallo"))
+    XCTAssertFalse(segments[2].text.contains("bon jour"))
+
+    let translated = try parallel.translatedPage(
+      0,
+      texts: [
+        "s1": "Eine ⟦1⟧bonjour⟦2⟧ Begrüßung.",
+        "s2": "Siehe ⟦1⟧ und ⟦2⟧ oder ⟦3⟧hallo⟦4⟧.",
+        "s3": "Aus dem Französischen ⟦1⟧.",
+      ])
+    let doc = parallel.document(
+      pages: [translated], title: "salut",
+      responsibility: .init(language: "de", languageName: "German", translator: "t", model: "m", source: "s"))
+    XCTAssertEqual(TEIParallel.check(translation: doc, of: entry), [], doc)
+    XCTAssertTrue(doc.contains(#">bonjour</foreign> und <hi xml:lang="de""#), doc)
+    XCTAssertTrue(doc.contains(##">Hallo <emph corresp="#e8">Welt</emph></hi>"##), doc)
+    XCTAssertTrue(doc.contains(#">seulement français</foreign>"#), doc)
+    XCTAssertTrue(doc.contains(#">bon jour</foreign>.</etym>"#), doc)
+
+    // Foreign inline span crossing a page break inside an English note stays opaque on both pages.
+    let crossPage = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><note xml:lang="en">\
+      <pb n="1" facs="https://example.org/iiif/p1/full/1300,/0/default.jpg"/>See <foreign xml:lang="fr">bon\
+      <pb n="2" facs="https://example.org/iiif/p2/full/1300,/0/default.jpg"/>jour</foreign> here.\
+      </note></body></text></TEI>
+      """
+    let crossParallel = TEIParallel(source: crossPage, profile: .dictionary)
+    XCTAssertEqual(crossParallel.pages.map { $0.segments.map(\.text) }, [["See ⟦1⟧"], ["⟦1⟧ here.⟦2⟧"]])
+  }
+
+  func testFragmentScannerConsumesCommentsInsidePairedEmptyMilestones() throws {
+    let fragment =
+      #"<pb facs="https://example.org/iiif/a/full/max/0/default.jpg"><!--scan--></pb>"#
+      + #"<p>Old<lb> <!--note--> </lb>text</p>"#
+      + #"<pb facs="https://example.org/iiif/b/full/max/0/default.jpg"> <!--c1--> <!--c2--> </pb><p>Next</p>"#
+    let parallel = TEIParallel(source: fragment)
+    XCTAssertEqual(parallel.pages.count, 2)
+    XCTAssertEqual(parallel.pages[0].segments.map(\.text), ["Old⟦1⟧text"])
+    XCTAssertEqual(parallel.pages[1].segments.map(\.text), ["Next"])
+    XCTAssertEqual(
+      parallel.rawPage(0),
+      #"<pb facs="https://example.org/iiif/a/full/max/0/default.jpg"><!--scan--></pb><p>Old<lb> <!--note--> </lb>text</p>"#)
+
+    let p0 = try parallel.translatedPage(0, texts: ["s1": "New⟦1⟧words"])
+    let p1 = try parallel.translatedPage(1, texts: ["s1": "After"])
+    XCTAssertTrue(p0.contains(##"corresp="#a.e1"><!--scan--></pb>"##), p0)
+    XCTAssertTrue(p0.contains(##"<lb corresp="#a.e3"> <!--note--> </lb>words</p>"##), p0)
+    XCTAssertTrue(p1.contains(##"corresp="#b.e1"> <!--c1--> <!--c2--> </pb>"##), p1)
+
+    let doc = parallel.document(
+      pages: [p0, p1], title: "T",
+      responsibility: .init(language: "en", languageName: "English", translator: "t", model: "m", source: "s"))
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(doc), [], doc)
+
+    let qualified =
+      #"<t:pb xmlns:t="http://www.tei-c.org/ns/1.0" facs="https://example.org/iiif/q/full/max/0/default.jpg"><!--q--></t:pb><t:p xmlns:t="http://www.tei-c.org/ns/1.0">One</t:p>"#
+    let qualifiedParallel = TEIParallel(source: qualified)
+    XCTAssertEqual(qualifiedParallel.pages.count, 1)
+    XCTAssertEqual(qualifiedParallel.pages[0].segments.map(\.text), ["One"])
+    XCTAssertTrue(qualifiedParallel.rawPage(0).hasPrefix(#"<t:pb xmlns:t="http://www.tei-c.org/ns/1.0" facs="https://example.org/iiif/q/full/max/0/default.jpg"><!--q--></t:pb>"#))
   }
 }

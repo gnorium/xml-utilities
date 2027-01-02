@@ -202,5 +202,33 @@
         alikeResult.document.components(separatedBy: ##"rendition="#size-2""##).count - 1,
         2)
     }
+
+    func testTypeAreaPreservesWritingModeAndDirectionThroughDeclarationsAndHeaderSerialization() throws {
+      let xml = ##"""
+        <TEI xmlns="http://www.tei-c.org/ns/1.0">
+          <teiHeader><encodingDesc><tagsDecl>
+            <rendition xml:id="text-block" scheme="css" selector="text">font-size:16.00px;inline-size:30.00em;block-size:45.00em;margin:4.00em 3.00em 5.00em 3.00em;writing-mode:vertical-rl;direction:rtl</rendition>
+          </tagsDecl></encodingDesc></teiHeader>
+          <text><body><pb facs="https://example.org/iiif/tb1/full/max/0/default.jpg"/><p>Text</p></body></text>
+        </TEI>
+        """##
+      let declarations = TEIRendition.declarations(of: xml)
+      let tokens = try XCTUnwrap(declarations["text-block"])
+      XCTAssertTrue(tokens.contains("css:writing-mode=vertical-rl"), tokens)
+      XCTAssertTrue(tokens.contains("css:direction=rtl"), tokens)
+      let area = try XCTUnwrap(TEIRendition.typeArea(in: declarations))
+      XCTAssertEqual(area.measure, 30, accuracy: 1e-4)
+
+      let kept = TEIRendition.kept([TEIRendition.renditions(of: xml)])
+      XCTAssertTrue(kept.contains("writing-mode:vertical-rl"), kept)
+      XCTAssertTrue(kept.contains("direction:rtl"), kept)
+
+      let serialized = TEIRendition.serializeHeader(declarations)
+      XCTAssertTrue(serialized.contains("writing-mode:vertical-rl"), serialized)
+      XCTAssertTrue(serialized.contains("direction:rtl"), serialized)
+      let roundTripped = TEIRendition.declarations(of: serialized)
+      XCTAssertTrue(roundTripped["text-block"]?.contains("css:writing-mode=vertical-rl") == true)
+      XCTAssertTrue(roundTripped["text-block"]?.contains("css:direction=rtl") == true)
+    }
   }
 #endif

@@ -502,4 +502,27 @@ final class TEIQuoteTests: XCTestCase {
     XCTAssertEqual(TEIRenderer.words(of: pages[0]).map(\.surface), ["seruants", "gloss", "king"])
     XCTAssertEqual(TEIRenderer.words(of: pages[1]).map(\.surface), ["HAMLET", "here"])
   }
+
+  func testMorphemeQuoteEndpointsCompareIDsByExactUTF8Bytes() throws {
+    let nfc = "\u{00E9}"
+    let nfd = "e\u{0301}"
+    let frame = "https://example.org/iiif/morph"
+    let xml = """
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>\
+      <pb n="1" facs="\(frame)/full/max/0/default.jpg"/>\
+      <p><w><m xml:id="\(nfc)">a</m><m xml:id="e&#x301;">b</m></w></p>\
+      </body></text></TEI>
+      """
+    let pages = TEIRenderer.pages(in: xml, marksWords: true)
+    let posNFC = TEIWordPosition(line: 1, word: 1, surface: "ab", morphemeID: nfc)
+    let posNFD = TEIWordPosition(line: 1, word: 1, surface: "ab", morphemeID: nfd)
+    XCTAssertNotEqual(posNFC, posNFD)
+
+    let marksNFC = try XCTUnwrap(TEIRenderer.quote(in: pages, frameID: frame, start: posNFC, end: posNFC))
+    let marksNFD = try XCTUnwrap(TEIRenderer.quote(in: pages, frameID: frame, start: posNFD, end: posNFD))
+    XCTAssertEqual(marksNFC[frame]?.filter { $0.kind == .title }.map(\.range), [0..<1])
+    XCTAssertEqual(marksNFD[frame]?.filter { $0.kind == .title }.map(\.range), [1..<2])
+    XCTAssertNil(TEIRenderer.quote(in: pages, frameID: frame, start: posNFC, end: posNFD))
+    XCTAssertNil(TEIRenderer.quote(in: pages, frameID: frame, start: posNFD, end: posNFC))
+  }
 }

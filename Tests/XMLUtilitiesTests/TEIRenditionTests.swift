@@ -1,5 +1,5 @@
 import XCTest
-import XMLUtilities
+@testable import XMLUtilities
 
 final class TEIRenditionTests: XCTestCase {
   func testBoundedStandardStyleAndNamedRendition() throws {
@@ -628,5 +628,224 @@ final class TEIRenditionTests: XCTestCase {
     XCTAssertTrue(framedBox.contains("css:padding-inline=0.4em"))
     XCTAssertEqual(page.lines[0].rend, "")
     XCTAssertTrue(page.lines[1].boxes.isEmpty)
+  }
+
+  /// CSS `direction` (`ltr`, `rtl`) validates alongside `writing-mode`, so
+  /// calibration's RTL `<rendition xml:id="writing-direction" selector="text">direction:rtl</rendition>`
+  /// and mixed-script block renditions parse, cascade, and serialize cleanly.
+  func testDirectionPropertyValidatesCascadesAndRoundTrips() throws {
+    XCTAssertTrue(TEIRendition.properties.contains("direction"))
+    XCTAssertTrue(TEIRendition.valid(property: "direction", value: "ltr"))
+    XCTAssertTrue(TEIRendition.valid(property: "direction", value: "rtl"))
+    for rejected in ["auto", "ttb", "RTL", "LTR", "initial", ""] {
+      XCTAssertFalse(TEIRendition.valid(property: "direction", value: rejected), "direction:\(rejected)")
+    }
+
+    XCTAssertEqual(
+      TEIRendition.tokens("direction:RTL;writing-mode:horizontal-tb;direction:auto"),
+      "css:direction=rtl css:writing-mode=horizontal-tb")
+    XCTAssertEqual(
+      TEIRendition.css(from: TEIRendition.tokens("direction:rtl")),
+      "direction:rtl;")
+
+    // Block cascade inherits `direction` onto child blocks and allows inner overrides.
+    XCTAssertEqual(TEIRendition.cascade("css:direction=rtl", "", .block(first: true)), "css:direction=rtl")
+    XCTAssertEqual(TEIRendition.cascade("css:direction=rtl", "css:direction=ltr", .block(first: false)), "css:direction=ltr")
+    XCTAssertEqual(TEIRendition.cascade("css:direction=rtl", "italic", .inline), "css:direction=rtl italic")
+
+    // Calibration RTL `<rendition xml:id="writing-direction" selector="text">direction:rtl</rendition>`
+    // parses cleanly, passes through `kept(...)`, and supports mixed-script block overrides.
+    let xml = ##"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <teiHeader><encodingDesc><tagsDecl>
+          <rendition xml:id="writing-direction" scheme="css" selector="text">direction:rtl</rendition>
+          <rendition xml:id="latin-block" scheme="css">direction:ltr</rendition>
+        </tagsDecl></encodingDesc></teiHeader>
+        <text><body>
+          <pb n="1" facs="https://example.org/iiif/1/full/max/0/default.jpg"/>
+          <div rendition="#writing-direction">
+            <p><lb/>سلام</p>
+            <p rendition="#latin-block"><lb/>Salve</p>
+          </div>
+        </body></text>
+      </TEI>
+      """##
+    let declared = TEIRendition.declarations(of: xml)
+    XCTAssertEqual(declared["writing-direction"], "css:direction=rtl")
+    XCTAssertEqual(declared["latin-block"], "css:direction=ltr")
+
+    let kept = TEIRendition.kept([TEIRendition.renditions(of: xml)])
+    XCTAssertTrue(kept.contains(#"xml:id="writing-direction""#), kept)
+    XCTAssertTrue(kept.contains("direction:rtl"), kept)
+
+    let page = try XCTUnwrap(TEIRenderer.pages(in: xml).first)
+    XCTAssertEqual(page.lines.count, 2)
+    XCTAssertEqual(page.lines[0].rend, "css:direction=rtl")
+    XCTAssertEqual(page.lines[1].rend, "css:direction=ltr")
+    XCTAssertEqual(TEIRendition.css(from: page.lines[0].rend), "direction:rtl;")
+    XCTAssertEqual(TEIRendition.css(from: page.lines[1].rend), "direction:ltr;")
+
+    let serialized = TEIRendition.serializeHeader(["writing-direction": "css:direction=rtl"])
+    XCTAssertTrue(
+      serialized.contains(#"<rendition xml:id="writing-direction" scheme="css">direction:rtl;</rendition>"#),
+      serialized)
+    XCTAssertEqual(TEIRendition.declarations(of: serialized)["writing-direction"], "css:direction=rtl")
+  }
+
+  func testMultipleTagsDeclContainersAreCollectedAndMergedWithoutDataLoss() {
+    let xml = ##"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <teiHeader><encodingDesc>
+          <tagsDecl xml:id="td-first">
+            <namespace name="http://www.tei-c.org/ns/1.0"><tagUsage gi="p" occurs="1"/></namespace>
+            <rendition xml:id="size-1" scheme="css">font-size:1.25rem</rendition>
+          </tagsDecl>
+          <tagsDecl xml:id="td-second">
+            <rendition xml:id="note-style" scheme="css">letter-spacing:0.1em</rendition>
+          </tagsDecl>
+        </encodingDesc></teiHeader>
+        <text><body>
+          <pb facs="https://example.org/iiif/td/full/max/0/default.jpg"/>
+          <p rendition="#size-1 #note-style">Body</p>
+        </body></text>
+      </TEI>
+      """##
+    let initial = TEIRendition.declarations(of: xml)
+    XCTAssertEqual(initial["size-1"], "css:font-size=1.25rem")
+    XCTAssertEqual(initial["note-style"], "css:letter-spacing=0.1em")
+
+    let extra = #"<rendition xml:id="extra-style" scheme="css">text-indent:2em</rendition>"#
+    let merged = TEIRendition.joining(extra, into: xml)
+    let after = TEIRendition.declarations(of: merged)
+    XCTAssertEqual(after["size-1"], "css:font-size=1.25rem")
+    XCTAssertEqual(after["note-style"], "css:letter-spacing=0.1em")
+    XCTAssertEqual(after["extra-style"], "css:text-indent=2em")
+    XCTAssertTrue(merged.contains(#"<tagsDecl xml:id="td-first">"#), merged)
+    XCTAssertTrue(merged.contains(#"<tagUsage gi="p" occurs="1"/>"#), merged)
+    XCTAssertTrue(TEIRendition.unresolvedReferences(in: merged, declared: TEIRendition.renditions(of: merged)).isEmpty)
+  }
+
+  func testCSSDirectionAndTextAlignControlReflowMeasurementParity() throws {
+    func reflowFlags(abAttributes: String, text1: String, text2: String, x1: Int, lrx1: Int) throws -> [Bool] {
+      let xml = """
+        <TEI xmlns="http://www.tei-c.org/ns/1.0">
+          <facsimile>
+            <surface n="1" ulx="0" uly="0" lrx="1000" lry="1000">
+              <graphic url="https://example.org/iiif/rf/full/max/0/default.jpg" width="1000px" height="1000px"/>
+              <zone xml:id="tb" type="textblock" points="100,100 900,100 900,900 100,900"/>
+              <zone xml:id="l1" type="line" ulx="\(x1)" uly="120" lrx="\(lrx1)" lry="160"/>
+              <zone xml:id="l2" type="line" ulx="100" uly="180" lrx="500" lry="220"/>
+            </surface>
+          </facsimile>
+          <text><body>
+            <pb facs="https://example.org/iiif/rf/full/max/0/default.jpg"/>
+            <ab \(abAttributes)><lb facs="#l1"/>\(text1)<lb facs="#l2"/>\(text2)</ab>
+          </body></text>
+        </TEI>
+        """
+      let page = try XCTUnwrap(TEIRenderer.pages(in: xml).first)
+      return page.lines.map(\.breaksReflow)
+    }
+
+    // Short right-aligned line on LTR leaves wide space on the left -> line 2 breaks in Reflow.
+    XCTAssertEqual(
+      try reflowFlags(abAttributes: #"style="text-align:right""#, text1: "short", text2: "next", x1: 650, lrx1: 900),
+      try reflowFlags(abAttributes: #"rend="align(right)""#, text1: "short", text2: "next", x1: 650, lrx1: 900))
+    XCTAssertEqual(
+      try reflowFlags(abAttributes: #"style="text-align:right""#, text1: "short", text2: "next", x1: 650, lrx1: 900),
+      [false, true])
+
+    // CSS `direction:rtl` measures trailing room on the left even for Latin text.
+    XCTAssertEqual(
+      try reflowFlags(abAttributes: #"style="direction:rtl""#, text1: "short", text2: "next", x1: 650, lrx1: 900),
+      [false, true])
+    // Explicit `text-align:left` on RTL measures trailing room on the right (matching `align(left)`).
+    XCTAssertEqual(
+      try reflowFlags(
+        abAttributes: #"style="direction:rtl;text-align:left""#, text1: "שלום", text2: "עולם", x1: 100, lrx1: 350),
+      try reflowFlags(
+        abAttributes: #"rend="align(left)" style="direction:rtl""#, text1: "שלום", text2: "עולם", x1: 100, lrx1: 350))
+    XCTAssertEqual(
+      try reflowFlags(
+        abAttributes: #"style="direction:rtl;text-align:left""#, text1: "שלום", text2: "עולם", x1: 100, lrx1: 350),
+      [false, true])
+    // Full-width RTL line starting near left edge wraps into line 2 (no reflow break).
+    XCTAssertEqual(
+      try reflowFlags(abAttributes: #"style="direction:rtl""#, text1: "abcdef", text2: "longword", x1: 120, lrx1: 900),
+      [false, false])
+  }
+
+  func testRejectedOutOfBoundsChildFontSizeDoesNotSkewRelativeRemLengths() {
+    // Lower-bound rejection: 0.6em * 0.5em = 0.3em (< 0.5em floor); parent 0.6em stays active.
+    let smallParent = TEIRendition.tokens("font-size:0.6em")
+    let smallChild = TEIRendition.tokens(
+      "font-size:0.5em;text-indent:0.6rem;letter-spacing:0.3rem;margin-inline-start:1.2rem")
+    let smallCascaded = TEIRendition.cascade(smallParent, smallChild, .block(first: true))
+    let smallSetting = TEIRendition.Setting(smallCascaded)
+    XCTAssertEqual(smallSetting.length("font-size")?.value ?? -1, 0.6, accuracy: 1e-4)
+    XCTAssertEqual(smallSetting.length("text-indent")?.value ?? -1, 1.0, accuracy: 1e-4)
+    XCTAssertEqual(smallSetting.length("letter-spacing")?.value ?? -1, 0.5, accuracy: 1e-4)
+    XCTAssertEqual(smallSetting.length("margin-inline-start")?.value ?? -1, 2.0, accuracy: 1e-4)
+
+    // Upper-bound rejection: 2em * 4em = 8em (> 6em ceiling); parent 2em stays active.
+    let largeParent = TEIRendition.tokens("font-size:2em")
+    let largeChild = TEIRendition.tokens(
+      "font-size:4em;text-indent:2rem;letter-spacing:0.2rem;margin-inline-start:4rem")
+    let largeCascaded = TEIRendition.cascade(largeParent, largeChild, .block(first: true))
+    let largeSetting = TEIRendition.Setting(largeCascaded)
+    XCTAssertEqual(largeSetting.length("font-size")?.value ?? -1, 2.0, accuracy: 1e-4)
+    XCTAssertEqual(largeSetting.length("text-indent")?.value ?? -1, 1.0, accuracy: 1e-4)
+    XCTAssertEqual(largeSetting.length("letter-spacing")?.value ?? -1, 0.1, accuracy: 1e-4)
+    XCTAssertEqual(largeSetting.length("margin-inline-start")?.value ?? -1, 2.0, accuracy: 1e-4)
+  }
+
+  func testPrefixedTEIDocumentWithForeignDefaultNamespaceDeclaresValidTEIRenditions() {
+    let incoming = #"<rendition xml:id="r1" scheme="css">text-indent:2em</rendition>"#
+    let withTagsDecl = ##"""
+      <t:TEI xmlns="urn:other" xmlns:t="http://www.tei-c.org/ns/1.0">
+        <t:teiHeader><t:encodingDesc><t:tagsDecl/></t:encodingDesc></t:teiHeader>
+        <t:text><t:body><t:p rendition="#r1">Hello</t:p></t:body></t:text>
+      </t:TEI>
+      """##
+    let declared1 = TEIRendition.joining(incoming, into: withTagsDecl)
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(declared1), [], declared1)
+    XCTAssertEqual(TEIRendition.declarations(of: declared1)["r1"], "css:text-indent=2em")
+    XCTAssertTrue(TEIRendition.unresolvedReferences(in: declared1, declared: TEIRendition.renditions(of: declared1)).isEmpty)
+
+    // Without an existing teiHeader, synthesized wrappers must also be in the TEI namespace.
+    let withoutHeader = ##"""
+      <t:TEI xmlns="urn:other" xmlns:t="http://www.tei-c.org/ns/1.0">
+        <t:text><t:body><t:p rendition="#r1">Hello</t:p></t:body></t:text>
+      </t:TEI>
+      """##
+    let declared2 = TEIRendition.declaring(incoming, in: withoutHeader)
+    XCTAssertEqual(TEIParallel.validateWellFormedXML(declared2), [], declared2)
+    XCTAssertEqual(TEIRendition.declarations(of: declared2)["r1"], "css:text-indent=2em")
+    XCTAssertTrue(TEIRendition.unresolvedReferences(in: declared2, declared: TEIRendition.renditions(of: declared2)).isEmpty)
+  }
+
+  func testGridTemplateColumnsValidatesEncodesScalesAndDoesNotLeakToColumnChildren() {
+    XCTAssertTrue(TEIRendition.valid(property: "grid-template-columns", value: "16.4em 18.2em"))
+    XCTAssertFalse(TEIRendition.valid(property: "grid-template-columns", value: "16.4em,18.2em"))
+    XCTAssertFalse(TEIRendition.valid(property: "grid-template-columns", value: "1fr 1fr"))
+    XCTAssertFalse(TEIRendition.valid(property: "grid-template-columns", value: "0em 10em"))
+    XCTAssertFalse(TEIRendition.valid(property: "grid-template-columns", value: "129em 10em"))
+    XCTAssertFalse(TEIRendition.valid(property: "grid-template-columns", value: "repeat(2, 10em)"))
+
+    let tokens = TEIRendition.tokens("column-gap:1.8em;grid-template-columns:16.4em 18.2em")
+    XCTAssertEqual(tokens, "css:column-gap=1.8em css:grid-template-columns=16.4em,18.2em")
+    XCTAssertEqual(TEIRendition.columnTracks(of: tokens), "16.4em 18.2em")
+    XCTAssertEqual(
+      TEIRendition.css(from: tokens),
+      "column-gap:1.8em;grid-template-columns:16.4em 18.2em;"
+    )
+
+    let scaled = TEIRendition.tokens("font-size:0.5em;grid-template-columns:20em 16em")
+    XCTAssertEqual(TEIRendition.columnTracks(of: scaled), "10em 8em")
+
+    // Container tracks must not leak into child blocks or inline runs.
+    let childBlock = TEIRendition.cascade(tokens, TEIRendition.tokens("text-indent:1em"), .block(first: true))
+    XCTAssertNil(TEIRendition.columnTracks(of: childBlock))
+    XCTAssertNil(TEIRendition.columnTracks(of: TEIRendition.asInline(tokens)))
   }
 }

@@ -23,11 +23,14 @@
     public let type: String
     public let rendition: String
     public let surfaceRendition: String
+    /// Raw surface polygon vertices `[x1, y1, ...]` when the zone was declared
+    /// via `@points` (empty for rectangular `ulx`/`uly`/`lrx`/`lry` zones).
+    public let points: [Double]
 
     public init(
       id: String, ulx: Double, uly: Double, lrx: Double, lry: Double, surfaceULX: Double = 0,
       surfaceULY: Double = 0, surfaceLRX: Double = 1000, surfaceLRY: Double = 1000, type: String = "",
-      rendition: String = "", surfaceRendition: String = ""
+      rendition: String = "", surfaceRendition: String = "", points: [Double] = []
     ) {
       self.id = id
       self.ulx = ulx
@@ -41,6 +44,7 @@
       self.type = type
       self.rendition = rendition
       self.surfaceRendition = surfaceRendition
+      self.points = points
     }
 
     /// The region in normalized `[0, 1]` surface coordinates, computed via
@@ -54,10 +58,18 @@
         surfaceULX: surfaceULX, surfaceULY: surfaceULY, surfaceLRX: surfaceLRX, surfaceLRY: surfaceLRY)
     }
 
-    /// The region as a clockwise 4-corner normalized `[0, 1]` polygon
-    /// `[left, top, right, top, right, bottom, left, bottom]`, or `nil` when
-    /// `normalizedBox` is invalid.
+    /// The region as a 4-corner normalized `[0, 1]` polygon, retaining exact
+    /// skewed vertices when the zone was declared via 4-corner `@points`, or
+    /// `[left, top, right, top, right, bottom, left, bottom]` for rectangular
+    /// zones; `nil` when `normalizedBox` is invalid.
     public var normalizedPolygon: [Double]? {
+      if points.count == 8,
+        let normalized = TEIFacsimile.normalizedCoordinates(
+          points, surfaceULX: surfaceULX, surfaceULY: surfaceULY,
+          surfaceLRX: surfaceLRX, surfaceLRY: surfaceLRY)
+      {
+        return normalized
+      }
       guard let box = normalizedBox else { return nil }
       return [box.left, box.top, box.right, box.top, box.right, box.bottom, box.left, box.bottom]
     }
@@ -680,18 +692,43 @@
             if type == textBlockType { continue }
             if surfaceHasValidTextBlock && isValidLayoutZone(zone) { continue }
             let id = zone.attribute("xml:id")
-            guard !id.isEmpty, let ulx = finiteDouble(zone.attribute("ulx")), let uly = finiteDouble(zone.attribute("uly")),
+            guard !id.isEmpty else { continue }
+            if let ulx = finiteDouble(zone.attribute("ulx")), let uly = finiteDouble(zone.attribute("uly")),
               let lrx = finiteDouble(zone.attribute("lrx")), let lry = finiteDouble(zone.attribute("lry")),
               TEIZone.validPercent(
                 ulx: ulx, uly: uly, lrx: lrx, lry: lry,
                 surfaceULX: left, surfaceULY: top, surfaceLRX: right, surfaceLRY: bottom) != nil
-            else { continue }
-            surfaceBoxIDs.insert(id)
-            boxes.append(
-              TEIZone(
-                id: id, ulx: ulx, uly: uly, lrx: lrx, lry: lry, surfaceULX: left, surfaceULY: top, surfaceLRX: right,
-                surfaceLRY: bottom, type: type, rendition: zone.attribute("rendition"),
-                surfaceRendition: surfaceRendition))
+            {
+              surfaceBoxIDs.insert(id)
+              boxes.append(
+                TEIZone(
+                  id: id, ulx: ulx, uly: uly, lrx: lrx, lry: lry, surfaceULX: left, surfaceULY: top, surfaceLRX: right,
+                  surfaceLRY: bottom, type: type, rendition: zone.attribute("rendition"),
+                  surfaceRendition: surfaceRendition))
+            } else if let coords = parsePointPairs(zone.attribute("points")), coords.count >= 6,
+              normalizedCoordinates(
+                coords, surfaceULX: left, surfaceULY: top, surfaceLRX: right, surfaceLRY: bottom) != nil
+            {
+              var loX = coords[0], hiX = coords[0], loY = coords[1], hiY = coords[1]
+              for i in stride(from: 2, to: coords.count, by: 2) {
+                if coords[i] < loX { loX = coords[i] }
+                if coords[i] > hiX { hiX = coords[i] }
+                if coords[i + 1] < loY { loY = coords[i + 1] }
+                if coords[i + 1] > hiY { hiY = coords[i + 1] }
+              }
+              let ulx = max(left, loX), uly = max(top, loY)
+              let lrx = min(right, hiX), lry = min(bottom, hiY)
+              guard TEIZone.validPercent(
+                ulx: ulx, uly: uly, lrx: lrx, lry: lry,
+                surfaceULX: left, surfaceULY: top, surfaceLRX: right, surfaceLRY: bottom) != nil
+              else { continue }
+              surfaceBoxIDs.insert(id)
+              boxes.append(
+                TEIZone(
+                  id: id, ulx: ulx, uly: uly, lrx: lrx, lry: lry, surfaceULX: left, surfaceULY: top, surfaceLRX: right,
+                  surfaceLRY: bottom, type: type, rendition: zone.attribute("rendition"),
+                  surfaceRendition: surfaceRendition, points: coords))
+            }
           }
         }
         guard part != .boxes else { continue }
@@ -1543,7 +1580,7 @@
             id: newID, ulx: zone.ulx, uly: zone.uly, lrx: zone.lrx, lry: zone.lry,
             surfaceULX: zone.surfaceULX, surfaceULY: zone.surfaceULY, surfaceLRX: zone.surfaceLRX,
             surfaceLRY: zone.surfaceLRY, type: zone.type, rendition: zone.rendition,
-            surfaceRendition: zone.surfaceRendition)
+            surfaceRendition: zone.surfaceRendition, points: zone.points)
         }
         let mappedBlock = ownBlock.map { block -> TEITextBlock in
           let newBlockID = block.id.isEmpty ? "" : (idMap[block.id] ?? "")
@@ -2414,9 +2451,16 @@
         out += "<zone xml:id=\"\(XMLFormatter.escapingAttribute(zone.id))\""
         if !zone.type.isEmpty { out += " type=\"\(XMLFormatter.escapingAttribute(zone.type))\"" }
         if !zone.rendition.isEmpty { out += " rendition=\"\(XMLFormatter.escapingAttribute(zone.rendition))\"" }
-        out +=
-          " ulx=\"\(TEIZone.number(zone.ulx))\" uly=\"\(TEIZone.number(zone.uly))\""
-          + " lrx=\"\(TEIZone.number(zone.lrx))\" lry=\"\(TEIZone.number(zone.lry))\"/>"
+        if zone.points.count >= 6 {
+          let pts = stride(from: 0, to: zone.points.count - 1, by: 2).map {
+            TEIZone.number(zone.points[$0]) + "," + TEIZone.number(zone.points[$0 + 1])
+          }.joined(separator: " ")
+          out += " points=\"\(pts)\"/>"
+        } else {
+          out +=
+            " ulx=\"\(TEIZone.number(zone.ulx))\" uly=\"\(TEIZone.number(zone.uly))\""
+            + " lrx=\"\(TEIZone.number(zone.lrx))\" lry=\"\(TEIZone.number(zone.lry))\"/>"
+        }
       }
       if let textBlock {
         out += "<zone"

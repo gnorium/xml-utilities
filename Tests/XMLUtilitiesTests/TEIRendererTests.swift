@@ -2491,5 +2491,115 @@ final class TEIRendererTests: XCTestCase {
     XCTAssertEqual(crossPageLines[3].columnRend, "")
     XCTAssertEqual(crossPageLines[4].columnRend, "")
   }
+
+  func testCrossPageTablesStayStructuredAcrossRowCellAndSpanBoundaries() throws {
+    // 1. Split between rows
+    let betweenRowsXML = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+        <pb facs="https://example.org/iiif/t1/full/max/0/default.jpg"/>
+        <table type="contents">
+          <row role="label"><cell>Chapter</cell><cell>Page</cell></row>
+          <pb facs="https://example.org/iiif/t2/full/max/0/default.jpg"/>
+          <row><cell style="margin-inline-start:2em">Act I</cell><cell rend="align(right)">12</cell></row>
+        </table>
+      </body></text></TEI>
+      """#
+    let betweenPages = TEIRenderer.pages(in: betweenRowsXML)
+    XCTAssertEqual(betweenPages.count, 2)
+    guard case .table(let table1) = try XCTUnwrap(betweenPages[0].lines.first).kind,
+      case .table(let table2) = try XCTUnwrap(betweenPages[1].lines.first).kind
+    else { return XCTFail("Expected structured tables on both pages") }
+    XCTAssertEqual(table1.type, "contents")
+    XCTAssertEqual(table2.type, "contents")
+    XCTAssertEqual(table1.rows.count, 1)
+    XCTAssertTrue(table1.rows[0].cells[0].isLabel)
+    XCTAssertEqual(table2.rows.count, 1)
+    XCTAssertEqual(table2.rows[0].cells.count, 2)
+    XCTAssertEqual(table2.rows[0].cells[0].lines.map(\.text), ["Act I"])
+    XCTAssertTrue(table2.rows[0].cells[0].lines[0].rend.contains("css:margin-inline-start=2em"))
+    XCTAssertEqual(table2.rows[0].cells[1].lines.map(\.text), ["12"])
+    XCTAssertTrue(table2.rows[0].cells[1].lines[0].rend.contains("align(right)"))
+
+    // 2. Split inside a row and inside a spanning cell
+    let insideCellXML = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+        <pb facs="https://example.org/iiif/c1/full/max/0/default.jpg"/>
+        <table type="contents">
+          <row role="label">
+            <cell rows="2" cols="3" style="margin-inline-start:2em;text-indent:1em">Part one<pb facs="https://example.org/iiif/c2/full/max/0/default.jpg"/>Part two</cell>
+            <cell rend="align(right)">42</cell>
+          </row>
+        </table>
+      </body></text></TEI>
+      """#
+    let insidePages = TEIRenderer.pages(in: insideCellXML)
+    XCTAssertEqual(insidePages.count, 2)
+    guard case .table(let partA) = try XCTUnwrap(insidePages[0].lines.first).kind,
+      case .table(let partB) = try XCTUnwrap(insidePages[1].lines.first).kind
+    else { return XCTFail("Expected structured tables across spanning cell split") }
+    XCTAssertEqual(partA.type, "contents")
+    XCTAssertEqual(partB.type, "contents")
+    XCTAssertEqual(partA.rows[0].cells.count, 1)
+    XCTAssertEqual(partA.rows[0].cells[0].rows, 2)
+    XCTAssertEqual(partA.rows[0].cells[0].columns, 3)
+    XCTAssertTrue(partA.rows[0].cells[0].isLabel)
+    XCTAssertEqual(partB.rows[0].cells.count, 2)
+    XCTAssertEqual(partB.rows[0].cells[0].rows, 2)
+    XCTAssertEqual(partB.rows[0].cells[0].columns, 3)
+    XCTAssertTrue(partB.rows[0].cells[0].isLabel)
+    XCTAssertEqual(partB.rows[0].cells[0].lines.map(\.text), ["Part two"])
+    XCTAssertTrue(partB.rows[0].cells[0].lines[0].rend.contains("css:margin-inline-start=2em"))
+    XCTAssertFalse(partB.rows[0].cells[0].lines[0].rend.contains("text-indent"))
+    XCTAssertEqual(partB.rows[0].cells[1].lines.map(\.text), ["42"])
+    XCTAssertTrue(partB.rows[0].cells[1].lines[0].rend.contains("align(right)"))
+  }
+
+  func testColumnContinuationPartDoesNotLeakPastClosedParagraph() {
+    let lines = TEIRenderer.lines(in: "<p>one<cb/>two</p><p>after</p>")
+    XCTAssertEqual(lines.map(\.text), ["one", "two", "after"])
+    XCTAssertEqual(lines.map(\.part), ["I", "F", ""])
+    XCTAssertEqual(lines.map(\.column), [0, 1, 0])
+    XCTAssertTrue(lines[2].columnPath.isEmpty)
+
+    // Nested column scope inside a div restores the outer scope cleanly on exit.
+    let nested = TEIRenderer.lines(
+      in: #"<div style="column-gap:2em"><cb/><p>outer1<cb/>outer2</p><p>outer3</p></div><p>afterDiv</p>"#)
+    XCTAssertEqual(nested.map(\.text), ["outer1", "outer2", "outer3", "afterDiv"])
+    XCTAssertEqual(nested.map(\.part), ["I", "F", "", ""])
+    XCTAssertEqual(nested.map(\.column), [1, 2, 2, 0])
+    XCTAssertTrue(nested[3].columnPath.isEmpty)
+  }
+
+  func testTableRowAndCellRenditionSettingsCascadeAndInheritDirection() throws {
+    let xml = #"""
+      <div style="direction:rtl">
+        <table type="contents" style="font-size:1.25em">
+          <row rend="align(right)">
+            <cell style="margin-inline-start:2em">Entry<lb/>Continued</cell>
+            <cell rend="align(left)">99</cell>
+          </row>
+        </table>
+      </div>
+      """#
+    let lines = TEIRenderer.lines(in: xml)
+    guard case .table(let table) = try XCTUnwrap(lines.first).kind else {
+      return XCTFail("Expected table line")
+    }
+    let row = try XCTUnwrap(table.rows.first)
+    XCTAssertEqual(row.cells.count, 2)
+    let firstCellLines = row.cells[0].lines
+    XCTAssertEqual(firstCellLines.map(\.text), ["Entry", "Continued"])
+    for cellLine in firstCellLines {
+      XCTAssertTrue(cellLine.rend.contains("css:direction=rtl"), cellLine.rend)
+      XCTAssertTrue(cellLine.rend.contains("css:font-size=1.25em"), cellLine.rend)
+      XCTAssertTrue(cellLine.rend.contains("align(right)"), cellLine.rend)
+      XCTAssertTrue(cellLine.rend.contains("css:margin-inline-start=2em"), cellLine.rend)
+    }
+    let secondCellLine = try XCTUnwrap(row.cells[1].lines.first)
+    XCTAssertEqual(secondCellLine.text, "99")
+    XCTAssertTrue(secondCellLine.rend.contains("css:direction=rtl"), secondCellLine.rend)
+    XCTAssertTrue(secondCellLine.rend.contains("align(left)"), secondCellLine.rend)
+    XCTAssertFalse(secondCellLine.rend.contains("align(right)"), secondCellLine.rend)
+  }
 }
 

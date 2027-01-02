@@ -1,6 +1,19 @@
 #if SERVER
   import Foundation
 
+  /// Occurrence-aware identity of a page within a TEI document: its normalized
+  /// IIIF service ID plus its 0-based page ordinal (`TEIPage.pageIndex`),
+  /// keeping distinct cropped regions that share one IIIF service separate.
+  public struct TEIPageKey: Sendable, Hashable {
+    public let serviceID: String
+    public let pageIndex: Int
+
+    public init(serviceID: String, pageIndex: Int) {
+      self.serviceID = serviceID
+      self.pageIndex = pageIndex
+    }
+  }
+
   /// A stretch of a page's reading to set apart, counted as the quotes service
   /// counts a page (`TEIProjection`): a quote's sentence, and its word.
   public struct TEIHighlight: Sendable, Equatable, Hashable {
@@ -585,6 +598,14 @@
     private var symbolPrinted = false
     /// Set when traversal encounters nesting past `TEIMarkup.maxNestingDepth`.
     private var exceededNestingLimit = false
+    /// Scalar offset where an uninterrupted body continuation begins at page
+    /// start (no leading whitespace, block open, or breaking milestone in body).
+    private(set) var bodyOpenStartOffset: Int?
+    /// Scalar offset where an uninterrupted body token ends at page end
+    /// (no trailing whitespace, closed block, or breaking milestone in body).
+    private(set) var bodyOpenEndOffset: Int?
+    /// Whether any `.body` text or structural boundary has been seen yet.
+    private var bodyHasStarted = false
 
     /// A page's markup, as XML reads it: its line ends are line feeds.
     static func normalized(_ markup: String) -> String {
@@ -613,24 +634,46 @@
         scalars = []
         syntheticNoteIDs = []
         unclosedNoteIDs = []
+        bodyOpenStartOffset = nil
+        bodyOpenEndOffset = nil
+        bodyHasStarted = false
       }
     }
 
     /// A page's projection, from its markup and optional inherited ancestors.
-    static func of(markup: String, ancestors: [TEIMarkup.Ancestor] = []) -> TEIProjection {
-      TEIProjection(TEIMarkup.document(normalized(markup), ancestors: ancestors))
+    static func of(
+      markup: String, ancestors: [TEIMarkup.Ancestor] = [],
+      unclosedChoices: [TEIMarkup.ChoiceResolution] = []
+    ) -> TEIProjection {
+      TEIProjection(
+        TEIMarkup.document(
+          normalized(markup), ancestors: ancestors, unclosedChoices: unclosedChoices))
     }
 
-    private mutating func append(_ text: String) {
-      guard let last = text.unicodeScalars.last else { return }
+    private mutating func append(_ text: String, clearsBodyOpenEnd: Bool = true) {
+      guard let first = text.unicodeScalars.first, let last = text.unicodeScalars.last else { return }
+      if currentStream == .body {
+        if !bodyHasStarted {
+          if !first.properties.isWhitespace {
+            bodyOpenStartOffset = size
+          }
+          bodyHasStarted = true
+        }
+      }
       size += text.unicodeScalars.count
       scalars.append(contentsOf: text.unicodeScalars)
       endsLine = last == "\n"
       if text.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) { read = true }
+      if currentStream == .body && clearsBodyOpenEnd {
+        bodyOpenEndOffset = last.properties.isWhitespace ? nil : size
+      }
     }
 
-    private mutating func endLine() {
-      if endsLine == false { append("\n") }
+    private mutating func endLine(clearBodyOpenEnd: Bool = true) {
+      if endsLine == false { append("\n", clearsBodyOpenEnd: clearBodyOpenEnd) }
+      if clearBodyOpenEnd && currentStream == .body {
+        bodyOpenEndOffset = nil
+      }
     }
 
     /// A space before a formula's symbol, unless it is the first.
@@ -680,13 +723,40 @@
         defer { if pushedNoteID != nil { noteStack.removeLast() } }
         let start = size
         element.projectedStart = start
-        for (index, node) in element.children.enumerated() {
-          switch node {
-          case .text(let text):
-            element.projected[index] = .init(start: size, counted: true)
-            append(text)
-          case .element(let child):
-            visit(child, firstOfSpeech: false, inMath: false, canStayOpen: staysOpen, depth: depth + 1)
+        if element.isTEI && element.name == "choice" {
+          let choice = element.resolvedChoice()
+          if choice.hasSelectedBranch {
+            if let chosen = choice.selected {
+              for node in element.children {
+                if case .element(let child) = node, child !== chosen {
+                  leaveOut(child, depth: depth + 1)
+                }
+              }
+              visit(chosen, firstOfSpeech: false, inMath: false, canStayOpen: staysOpen, depth: depth + 1)
+            } else {
+              leaveOut(element, depth: depth)
+              return
+            }
+          } else {
+            for (index, node) in element.children.enumerated() {
+              switch node {
+              case .text(let text):
+                element.projected[index] = .init(start: size, counted: true)
+                append(text)
+              case .element(let child):
+                visit(child, firstOfSpeech: false, inMath: false, canStayOpen: staysOpen, depth: depth + 1)
+              }
+            }
+          }
+        } else {
+          for (index, node) in element.children.enumerated() {
+            switch node {
+            case .text(let text):
+              element.projected[index] = .init(start: size, counted: true)
+              append(text)
+            case .element(let child):
+              visit(child, firstOfSpeech: false, inMath: false, canStayOpen: staysOpen, depth: depth + 1)
+            }
           }
         }
         if size > start {
@@ -701,7 +771,7 @@
         if element.closedInFragment && element.isTEI
           && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name))
         {
-          endLine()
+          endLine(clearBodyOpenEnd: true)
         }
         return
       }
@@ -724,17 +794,27 @@
         return
       }
       if (element.isTEI && Self.excluded.contains(element.name))
-        || (inMath && element.isMathML && Self.mathSources.contains(element.name))
+        || (inMath && element.isMathML && (Self.mathSources.contains(element.name) || element.name == "mphantom"))
         || (element.isTEI && element.name == "formula"
           && !element.elements.contains { $0.isMathML && $0.name == "math" })
       {
         leaveOut(element, depth: depth)
         return
       }
-      if element.isTEI && Self.setApart.contains(element.name) { endLine() }
+      if element.isTEI && Self.setApart.contains(element.name) {
+        if currentStream == .body {
+          bodyHasStarted = true
+          bodyOpenEndOffset = nil
+        }
+        endLine(clearBodyOpenEnd: true)
+      }
       if (element.isTEI && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name)))
         || firstOfSpeech
       {
+        if currentStream == .body {
+          bodyHasStarted = true
+          bodyOpenEndOffset = nil
+        }
         tokenBoundaries.insert(size)
         startLine()
       }
@@ -761,9 +841,15 @@
       if element.isTEI && element.name == "formula" { symbolPrinted = false }
       switch element.name {
       case "gap" where element.isTEI:
-        append("\u{FFFC}")
+        if currentStream == .body { bodyHasStarted = true }
+        append("\u{FFFC}", clearsBodyOpenEnd: false)
+        if currentStream == .body { bodyOpenEndOffset = nil }
         element.projectedSynthetic = start..<size
       case "space" where element.isTEI:
+        if currentStream == .body {
+          bodyHasStarted = true
+          bodyOpenEndOffset = nil
+        }
         switch TEIRenderer.spaceMeasure(of: element) {
         case .lines, .length(_, vertical: true):
           tokenBoundaries.insert(size)
@@ -772,20 +858,44 @@
           element.projectedSynthetic = start..<size
         }
       case "cb" where element.isTEI:
-        if element.attribute("break") != "no" { tokenBoundaries.insert(size) }
+        if element.attribute("break") != "no" {
+          if currentStream == .body {
+            bodyHasStarted = true
+            bodyOpenEndOffset = nil
+          }
+          tokenBoundaries.insert(size)
+        }
       case "semantics" where inMath && Self.isMathGap(element):
         separate()
         start = size
         element.projectedStart = start
-        append("\u{FFFC}")
+        if currentStream == .body { bodyHasStarted = true }
+        append("\u{FFFC}", clearsBodyOpenEnd: false)
+        if currentStream == .body { bodyOpenEndOffset = nil }
         element.projectedSynthetic = start..<size
         leaveOut(element, at: start, depth: depth)
       case "lb" where element.isTEI, "pb" where element.isTEI:
         if element.name == "lb" { startLine() }
-        if element.attribute("break") != "no" { append("\n") }
+        if element.attribute("break") != "no" {
+          if currentStream == .body {
+            bodyHasStarted = true
+            bodyOpenEndOffset = nil
+          }
+          append("\n")
+        }
       case "choice" where element.isTEI:
-        if let chosen = element.choiceReading {
-          visit(chosen, canStayOpen: staysOpen, depth: depth + 1)
+        let choice = element.resolvedChoice()
+        if choice.hasSelectedBranch {
+          if let chosen = choice.selected {
+            for node in element.children {
+              if case .element(let child) = node, child !== chosen {
+                leaveOut(child, depth: depth + 1)
+              }
+            }
+            visit(chosen, canStayOpen: staysOpen, depth: depth + 1)
+          } else {
+            leaveOut(element, depth: depth)
+          }
         } else {
           for (index, node) in element.children.enumerated() {
             switch node {
@@ -882,7 +992,7 @@
       if (element.isTEI && (Self.lineStarts.contains(element.name) || Self.setApart.contains(element.name)))
         || firstOfSpeech
       {
-        endLine()
+        endLine(clearBodyOpenEnd: element.closedInFragment)
       }
       // What follows a figure starts a new line.
       if element.isTEI && Self.setApart.contains(element.name) { startLine() }
@@ -1041,7 +1151,7 @@
 
     /// Computes both the page's units and its leading body continuation once
     /// from one consistent stream-aware tokenization pass.
-    func analyze() -> Analysis {
+    func analyze(joinsPrevious: Bool = false, joinsNext: Bool = false) -> Analysis {
       func mergeRanges(_ input: [Range<Int>]) -> [Range<Int>] {
         let nonEmpty: [Range<Int>] = input.filter { !$0.isEmpty }.sorted { (a: Range<Int>, b: Range<Int>) -> Bool in
           if a.lowerBound != b.lowerBound { return a.lowerBound < b.lowerBound }
@@ -1205,6 +1315,24 @@
           continuationEnds = false
           continue
         }
+        if !startedContinuation && joinsPrevious, let openStart = bodyOpenStartOffset,
+          !item.isPunctuationOnly, item.range.lowerBound == openStart
+        {
+          continuationRanges.append(item.range)
+          continuationText += text(item.range)
+          continuationItems.insert(itemIndex)
+          startedContinuation = true
+          if item.part == "I" || item.part == "M" {
+            continuationEnds = false
+            continue
+          }
+          if joinsNext, let openEnd = bodyOpenEndOffset, item.range.upperBound == openEnd {
+            continuationEnds = false
+          } else {
+            continuationEnds = true
+          }
+          break
+        }
         if item.isPunctuationOnly { continue }
         continuationEnds = true
         break
@@ -1261,6 +1389,17 @@
       // dangling non-body `part="I|M"` consume the next page's body fragment.
       for (stream, openIdx) in openByStream where stream != .body {
         found[openIdx].runsOn = false
+      }
+      if joinsNext, let openEnd = bodyOpenEndOffset,
+        let lastBodyIdx = found.lastIndex(where: { $0.stream == .body })
+      {
+        let lastUnit = found[lastBodyIdx]
+        if let lastRange = lastUnit.ranges.last, lastRange.upperBound == openEnd,
+          lastUnit.element != "pc",
+          !lastUnit.element.isEmpty || !isPunctuationOnlyLooseToken(lastRange)
+        {
+          found[lastBodyIdx].runsOn = true
+        }
       }
       return Analysis(units: found, leadingContinuation: leading)
     }
@@ -1364,6 +1503,17 @@
       self.word = word
       self.surface = surface
       self.morphemeID = morphemeID
+    }
+
+    public static func == (lhs: TEIWordPosition, rhs: TEIWordPosition) -> Bool {
+      guard lhs.line == rhs.line, lhs.word == rhs.word, lhs.surface == rhs.surface else {
+        return false
+      }
+      switch (lhs.morphemeID, rhs.morphemeID) {
+      case (nil, nil): return true
+      case (let a?, let b?): return XMLFormatter.bytesEqual(a, b)
+      default: return false
+      }
     }
   }
 
@@ -1572,18 +1722,145 @@
       }
     }
 
-    /// Resolve the IDs in a filed quote on `frameID` within `pages`, joining
-    /// any cross-page broken-word continuation across following pages.
+    /// Stable occurrence-scoped key used in `[String: [TEIHighlight]]` maps
+    /// when multiple pages share one IIIF image service ID.
+    public static func occurrenceHighlightKey(serviceID: String, pageIndex: Int) -> String {
+      "page:\(pageIndex):\(serviceID)"
+    }
+
+    /// Resolves the highlights targeting `page` from a `[String: [TEIHighlight]]`
+    /// map, checking occurrence-scoped keys (`occurrenceHighlightKey`), exact
+    /// facsimile URL keys, and (when `serviceCount <= 1`) bare IIIF service IDs.
+    public static func highlights(
+      for page: TEIPage, in map: [String: [TEIHighlight]], serviceCount: Int = 1
+    ) -> [TEIHighlight] {
+      highlights(
+        forService: serviceID(ofFacsimile: page.facsimileURL),
+        pageIndex: page.pageIndex ?? 0,
+        facsimileURL: page.facsimileURL,
+        in: map,
+        serviceCount: serviceCount)
+    }
+
+    /// Resolves highlights for a specific `(serviceID, pageIndex)` occurrence
+    /// from a `[String: [TEIHighlight]]` map.
+    public static func highlights(
+      forService serviceID: String, pageIndex: Int, facsimileURL: String = "",
+      in map: [String: [TEIHighlight]], serviceCount: Int = 1
+    ) -> [TEIHighlight] {
+      guard !map.isEmpty else { return [] }
+      if let scoped = map[occurrenceHighlightKey(serviceID: serviceID, pageIndex: pageIndex)], !scoped.isEmpty {
+        return scoped
+      }
+      if !facsimileURL.isEmpty, facsimileURL != serviceID,
+        let exact = map[facsimileURL], !exact.isEmpty
+      {
+        return exact
+      }
+      if serviceCount <= 1, let bare = map[serviceID], !bare.isEmpty {
+        return bare
+      }
+      return []
+    }
+
+    static func pageKeys(of pages: [TEIPage]) -> [TEIPageKey] {
+      var seen: Set<Int> = []
+      var distinct = true
+      for page in pages {
+        guard let idx = page.pageIndex, seen.insert(idx).inserted else {
+          distinct = false
+          break
+        }
+      }
+      if distinct {
+        return pages.map {
+          TEIPageKey(serviceID: serviceID(ofFacsimile: $0.facsimileURL), pageIndex: $0.pageIndex ?? 0)
+        }
+      }
+      return pages.enumerated().map {
+        TEIPageKey(serviceID: serviceID(ofFacsimile: $0.element.facsimileURL), pageIndex: $0.offset)
+      }
+    }
+
+    private static func resolvePagePosition(
+      in pages: [TEIPage], keys: [TEIPageKey], frameID: String, pageIndex: Int?
+    ) -> Int? {
+      if let pageIndex {
+        let normalized = serviceID(ofFacsimile: frameID)
+        if let exactOrdinal = keys.firstIndex(where: { $0.pageIndex == pageIndex }) {
+          let page = pages[exactOrdinal]
+          if keys[exactOrdinal].serviceID == frameID || page.facsimileURL == frameID
+            || (!normalized.isEmpty && keys[exactOrdinal].serviceID == normalized)
+          {
+            return exactOrdinal
+          }
+          return nil
+        }
+        if pages.indices.contains(pageIndex) {
+          let page = pages[pageIndex]
+          if keys[pageIndex].serviceID == frameID || page.facsimileURL == frameID
+            || (!normalized.isEmpty && keys[pageIndex].serviceID == normalized)
+          {
+            return pageIndex
+          }
+        }
+        return nil
+      }
+      // Exact facsimile URL match before normalized service ID so cropped
+      // IIIF regions sharing one service target their own page directly.
+      if let exactURL = pages.firstIndex(where: { $0.facsimileURL == frameID }) {
+        return exactURL
+      }
+      if let exactService = keys.firstIndex(where: { $0.serviceID == frameID }) {
+        return exactService
+      }
+      let normalized = serviceID(ofFacsimile: frameID)
+      if !normalized.isEmpty, let normService = keys.firstIndex(where: { $0.serviceID == normalized }) {
+        return normService
+      }
+      return nil
+    }
+
+    private static func stringKeyedHighlights(
+      _ keyed: [TEIPageKey: [TEIHighlight]], in pages: [TEIPage]
+    ) -> [String: [TEIHighlight]] {
+      var serviceCounts: [String: Int] = [:]
+      serviceCounts.reserveCapacity(pages.count)
+      for page in pages {
+        serviceCounts[serviceID(ofFacsimile: page.facsimileURL), default: 0] += 1
+      }
+      var out: [String: [TEIHighlight]] = [:]
+      out.reserveCapacity(keyed.count)
+      for (key, marks) in keyed {
+        let dictKey = (serviceCounts[key.serviceID] ?? 0) > 1
+          ? occurrenceHighlightKey(serviceID: key.serviceID, pageIndex: key.pageIndex)
+          : key.serviceID
+        out[dictKey, default: []].append(contentsOf: marks)
+      }
+      return out
+    }
+
+    /// Resolve the IDs in a filed quote on `frameID` (optionally pinned to
+    /// `pageIndex`) within `pages`, joining any cross-page broken-word
+    /// continuation across following pages.
     public static func quoteSpans(
-      of ids: [String], in pages: [TEIPage], frameID: String
+      of ids: [String], in pages: [TEIPage], frameID: String, pageIndex: Int? = nil
     ) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
-      guard let at = pages.firstIndex(where: { serviceID(ofFacsimile: $0.facsimileURL) == frameID }) else {
+      let keys = pageKeys(of: pages)
+      guard let at = resolvePagePosition(in: pages, keys: keys, frameID: frameID, pageIndex: pageIndex) else {
         return nil
       }
       return resolveQuoteSpans(of: ids, on: pages[at]) { offset in
         let target = at + offset
         return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
       }
+    }
+
+    /// Resolve the IDs in a filed quote on a specific `TEIPageKey` within `pages`.
+    public static func quoteSpans(
+      of ids: [String], in pages: [TEIPage], page: TEIPageKey
+    ) -> [(start: TEIWordPosition, end: TEIWordPosition)]? {
+      quoteSpans(of: ids, in: pages, frameID: page.serviceID, pageIndex: page.pageIndex)
     }
 
     /// A page's words as a quote's anchor counts them
@@ -1742,16 +2019,40 @@
       in pages: [TEIPage]
     ) -> Bool {
       guard spans.count > 1 else { return true }
-      var indexByID: [String: Int] = [:]
-      indexByID.reserveCapacity(pages.count)
-      for (i, page) in pages.enumerated() {
-        let id = serviceID(ofFacsimile: page.facsimileURL)
-        if indexByID[id] == nil { indexByID[id] = i }
-      }
+      let keys = pageKeys(of: pages)
       let ordinals = sentenceStreamOrdinals(in: pages)
       for (before, after) in zip(spans, spans.dropFirst()) {
-        guard let last = indexByID[before.endFrameID ?? before.startFrameID],
-          let next = indexByID[after.startFrameID], next >= last,
+        guard
+          let last = resolvePagePosition(
+            in: pages, keys: keys, frameID: before.endFrameID ?? before.startFrameID, pageIndex: nil),
+          let next = resolvePagePosition(in: pages, keys: keys, frameID: after.startFrameID, pageIndex: nil),
+          next >= last,
+          let closing = ordinals[last][before.end],
+          let opening = ordinals[next][after.start]
+        else { return false }
+        guard closing.stream == opening.stream, opening.ordinal == closing.ordinal + 1 else {
+          return false
+        }
+      }
+      return true
+    }
+
+    /// Occurrence-aware overload of `areConsecutiveSentences` keyed by `TEIPageKey`.
+    public static func areConsecutiveSentences(
+      _ spans: [(startPage: TEIPageKey, start: TEIWordPlace, endPage: TEIPageKey?, end: TEIWordPlace)],
+      in pages: [TEIPage]
+    ) -> Bool {
+      guard spans.count > 1 else { return true }
+      let keys = pageKeys(of: pages)
+      let ordinals = sentenceStreamOrdinals(in: pages)
+      for (before, after) in zip(spans, spans.dropFirst()) {
+        let endKey = before.endPage ?? before.startPage
+        guard
+          let last = resolvePagePosition(
+            in: pages, keys: keys, frameID: endKey.serviceID, pageIndex: endKey.pageIndex),
+          let next = resolvePagePosition(
+            in: pages, keys: keys, frameID: after.startPage.serviceID, pageIndex: after.startPage.pageIndex),
+          next >= last,
           let closing = ordinals[last][before.end],
           let opening = ordinals[next][after.start]
         else { return false }
@@ -1842,15 +2143,37 @@
     /// not among `pages`, or a word is not there or reads otherwise than its
     /// surface: nothing is highlighted rather than the wrong words.
     ///
+    /// Occurrence-aware highlights for a single quote span, keyed by `TEIPageKey`.
+    public static func quoteHighlights(
+      in pages: [TEIPage], page: TEIPageKey, start: TEIWordPosition, end: TEIWordPosition,
+      endPage: TEIPageKey? = nil
+    ) -> [TEIPageKey: [TEIHighlight]]? {
+      quoteHighlights(
+        in: pages, frameID: page.serviceID, spans: [(start, end)],
+        endFrameID: endPage?.serviceID, pageIndex: page.pageIndex, endPageIndex: endPage?.pageIndex)
+    }
+
+    /// Occurrence-aware highlights for one or more quote spans on `page`, keyed by `TEIPageKey`.
+    public static func quoteHighlights(
+      in pages: [TEIPage], page: TEIPageKey, spans: [(start: TEIWordPosition, end: TEIWordPosition)],
+      endPage: TEIPageKey? = nil
+    ) -> [TEIPageKey: [TEIHighlight]]? {
+      quoteHighlights(
+        in: pages, frameID: page.serviceID, spans: spans,
+        endFrameID: endPage?.serviceID, pageIndex: page.pageIndex, endPageIndex: endPage?.pageIndex)
+    }
+
     /// A quote that runs onto the next image (`endFrameID`, the page after
     /// `frameID`) ends on that page: its words from `start` to the first
     /// page's end and from the next page's start to `end`, highlighted on
     /// both.
     public static func quote(
       in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition,
-      endFrameID: String? = nil
+      endFrameID: String? = nil, pageIndex: Int? = nil, endPageIndex: Int? = nil
     ) -> [String: [TEIHighlight]]? {
-      quote(in: pages, frameID: frameID, spans: [(start, end)], endFrameID: endFrameID)
+      quote(
+        in: pages, frameID: frameID, spans: [(start, end)],
+        endFrameID: endFrameID, pageIndex: pageIndex, endPageIndex: endPageIndex)
     }
 
     /// All selected forms on one page. Share the projection, its word
@@ -1858,11 +2181,51 @@
     /// the selection as a whole cannot stand for the filed evidence.
     public static func quote(
       in pages: [TEIPage], frameID: String, spans: [(start: TEIWordPosition, end: TEIWordPosition)],
-      endFrameID: String? = nil
+      endFrameID: String? = nil, pageIndex: Int? = nil, endPageIndex: Int? = nil
     ) -> [String: [TEIHighlight]]? {
+      guard
+        let keyed = quoteHighlights(
+          in: pages, frameID: frameID, spans: spans,
+          endFrameID: endFrameID, pageIndex: pageIndex, endPageIndex: endPageIndex)
+      else { return nil }
+      return stringKeyedHighlights(keyed, in: pages)
+    }
+
+    private static func quoteHighlights(
+      in pages: [TEIPage], frameID: String, spans: [(start: TEIWordPosition, end: TEIWordPosition)],
+      endFrameID: String?, pageIndex: Int?, endPageIndex: Int?
+    ) -> [TEIPageKey: [TEIHighlight]]? {
       guard !spans.isEmpty else { return nil }
-      let ids = pages.map { serviceID(ofFacsimile: $0.facsimileURL) }
-      guard let at = ids.firstIndex(of: frameID) else { return nil }
+      let keys = pageKeys(of: pages)
+      guard let at = resolvePagePosition(in: pages, keys: keys, frameID: frameID, pageIndex: pageIndex) else {
+        return nil
+      }
+      let startKey = keys[at]
+      let resolvedEndPos: Int?
+      if let endPageIndex {
+        guard
+          let endPos = resolvePagePosition(
+            in: pages, keys: keys, frameID: endFrameID ?? frameID, pageIndex: endPageIndex)
+        else { return nil }
+        resolvedEndPos = endPos
+      } else if let endFrameID {
+        if endFrameID == frameID || endFrameID == pages[at].facsimileURL {
+          resolvedEndPos = at
+        } else {
+          let normalizedEnd = serviceID(ofFacsimile: endFrameID)
+          if at + 1 < pages.count,
+            pages[at + 1].facsimileURL == endFrameID || keys[at + 1].serviceID == endFrameID
+              || (!normalizedEnd.isEmpty && keys[at + 1].serviceID == normalizedEnd)
+          {
+            resolvedEndPos = at + 1
+          } else {
+            return nil
+          }
+        }
+      } else {
+        resolvedEndPos = nil
+      }
+      let isCrossPage = resolvedEndPos != nil && resolvedEndPos != at
       // A quote normally needs only its own leaf. A broken word or an
       // explicitly continued sentence can take us beyond its two neighbours.
       let projection = pages[at].projection
@@ -1990,20 +2353,21 @@
         return earlier.reversed() + [(startPage, ownSentence)] + later
       }
       let here = ordered(at)
-      func marks(from start: TEIWordPosition, to end: TEIWordPosition) -> [String: [TEIHighlight]]? {
+      func marks(from start: TEIWordPosition, to end: TEIWordPosition) -> [TEIPageKey: [TEIHighlight]]? {
         if start.morphemeID != nil || end.morphemeID != nil {
-          guard start == end, endFrameID == nil || endFrameID == frameID else { return nil }
+          guard start == end, !isCrossPage else { return nil }
         }
-        if let endFrameID, endFrameID != frameID {
-          guard at + 1 < ids.count, ids[at + 1] == endFrameID, let first = located(start, on: at),
+        if isCrossPage {
+          guard resolvedEndPos == at + 1, at + 1 < keys.count, let first = located(start, on: at),
             let last = located(end, on: at + 1)
           else { return nil }
+          let endKey = keys[at + 1]
           let next = pages[at + 1].projection
           let nextWordIndex = pages[at + 1].wordIndex
           // Apply stream-specific span subtraction to every participating page,
           // following only the explicit sentence-part chain when one links both
           // endpoints.
-          var highlights: [String: [TEIHighlight]] = [:]
+          var highlights: [TEIPageKey: [TEIHighlight]] = [:]
           let firstAnchor = first.unit.ranges[0]
           let firstStart = firstAnchor.lowerBound
           let firstEnd = first.unit.ranges[first.unit.ranges.count - 1].upperBound
@@ -2039,7 +2403,7 @@
                 for: entry.sentence.stream, in: entry.sentence.range, protecting: protected)
               let sentenceParts = subtractIntervening(excluded, from: entry.sentence.range, in: entryProj.scalars)
               for part in sentenceParts where !part.isEmpty {
-                highlights[ids[entry.page], default: []].append(.init(part, kind: .sentence))
+                highlights[keys[entry.page], default: []].append(.init(part, kind: .sentence))
               }
               if entry.page == at {
                 openingSentenceRanges.append(contentsOf: sentenceParts)
@@ -2048,10 +2412,10 @@
               }
             }
             for range in clip(coalesceAdjacent(openingSentenceRanges), to: firstStart..<projection.size) {
-              highlights[frameID, default: []].append(.init(range, kind: .title))
+              highlights[startKey, default: []].append(.init(range, kind: .title))
             }
             for range in clip(coalesceAdjacent(closingSentenceRanges), to: 0..<lastEnd) {
-              highlights[endFrameID, default: []].append(.init(range, kind: .title))
+              highlights[endKey, default: []].append(.init(range, kind: .title))
             }
           } else {
             let firstFrom =
@@ -2084,17 +2448,17 @@
               nextWordIndex.excludedSpans(
                 for: last.unit.stream, in: lastTitleEnv, protecting: [lastStart..<lastEnd]),
               from: lastTitleEnv, in: next.scalars)
-            highlights[frameID] =
+            highlights[startKey] =
               firstSentenceParts.map { .init($0, kind: .sentence) }
               + firstTitleParts.map { .init($0, kind: .title) }
-            highlights[endFrameID] =
+            highlights[endKey] =
               lastSentenceParts.map { .init($0, kind: .sentence) }
               + lastTitleParts.map { .init($0, kind: .title) }
           }
           for continuation in last.pageRanges where continuation.pageOffset > 0 {
             let pageIdx = at + 1 + continuation.pageOffset
             guard pages.indices.contains(pageIdx) else { break }
-            let targetID = ids[pageIdx]
+            let targetKey = keys[pageIdx]
             let contProj = pages[pageIdx].projection
             let contWordIndex = pages[pageIdx].wordIndex
             for range in continuation.ranges {
@@ -2102,7 +2466,7 @@
                 contWordIndex.excludedSpans(for: last.unit.stream, in: range, protecting: [range]),
                 from: range, in: contProj.scalars)
               for part in parts where !part.isEmpty {
-                highlights[targetID, default: []].append(.init(part, kind: .title))
+                highlights[targetKey, default: []].append(.init(part, kind: .title))
               }
             }
           }
@@ -2134,7 +2498,7 @@
           continuationPages = last.pageRanges.filter { $0.pageOffset > 0 }
         }
         guard let firstTitle = titleRanges.first, let lastTitle = titleRanges.last else { return nil }
-        var highlights: [String: [TEIHighlight]] = [:]
+        var highlights: [TEIPageKey: [TEIHighlight]] = [:]
         var usedExplicitSentence = false
         let holdingAll = pageWordIndex.smallestSentenceIndex(enclosingAll: titleRanges)
         var chain: [(page: Int, sentence: TEIProjection.Sentence)]?
@@ -2168,7 +2532,7 @@
             let excluded = entryWordIndex.excludedSpans(for: entry.sentence.stream, in: entry.sentence.range)
             for part in subtractIntervening(excluded, from: entry.sentence.range, in: entryProj.scalars)
             where !part.isEmpty {
-              highlights[ids[entry.page], default: []].append(.init(part, kind: .sentence))
+              highlights[keys[entry.page], default: []].append(.init(part, kind: .sentence))
             }
           }
         } else {
@@ -2182,18 +2546,18 @@
             for: first.unit.stream, in: fallbackRange, protecting: titleRanges)
           for part in subtractIntervening(excluded, from: fallbackRange, in: projection.scalars)
           where !part.isEmpty {
-            highlights[frameID, default: []].append(.init(part, kind: .sentence))
+            highlights[startKey, default: []].append(.init(part, kind: .sentence))
           }
         }
         for title in titleRanges {
-          highlights[frameID, default: []].append(.init(title, kind: .title))
+          highlights[startKey, default: []].append(.init(title, kind: .title))
         }
         for continuation in continuationPages {
           let pageIdx = at + continuation.pageOffset
           guard pages.indices.contains(pageIdx), !continuation.ranges.isEmpty else { continue }
-          let targetID = ids[pageIdx]
+          let targetKey = keys[pageIdx]
           if !usedExplicitSentence,
-            !(highlights[targetID]?.contains(where: { $0.kind == .sentence }) ?? false),
+            !(highlights[targetKey]?.contains(where: { $0.kind == .sentence }) ?? false),
             let contFirst = continuation.ranges.first, let contLast = continuation.ranges.last
           {
             let contProj = pages[pageIdx].projection
@@ -2208,23 +2572,23 @@
               for: .body, in: contRange, protecting: continuation.ranges)
             for part in subtractIntervening(excluded, from: contRange, in: contProj.scalars)
             where !part.isEmpty {
-              highlights[targetID, default: []].append(.init(part, kind: .sentence))
+              highlights[targetKey, default: []].append(.init(part, kind: .sentence))
             }
           }
           for range in continuation.ranges {
-            highlights[targetID, default: []].append(.init(range, kind: .title))
+            highlights[targetKey, default: []].append(.init(range, kind: .title))
           }
         }
         return highlights
       }
       if spans.count == 1 { return marks(from: spans[0].start, to: spans[0].end) }
-      var highlights: [String: [TEIHighlight]] = [:]
-      var seenByFrame: [String: Set<TEIHighlight>] = [:]
+      var highlights: [TEIPageKey: [TEIHighlight]] = [:]
+      var seenByKey: [TEIPageKey: Set<TEIHighlight>] = [:]
       for span in spans {
         guard let own = marks(from: span.start, to: span.end) else { return nil }
-        for (id, ranges) in own {
-          for mark in ranges where seenByFrame[id, default: []].insert(mark).inserted {
-            highlights[id, default: []].append(mark)
+        for (key, ranges) in own {
+          for mark in ranges where seenByKey[key, default: []].insert(mark).inserted {
+            highlights[key, default: []].append(mark)
           }
         }
       }
@@ -2259,24 +2623,67 @@
     /// Empty where the anchor no longer reads. The gloss title follows the
     /// word marks, even when the anchor predates explicit forms.
     public static func quoteWords(
-      in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition, endFrameID: String? = nil
+      in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition,
+      endFrameID: String? = nil, pageIndex: Int? = nil, endPageIndex: Int? = nil
     ) -> [(frameID: String, word: TEIWord, isTitle: Bool)] {
-      guard let highlights = quote(in: pages, frameID: frameID, start: start, end: end, endFrameID: endFrameID)
+      guard
+        let highlights = quoteHighlights(
+          in: pages, frameID: frameID, spans: [(start, end)],
+          endFrameID: endFrameID, pageIndex: pageIndex, endPageIndex: endPageIndex)
       else { return [] }
+      let keys = pageKeys(of: pages)
       var found: [(frameID: String, word: TEIWord, isTitle: Bool)] = []
-      for (pageIndex, page) in pages.enumerated() {
-        let id = serviceID(ofFacsimile: page.facsimileURL)
-        let sentences = coalesceAdjacent((highlights[id] ?? []).filter { $0.kind == .sentence }.map(\.range))
+      for (pos, page) in pages.enumerated() {
+        let key = keys[pos]
+        guard let pageMarks = highlights[key], !pageMarks.isEmpty else { continue }
+        let sentences = coalesceAdjacent(pageMarks.filter { $0.kind == .sentence }.map(\.range))
         guard !sentences.isEmpty else { continue }
-        let titles = coalesceAdjacent((highlights[id] ?? []).filter { $0.kind == .title }.map(\.range))
+        let titles = coalesceAdjacent(pageMarks.filter { $0.kind == .title }.map(\.range))
         for unit in page.units where unitOverlapsMerged(unit, in: sentences) {
           let resolved = resolveWord(unit) { offset in
-            let target = pageIndex + offset
+            let target = pos + offset
             return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
           }
           found.append(
             (
-              id,
+              key.serviceID,
+              TEIWord(
+                place: .init(line: unit.line, word: unit.number), surface: resolved.surface, element: unit.element,
+                lemma: unit.lemma, morphology: unit.msd, language: unit.language, wordClass: unit.wordClass,
+                zones: unit.zones, id: unit.id),
+              unitOverlapsMerged(unit, in: titles)
+            ))
+        }
+      }
+      return found
+    }
+
+    /// Occurrence-aware `quoteWords` keyed by `TEIPageKey`.
+    public static func quoteWords(
+      in pages: [TEIPage], page: TEIPageKey, start: TEIWordPosition, end: TEIWordPosition,
+      endPage: TEIPageKey? = nil
+    ) -> [(page: TEIPageKey, word: TEIWord, isTitle: Bool)] {
+      guard
+        let highlights = quoteHighlights(
+          in: pages, frameID: page.serviceID, spans: [(start, end)],
+          endFrameID: endPage?.serviceID, pageIndex: page.pageIndex, endPageIndex: endPage?.pageIndex)
+      else { return [] }
+      let keys = pageKeys(of: pages)
+      var found: [(page: TEIPageKey, word: TEIWord, isTitle: Bool)] = []
+      for (pos, item) in pages.enumerated() {
+        let key = keys[pos]
+        guard let pageMarks = highlights[key], !pageMarks.isEmpty else { continue }
+        let sentences = coalesceAdjacent(pageMarks.filter { $0.kind == .sentence }.map(\.range))
+        guard !sentences.isEmpty else { continue }
+        let titles = coalesceAdjacent(pageMarks.filter { $0.kind == .title }.map(\.range))
+        for unit in item.units where unitOverlapsMerged(unit, in: sentences) {
+          let resolved = resolveWord(unit) { offset in
+            let target = pos + offset
+            return pages.indices.contains(target) ? pages[target].leadingContinuation : nil
+          }
+          found.append(
+            (
+              key,
               TEIWord(
                 place: .init(line: unit.line, word: unit.number), surface: resolved.surface, element: unit.element,
                 lemma: unit.lemma, morphology: unit.msd, language: unit.language, wordClass: unit.wordClass,
@@ -2293,25 +2700,29 @@
     /// ownership and explicit cross-page sentence continuation as the reader.
     /// No unseen text is added.
     public static func surroundingSentence(
-      in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition
+      in pages: [TEIPage], frameID: String, start: TEIWordPosition, end: TEIWordPosition,
+      pageIndex: Int? = nil
     ) -> String? {
-      guard let highlights = quote(in: pages, frameID: frameID, start: start, end: end) else {
-        return nil
-      }
-      // `quote` already emits `.title` highlights for all component ranges on
-      // every participating page, including leading cross-page continuations
-      // computed from the single canonical `leadingContinuation`.
+      guard
+        let highlights = quoteHighlights(
+          in: pages, frameID: frameID, spans: [(start, end)],
+          endFrameID: nil, pageIndex: pageIndex, endPageIndex: nil)
+      else { return nil }
+      // `quoteHighlights` already emits `.title` highlights for all component
+      // ranges on every participating page, including leading cross-page
+      // continuations computed from the single canonical `leadingContinuation`.
       let excludedByPage = highlights.mapValues {
         coalesceAdjacent($0.filter { $0.kind == .title }.map(\.range))
       }
+      let keys = pageKeys(of: pages)
       var parts: [String] = []
-      var seenIDs: Set<String> = []
-      for page in pages {
-        let id = serviceID(ofFacsimile: page.facsimileURL)
-        guard seenIDs.insert(id).inserted, let marked = highlights[id] else { continue }
+      var seenKeys: Set<TEIPageKey> = []
+      for (pos, page) in pages.enumerated() {
+        let key = keys[pos]
+        guard seenKeys.insert(key).inserted, let marked = highlights[key] else { continue }
         let projection = page.projection
         let scalars = projection.scalars
-        let excluded = excludedByPage[id] ?? []
+        let excluded = excludedByPage[key] ?? []
         for sentence in marked where sentence.kind == .sentence {
           let lower = max(0, sentence.range.lowerBound)
           let upper = min(scalars.count, sentence.range.upperBound)
@@ -2349,14 +2760,41 @@
       return context.isEmpty ? nil : context
     }
 
+    /// Occurrence-aware `surroundingSentence` keyed by `TEIPageKey`.
+    public static func surroundingSentence(
+      in pages: [TEIPage], page: TEIPageKey, start: TEIWordPosition, end: TEIWordPosition
+    ) -> String? {
+      surroundingSentence(in: pages, frameID: page.serviceID, start: start, end: end, pageIndex: page.pageIndex)
+    }
+
     /// A document cut down to the pages around one: the page reading
-    /// `serviceID` and up to `radius` pages either side, each page's markup
-    /// exactly as the whole document has it (so offsets counted in a page
-    /// hold in the excerpt) and carrying ONLY the `<surface>` element(s)
-    /// referenced by the included pages. Nil when no page reads that image.
-    public static func excerpt(of xml: String, around serviceID: String, radius: Int = 1) -> String? {
+    /// `serviceID` (optionally pinned to `pageIndex`) and up to `radius` pages
+    /// either side, each page's markup exactly as the whole document has it
+    /// (so offsets counted in a page hold in the excerpt) and carrying ONLY
+    /// the `<surface>` element(s) referenced by the included pages. Nil when
+    /// no page reads that image.
+    public static func excerpt(
+      of xml: String, around serviceID: String, pageIndex: Int? = nil, radius: Int = 1
+    ) -> String? {
       let index = buildPageRangeIndex(in: xml)
-      guard index.hasText, let at = index.serviceToIndex[serviceID] else { return nil }
+      guard index.hasText, !serviceID.isEmpty else { return nil }
+      let at: Int
+      if let pageIndex {
+        let normalized = Self.serviceID(ofFacsimile: serviceID)
+        guard index.ranges.indices.contains(pageIndex),
+          index.ranges[pageIndex].serviceID == serviceID || index.ranges[pageIndex].facsimileURL == serviceID
+            || (!normalized.isEmpty && index.ranges[pageIndex].serviceID == normalized)
+        else { return nil }
+        at = pageIndex
+      } else if let exactURL = index.ranges.firstIndex(where: { $0.facsimileURL == serviceID }) {
+        at = exactURL
+      } else if let byService = index.serviceToIndex[serviceID] {
+        at = byService
+      } else {
+        let normalized = Self.serviceID(ofFacsimile: serviceID)
+        guard !normalized.isEmpty, let byNormalized = index.serviceToIndex[normalized] else { return nil }
+        at = byNormalized
+      }
       let clampedRadius = max(0, radius)
       let first = at > clampedRadius ? at - clampedRadius : 0
       let (sum, overflow) = at.addingReportingOverflow(clampedRadius)

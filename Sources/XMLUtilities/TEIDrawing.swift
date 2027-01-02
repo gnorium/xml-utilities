@@ -41,6 +41,10 @@
     /// which the reader's `<use>` names.
     public static let fragment = "figure"
 
+    /// The W3C SVG XML namespace required on the root `<svg>` and every
+    /// traversed drawable element.
+    public static let svgNamespace = "http://www.w3.org/2000/svg"
+
     /// The custom property a reader sets an ink's color in (`--tei-ink-red`
     /// for `ink-red`): a page's style never reaches into a drawing used
     /// from another file, but an inherited property does.
@@ -71,13 +75,22 @@
         + " preserveAspectRatio=\"none\">" + paths + "</symbol><use href=\"#\(Self.fragment)\" width=\"100%\" height=\"100%\"/></svg>"
     }
 
-    /// The drawing `svg` is; nil where it is no `<svg>` or draws no path.
+    private static func isSVGElement(_ element: TEIMarkup.Element, named localName: String) -> Bool {
+      element.namespaceURI == Self.svgNamespace && element.name == localName
+    }
+
+    /// The drawing `svg` is; nil where it is not an SVG-namespace `<svg>` or
+    /// draws no SVG-namespace `<path>`.
     public init?(svg: String) {
       let root = TEIMarkup.document(svg)
-      guard let element = root.elements.first(where: { $0.name == "svg" }) else { return nil }
+      guard root.elements.count == 1,
+        let element = root.elements.first,
+        Self.isSVGElement(element, named: "svg")
+      else { return nil }
       var paths: [Path] = []
       func collect(_ parent: TEIMarkup.Element) {
         for child in parent.elements {
+          guard child.namespaceURI == Self.svgNamespace else { continue }
           if child.name == "path" {
             let d = child.attribute("d")
             guard !d.isEmpty else { continue }
