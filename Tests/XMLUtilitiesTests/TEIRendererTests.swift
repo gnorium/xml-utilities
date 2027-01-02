@@ -2213,5 +2213,283 @@ final class TEIRendererTests: XCTestCase {
     let selfClosingFormatted = XMLFormatter.formatted(#"<div><p><gap reason="illegible"/>ok</p></div>"#)
     XCTAssertTrue(selfClosingFormatted.contains(#"<gap reason="illegible"/>ok"#), selfClosingFormatted)
   }
+
+  func testColumnScopeResetsOnContainerExitForTrailingFurnitureAndFooter() {
+    let xml = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+        <pb n="1" facs="https://example.org/p1"/>
+        <fw type="header">Running Head</fw>
+        <div style="column-gap:2.5em">
+          <cb/><ab><lb/>Col 1A<lb/>Col 1B</ab>
+          <cb/><ab><lb/>Col 2A</ab>
+        </div>
+        <fw type="sig">A2</fw>
+        <fw type="catch">Next</fw>
+        <p>Footer note</p>
+      </body></text></TEI>
+      """#
+    let lines = TEIRenderer.pages(in: xml)[0].lines
+    XCTAssertEqual(lines.map(\.text), ["Running Head", "Col 1A", "Col 1B", "Col 2A", "A2", "Next", "Footer note"])
+    XCTAssertEqual(lines.map(\.column), [0, 1, 1, 2, 0, 0, 0])
+    XCTAssertEqual(lines[0].columnRend, "")
+    XCTAssertTrue(lines[1].columnRend.contains("css:column-gap=2.5em"))
+    XCTAssertEqual(lines[2].columnRend, lines[1].columnRend)
+    XCTAssertEqual(lines[3].columnRend, lines[1].columnRend)
+    XCTAssertEqual(lines[4].columnRend, "")
+    XCTAssertEqual(lines[5].columnRend, "")
+    XCTAssertEqual(lines[6].columnRend, "")
+    XCTAssertFalse(lines[4].sharesLine)
+    XCTAssertTrue(lines[5].sharesLine)
+    XCTAssertFalse(lines[6].sharesLine)
+
+    // Column scopes owned by `<note>`, `<p>`, `<lg>`, `<ab>`, and `<list>` also reset on exit.
+    for containerXML in [
+      #"<note place="foot"><cb/>N1<lb/><cb/>N2<lb/></note><p>After</p>"#,
+      #"<p><cb/>P1<lb/><cb/>P2<lb/></p><p>After</p>"#,
+      #"<lg><cb/><l>L1</l><cb/><l>L2</l></lg><p>After</p>"#,
+      #"<ab style="column-gap:2em"><cb/>A1<lb/><cb/>A2<lb/></ab><p>After</p>"#,
+      #"<list><cb/><item>I1</item><cb/><item>I2</item></list><p>After</p>"#,
+    ] {
+      let rendered = TEIRenderer.lines(in: containerXML)
+      XCTAssertEqual(rendered.map(\.column), [1, 2, 0], containerXML)
+      XCTAssertEqual(rendered.last?.text, "After", containerXML)
+      XCTAssertEqual(rendered.last?.columnRend, "", containerXML)
+      XCTAssertEqual(rendered.last?.part, "", containerXML)
+    }
+  }
+
+  func testMultipleMultiColumnSectionsAndCrossColumnEntriesPreserveScoping() {
+    // Separated and consecutive multi-column sections restart at column 1 with distinct columnRend.
+    let multiSection = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+        <pb n="1" facs="https://example.org/p1"/>
+        <head>Section I</head>
+        <div style="column-gap:2em"><cb/><p>S1C1</p><cb/><p>S1C2</p></div>
+        <head>Section II</head>
+        <div style="column-gap:3em"><cb/><p>S2C1</p><cb/><p>S2C2</p></div>
+        <div style="column-gap:4em"><cb/><p>S3C1</p><cb/><p>S3C2</p></div>
+        <fw type="catch">End</fw>
+      </body></text></TEI>
+      """#
+    let sectionLines = TEIRenderer.pages(in: multiSection)[0].lines
+    XCTAssertEqual(sectionLines.map(\.text), ["Section I", "S1C1", "S1C2", "Section II", "S2C1", "S2C2", "S3C1", "S3C2", "End"])
+    XCTAssertEqual(sectionLines.map(\.column), [0, 1, 2, 0, 1, 2, 1, 2, 0])
+    XCTAssertEqual(TEIRendition.columnGap(of: sectionLines[1].columnRend), "2em")
+    XCTAssertEqual(TEIRendition.columnGap(of: sectionLines[2].columnRend), "2em")
+    XCTAssertEqual(sectionLines[3].columnRend, "")
+    XCTAssertEqual(TEIRendition.columnGap(of: sectionLines[4].columnRend), "3em")
+    XCTAssertEqual(TEIRendition.columnGap(of: sectionLines[6].columnRend), "4em")
+    XCTAssertEqual(sectionLines[8].columnRend, "")
+
+    // Cross-column `<entry>` inside `<div style="column-gap:3em">` keeps column 2 active after `</entry>`
+    // and preserves the container's `columnRend` until `</div>` exits.
+    let dictionaryXML = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+        <pb n="1" facs="https://example.org/p1"/>
+        <div style="column-gap:3em">
+          <cb/>
+          <entry xml:id="e1"><ab><lb/>Alpha</ab></entry>
+          <entry xml:id="e2"><ab><lb/>Beta top</ab><cb/><ab><lb/>Beta bottom</ab></entry>
+          <entry xml:id="e3"><ab><lb/>Gamma</ab></entry>
+        </div>
+        <fw type="catch">Delta</fw>
+      </body></text></TEI>
+      """#
+    let dictLines = TEIRenderer.pages(in: dictionaryXML)[0].lines
+    XCTAssertEqual(dictLines.map(\.text), ["Alpha", "Beta top", "Beta bottom", "Gamma", "Delta"])
+    XCTAssertEqual(dictLines.map(\.column), [1, 1, 2, 2, 0])
+    for idx in 0..<4 {
+      XCTAssertEqual(TEIRendition.columnGap(of: dictLines[idx].columnRend), "3em", "line \(idx)")
+    }
+    XCTAssertEqual(dictLines[4].columnRend, "")
+
+    // Cross-column `<s>` inside `<note style="column-gap:1.75em">` behaves identically.
+    let footnoteXML = #"""
+      <note place="foot" style="column-gap:1.75em">
+        <cb/><s>First half<lb/><cb/>second half</s>
+      </note>
+      <fw type="catch">After</fw>
+      """#
+    let footLines = TEIRenderer.lines(in: footnoteXML)
+    XCTAssertEqual(footLines.map(\.column), [1, 2, 0])
+    XCTAssertEqual(TEIRendition.columnGap(of: footLines[0].columnRend), "1.75em")
+    XCTAssertEqual(TEIRendition.columnGap(of: footLines[1].columnRend), "1.75em")
+    XCTAssertEqual(footLines[2].columnRend, "")
+
+    // Nested multi-column `<note>` inside an outer multi-column `<div>` restores outer column 2 on exit
+    // and preserves full column-container ancestry on `TEILine.columnPath`.
+    let nestedXML = #"""
+      <div style="column-gap:2.5em">
+        <cb/><p>Outer 1</p>
+        <cb/><p>Outer 2A</p>
+        <note place="foot" style="column-gap:1.5em"><cb/>Inner 1<lb/><cb/>Inner 2<lb/></note>
+        <p>Outer 2B</p>
+      </div>
+      <p>Plain</p>
+      """#
+    let nestedLines = TEIRenderer.lines(in: nestedXML)
+    XCTAssertEqual(nestedLines.map(\.text), ["Outer 1", "Outer 2A", "Inner 1", "Inner 2", "Outer 2B", "Plain"])
+    XCTAssertEqual(nestedLines.map(\.column), [1, 2, 1, 2, 2, 0])
+    XCTAssertEqual(nestedLines.map { $0.columnPath.count }, [1, 1, 2, 2, 1, 0])
+    let outerGroupID = nestedLines[0].columnPath[0].groupID
+    let innerGroupID = nestedLines[2].columnPath[1].groupID
+    XCTAssertNotEqual(outerGroupID, innerGroupID)
+    XCTAssertEqual(nestedLines[1].columnPath.map(\.groupID), [outerGroupID])
+    XCTAssertEqual(nestedLines[1].columnPath.map(\.column), [2])
+    XCTAssertEqual(nestedLines[2].columnPath.map(\.groupID), [outerGroupID, innerGroupID])
+    XCTAssertEqual(nestedLines[2].columnPath.map(\.column), [2, 1])
+    XCTAssertEqual(nestedLines[3].columnPath.map(\.groupID), [outerGroupID, innerGroupID])
+    XCTAssertEqual(nestedLines[3].columnPath.map(\.column), [2, 2])
+    XCTAssertEqual(nestedLines[4].columnPath.map(\.groupID), [outerGroupID])
+    XCTAssertEqual(nestedLines[4].columnPath.map(\.column), [2])
+    XCTAssertTrue(nestedLines[5].columnPath.isEmpty)
+    XCTAssertEqual(TEIRendition.columnGap(of: nestedLines[1].columnRend), "2.5em")
+    XCTAssertEqual(TEIRendition.columnGap(of: nestedLines[2].columnRend), "1.5em")
+    XCTAssertEqual(TEIRendition.columnGap(of: nestedLines[3].columnRend), "1.5em")
+    XCTAssertEqual(TEIRendition.columnGap(of: nestedLines[4].columnRend), "2.5em")
+    XCTAssertEqual(nestedLines[5].columnRend, "")
+
+    // Consecutive multi-column sections in one parse receive distinct monotonic `groupID`s.
+    XCTAssertEqual(
+      Set([
+        sectionLines[1].columnPath[0].groupID,
+        sectionLines[4].columnPath[0].groupID,
+        sectionLines[6].columnPath[0].groupID,
+      ]).count,
+      3
+    )
+  }
+
+  func testBoxInstanceIdentityAndMultiColumnBoxDepth() {
+    // Enclosing bordered frame around header, multi-column body, and footer shares one BoxFrame.id
+    // and records `boxDepth == 1` on every column frame so the outer frame wraps the entire grid.
+    let framedColumnsXML = #"""
+      <div style="border-inline-start-style:double;border-inline-end-style:double;border-color:red">
+        <head>Frame Head</head>
+        <div style="column-gap:2em">
+          <cb/><p>Col 1</p>
+          <ab style="background-color:#d7e4f3;padding:0.5em"><lb/>Shaded</ab>
+          <cb/><p>Col 2</p>
+        </div>
+        <fw type="catch">Frame Foot</fw>
+      </div>
+      """#
+    let framedLines = TEIRenderer.lines(in: framedColumnsXML)
+    XCTAssertEqual(framedLines.map(\.text), ["Frame Head", "Col 1", "Shaded", "Col 2", "Frame Foot"])
+    let outerBoxID = framedLines[0].boxFrames[0].id
+    XCTAssertGreaterThan(outerBoxID, 0)
+    for line in framedLines {
+      XCTAssertEqual(line.boxFrames.first?.id, outerBoxID)
+    }
+    XCTAssertEqual(framedLines[1].columnPath.count, 1)
+    XCTAssertEqual(framedLines[1].columnPath[0].boxDepth, 1)
+    XCTAssertEqual(framedLines[2].boxFrames.count, 2)
+    XCTAssertNotEqual(framedLines[2].boxFrames[1].id, outerBoxID)
+    XCTAssertEqual(framedLines[2].columnPath[0].boxDepth, 1)
+    XCTAssertEqual(framedLines[3].columnPath[0].boxDepth, 1)
+
+    // Single element declaring both a border and `column-gap` also sets `boxDepth == 1`.
+    let combinedXML = #"""
+      <div style="border-style:double;column-gap:2em">
+        <cb/><p>Left</p>
+        <cb/><p>Right</p>
+      </div>
+      """#
+    let combinedLines = TEIRenderer.lines(in: combinedXML)
+    XCTAssertEqual(combinedLines.count, 2)
+    XCTAssertEqual(combinedLines[0].boxFrames[0].id, combinedLines[1].boxFrames[0].id)
+    XCTAssertEqual(combinedLines[0].columnPath[0].boxDepth, 1)
+    XCTAssertEqual(combinedLines[1].columnPath[0].boxDepth, 1)
+    XCTAssertEqual(TEIRendition.columnGap(of: combinedLines[0].columnRend), "2em")
+    XCTAssertEqual(TEIRendition.columnGap(of: combinedLines[1].columnRend), "2em")
+
+    // Column-local boxes inside columns keep `boxDepth == 0` and receive distinct BoxFrame.ids
+    // even when their renditions are identical.
+    let columnLocalBoxesXML = #"""
+      <div style="column-gap:2em">
+        <cb/><ab style="border-style:solid"><lb/>Box 1</ab>
+        <cb/><ab style="border-style:solid"><lb/>Box 2</ab>
+      </div>
+      """#
+    let localLines = TEIRenderer.lines(in: columnLocalBoxesXML)
+    XCTAssertEqual(localLines.count, 2)
+    XCTAssertEqual(localLines[0].boxes, localLines[1].boxes)
+    XCTAssertNotEqual(localLines[0].boxFrames[0].id, localLines[1].boxFrames[0].id)
+    XCTAssertEqual(localLines[0].columnPath[0].boxDepth, 0)
+    XCTAssertEqual(localLines[1].columnPath[0].boxDepth, 0)
+
+    // Adjacent plain-flow boxes with identical renditions receive distinct BoxFrame.ids.
+    let adjacentXML = #"""
+      <ab style="border-style:solid;padding:1em"><lb/>First</ab>
+      <ab style="border-style:solid;padding:1em"><lb/>Second</ab>
+      """#
+    let adjacentLines = TEIRenderer.lines(in: adjacentXML)
+    XCTAssertEqual(adjacentLines.count, 2)
+    XCTAssertEqual(adjacentLines[0].boxes, adjacentLines[1].boxes)
+    XCTAssertNotEqual(adjacentLines[0].boxFrames[0].id, adjacentLines[1].boxFrames[0].id)
+  }
+
+  func testColumnBreakOwnRendCascadesAndPageBreakClearsColumnScope() {
+    // `<cb style="..."/>` cascades onto the container's column rendition and persists to later `<cb/>`.
+    let styledCB = #"""
+      <div style="margin-inline-start:1em">
+        <cb style="column-gap:2em"/><p>Col 1</p>
+        <cb/><p>Col 2</p>
+        <cb style="column-gap:3em"/><p>Col 3</p>
+      </div>
+      <p>After</p>
+      """#
+    let styledLines = TEIRenderer.lines(in: styledCB)
+    XCTAssertEqual(styledLines.map(\.column), [1, 2, 3, 0])
+    XCTAssertEqual(TEIRendition.columnGap(of: styledLines[0].columnRend), "2em")
+    XCTAssertEqual(TEIRendition.columnMargins(of: styledLines[0].columnRend), "padding-inline-start:1em;")
+    XCTAssertEqual(TEIRendition.columnGap(of: styledLines[1].columnRend), "2em")
+    XCTAssertEqual(TEIRendition.columnGap(of: styledLines[2].columnRend), "3em")
+    XCTAssertEqual(TEIRendition.columnMargins(of: styledLines[2].columnRend), "padding-inline-start:1em;")
+    XCTAssertEqual(styledLines[3].columnRend, "")
+
+    // A named `<rendition>` declaring `column-gap` on `<div>` owns the scope even when `<cb/>` sits in `<p>`.
+    let namedRenditionXML = #"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <teiHeader><encodingDesc><tagsDecl>
+          <rendition xml:id="two-col" scheme="css">column-gap:2.2em</rendition>
+        </tagsDecl></encodingDesc></teiHeader>
+        <text><body>
+          <pb n="1" facs="https://example.org/p1"/>
+          <div rendition="#two-col"><p><cb/>Left</p><p><cb/>Right</p></div>
+          <p>After</p>
+        </body></text>
+      </TEI>
+      """#
+    let namedLines = TEIRenderer.pages(in: namedRenditionXML)[0].lines
+    XCTAssertEqual(namedLines.map(\.column), [1, 2, 0])
+    XCTAssertEqual(TEIRendition.columnGap(of: namedLines[0].columnRend), "2.2em")
+    XCTAssertEqual(TEIRendition.columnGap(of: namedLines[1].columnRend), "2.2em")
+    XCTAssertEqual(namedLines[2].columnRend, "")
+
+    // `<pb/>` clears active and saved column scopes so closing an outer container never restores page 1's column.
+    let crossPageXML = #"""
+      <div style="column-gap:2em">
+        <cb/><p>P1 Col 1</p>
+        <cb/><p>P1 Col 2</p>
+        <div style="column-gap:1.5em">
+          <cb/><p>P1 Nested 1</p>
+          <pb n="2"/>
+          <p>P2 Plain Inside Nested</p>
+        </div>
+        <p>P2 Plain After Nested</p>
+      </div>
+      """#
+    let crossPageLines = TEIRenderer.lines(in: crossPageXML).filter {
+      if case .mark = $0.kind { return false }
+      return true
+    }
+    XCTAssertEqual(
+      crossPageLines.map(\.text),
+      ["P1 Col 1", "P1 Col 2", "P1 Nested 1", "P2 Plain Inside Nested", "P2 Plain After Nested"])
+    XCTAssertEqual(crossPageLines.map(\.column), [1, 2, 1, 0, 0])
+    XCTAssertEqual(crossPageLines[3].columnRend, "")
+    XCTAssertEqual(crossPageLines[4].columnRend, "")
+  }
 }
 

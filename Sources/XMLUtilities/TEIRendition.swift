@@ -95,7 +95,9 @@ public enum TEIRendition {
     "column-gap",
     "inline-size", "block-size", "border-style", "border-inline-style", "border-block-style",
     "border-inline-start-style", "border-inline-end-style", "border-block-start-style", "border-block-end-style",
-    "border-color", "padding", "padding-block", "padding-inline", "padding-block-start",
+    "border-color", "border-inline-color", "border-block-color", "border-inline-start-color",
+    "border-inline-end-color", "border-block-start-color", "border-block-end-color",
+    "padding", "padding-block", "padding-inline", "padding-block-start",
     "padding-block-end", "padding-inline-start", "padding-inline-end", "background-color",
     // A display line shaped to its print (gnorium-python `base_tei._shape`): the face's width axis, and a
     // scale about its baseline (`translateY(<em>)scale(<s>)` or `scale(<x>,<y>)`, one token: a rend's
@@ -128,12 +130,18 @@ public enum TEIRendition {
     "border-style", "border-inline-style", "border-block-style", "border-inline-start-style",
     "border-inline-end-style", "border-block-start-style", "border-block-end-style",
   ]
+  /// The CSS border-color properties accepted on TEI blocks: shorthand
+  /// `border-color` plus logical axis and per-side border colors.
+  public static let borderColorProperties: Set<String> = [
+    "border-color", "border-inline-color", "border-block-color", "border-inline-start-color",
+    "border-inline-end-color", "border-block-start-color", "border-block-end-color",
+  ]
   /// What draws a block's box—a printed rule around it (`borderStyleProperties`,
-  /// named `border-color`), its inset (`padding…`), its measure (`inline-size`),
+  /// named `borderColorProperties`), its inset (`padding…`), its measure (`inline-size`),
   /// its own ground (a shaded box, a tinted panel: `background-color`)—and places
   /// it: its own box's, which no child takes.
-  public static let boxProperties: Set<String> = borderStyleProperties.union([
-    "border-color", "padding", "padding-block", "padding-inline", "padding-block-start", "padding-block-end",
+  public static let boxProperties: Set<String> = borderStyleProperties.union(borderColorProperties).union([
+    "padding", "padding-block", "padding-inline", "padding-block-start", "padding-block-end",
     "padding-inline-start", "padding-inline-end", "inline-size", "block-size", "background-color",
   ])
 
@@ -159,7 +167,7 @@ public enum TEIRendition {
     // Named border ink: strictly one of the 13 canonical ISCC–NBS ink names
     // (`TEIRenderer.inks`), painted via the theme-aware OKLCH palette rather
     // than raw hex or browser color keywords.
-    if property == "border-color" { return TEIRenderer.inks.contains(value) }
+    if borderColorProperties.contains(property) { return TEIRenderer.inks.contains(value) }
     // A region's own ground (user, 2026-10-25: gnorium-python
     // `base_tei.fills`), drawn as encoded in every theme: "#rrggbb" only.
     if property == "background-color" { return isHexColor(value) }
@@ -205,6 +213,21 @@ public enum TEIRendition {
       if unit == "em" || unit == "rem" { return (0...128).contains(number) }
       if unit == "px" || unit == "pt" { return (0...2048).contains(number) }
       return (0...64).contains(number)
+    case "margin-top", "margin-bottom", "margin-left", "margin-right",
+      "margin-block-start", "margin-block-end", "margin-inline-start", "margin-inline-end":
+      // Margins position lines and hanging marginals across a type area whose
+      // `inline-size`/`block-size` reaches up to 128em/rem (2048px/pt), and may
+      // be negative for overhanging margin notes.
+      if unit == "" { return number == 0 }
+      let bound: Double
+      if unit == "em" || unit == "rem" {
+        bound = 128
+      } else if unit == "px" || unit == "pt" {
+        bound = 2048
+      } else {
+        bound = lengthBound(unit: unit)
+      }
+      return abs(number) <= bound
     default:
       if unit == "" { return number == 0 }
       let bound = lengthBound(unit: unit)

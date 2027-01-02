@@ -212,4 +212,28 @@ final class TEISearchPhrasesLangAndMathMLTests: XCTestCase {
     let roundTripped = try XCTUnwrap(TEIRenderer.math(markup: formula.markup))
     XCTAssertEqual(roundTripped, formula)
   }
+
+  func testFormulaPreservesInlineRenditionAndMfencedHandlesMultiByteChildren() throws {
+    let xml = #"""
+      <p><formula notation="mathml" rend="color(red)" style="font-size:1.2em;margin-inline-start:2em">
+        <math xmlns="http://www.w3.org/1998/Math/MathML">
+          <mfenced open="[" close="]" separators=",;">
+            <mi>a&#x0301;</mi>
+            <mi>β</mi>
+            <mi>γ</mi>
+          </mfenced>
+        </math>
+      </formula></p>
+      """#
+    let lines = TEIRenderer.lines(in: xml)
+    let run = try XCTUnwrap(lines.first?.runs.first)
+    let rendTokens = Set(run.rend.split(separator: " ").map(String.init))
+    XCTAssertTrue(rendTokens.contains("color(red)"))
+    XCTAssertTrue(rendTokens.contains("css:font-size=1.2em"))
+    XCTAssertFalse(run.rend.contains("margin-inline-start"))
+    XCTAssertEqual(run.text, "[a\u{0301},β;γ]")
+
+    // Astral 4-byte UTF-8 scalars round-trip cleanly through search folding.
+    XCTAssertEqual(TEIRenderer.foldSearchText("  𝕳  𝔽  "), "𝕳 𝔽")
+  }
 }

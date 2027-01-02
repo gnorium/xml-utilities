@@ -140,7 +140,7 @@
           + #"<rendition xml:id="ground-1" scheme="css">background-color:#\#(groundHex)</rendition>"#
         let pageXML =
           #"<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><encodingDesc><tagsDecl>\#(pageRenditions)</tagsDecl></encodingDesc></teiHeader>"#
-          + #"<facsimile><surface n="\#(i)" ulx="0" uly="0" lrx="1000" lry="1000" rendition="#ground-1">"#
+          + ##"<facsimile><surface n="\##(i)" ulx="0" uly="0" lrx="1000" lry="1000" rendition="#ground-1">"##
           + #"<graphic url="https://example.org/iiif/p\#(i)/full/max/0/default.jpg" width="1000px" height="1000px"/>"#
           + #"<zone xml:id="z1" type="figure" ulx="10" uly="10" lrx="100" lry="100"/></surface></facsimile>"#
           + #"<text><body><pb n="\#(i)"/></body></text></TEI>"#

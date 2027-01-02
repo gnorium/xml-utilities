@@ -21,7 +21,8 @@
         else { continue }
         var beside: [Int] = []
         var next = index + 1
-        while next < lines.count, beside.count < dropLimit - 1, lines[next].column == lines[index].column,
+        while next < lines.count, beside.count < dropLimit - 1,
+          lines[next].columnScopeKey == lines[index].columnScopeKey,
           let zone = lines[next].zone, covers(initial, zone)
         {
           beside.append(next)

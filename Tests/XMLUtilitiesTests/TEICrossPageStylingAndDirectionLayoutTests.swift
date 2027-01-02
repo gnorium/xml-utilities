@@ -176,8 +176,8 @@
       XCTAssertEqual(pageToken(openTag: #"<hi rend="italic">"#), base)
       XCTAssertNotEqual(pageToken(openTag: #"<hi rend="bold">"#), base)
       XCTAssertNotEqual(pageToken(openTag: #"<hi rend="italic" style="letter-spacing:0.1em">"#), base)
-      XCTAssertNotEqual(pageToken(openTag: #"<hi rend="italic" corresp="#s1">"#), base)
-      XCTAssertNotEqual(pageToken(openTag: #"<hi rend="italic" rendition="#r1">"#), base)
+      XCTAssertNotEqual(pageToken(openTag: ##"<hi rend="italic" corresp="#s1">"##), base)
+      XCTAssertNotEqual(pageToken(openTag: ##"<hi rend="italic" rendition="#r1">"##), base)
     }
 
     // MARK: - RTL, vertical-lr, and vertical-rl placedByZone geometry

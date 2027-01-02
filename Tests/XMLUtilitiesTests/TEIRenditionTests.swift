@@ -554,4 +554,79 @@ final class TEIRenditionTests: XCTestCase {
     XCTAssertEqual(dandas.count, 2)
     XCTAssertEqual(dandas.map(\.zones), [["z1"], ["z2"]])
   }
+
+  /// Logical axis and per-side `border-*-color` properties validate strictly
+  /// against the 13 canonical inks, stay on the block's box without bleeding to
+  /// descendants, and round-trip through `<rendition>` headers for pothi frames.
+  func testLogicalBorderColorPropertiesValidateBoxAndRenderPothiFrame() throws {
+    let logicalBorderColors = [
+      "border-inline-color", "border-block-color",
+      "border-inline-start-color", "border-inline-end-color",
+      "border-block-start-color", "border-block-end-color",
+    ]
+    XCTAssertTrue(TEIRendition.borderColorProperties.contains("border-color"))
+    for property in logicalBorderColors {
+      XCTAssertTrue(TEIRendition.properties.contains(property), "missing from properties: \(property)")
+      XCTAssertTrue(TEIRendition.borderColorProperties.contains(property), "missing from borderColorProperties: \(property)")
+      XCTAssertTrue(TEIRendition.boxProperties.contains(property), "missing from boxProperties: \(property)")
+      for ink in TEIRenderer.inks {
+        XCTAssertTrue(TEIRendition.valid(property: property, value: ink), "\(property):\(ink)")
+      }
+      for rejected in ["#ff0000", "crimson", "currentcolor", "transparent", "RED", ""] {
+        XCTAssertFalse(TEIRendition.valid(property: property, value: rejected), "\(property):\(rejected)")
+      }
+      XCTAssertFalse(TEIRendition.drawsBox("css:\(property)=red"), "color alone draws no box: \(property)")
+    }
+
+    let pothiCSS = "border-inline-style:double;border-inline-color:red;border-block-start-style:solid;border-block-start-color:blue;padding-inline:0.4em;border-inline-end-color:#cc0000;font-size:1.1em"
+    let tokens = TEIRendition.tokens(pothiCSS)
+    let tokenSet = Set(tokens.split(whereSeparator: \.isWhitespace).map(String.init))
+    XCTAssertTrue(tokenSet.contains("css:border-inline-style=double"))
+    XCTAssertTrue(tokenSet.contains("css:border-inline-color=red"))
+    XCTAssertTrue(tokenSet.contains("css:border-block-start-style=solid"))
+    XCTAssertTrue(tokenSet.contains("css:border-block-start-color=blue"))
+    XCTAssertTrue(tokenSet.contains("css:padding-inline=0.4em"))
+    XCTAssertTrue(tokenSet.contains("css:font-size=1.1em"))
+    XCTAssertFalse(tokens.contains("border-inline-end-color"))
+
+    let boxTokens = Set(TEIRendition.box(of: tokens).split(whereSeparator: \.isWhitespace).map(String.init))
+    XCTAssertTrue(boxTokens.contains("css:border-inline-style=double"))
+    XCTAssertTrue(boxTokens.contains("css:border-inline-color=red"))
+    XCTAssertTrue(boxTokens.contains("css:border-block-start-style=solid"))
+    XCTAssertTrue(boxTokens.contains("css:border-block-start-color=blue"))
+    XCTAssertFalse(boxTokens.contains("css:font-size=1.1em"))
+    XCTAssertEqual(TEIRendition.inside(box: tokens), "css:font-size=1.1em")
+
+    // Block cascade never leaks logical border colors onto child blocks.
+    let childCascaded = TEIRendition.cascade(tokens, "", .block(first: true))
+    XCTAssertEqual(childCascaded, "css:font-size=1.1em")
+
+    // Round-trip via `<rendition>` header serialization.
+    let pothiDecl = TEIRendition.tokens(
+      "border-inline-start-style:double;border-inline-end-style:double;border-inline-start-color:red;border-inline-end-color:red;padding-inline:0.4em")
+    let header = TEIRendition.serializeHeader(["pothi-frame": pothiDecl])
+    XCTAssertEqual(TEIRendition.declarations(of: header)["pothi-frame"], pothiDecl)
+
+    // End-to-end rendering of a pothi page framed by red vertical margin rules.
+    let xml = ##"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0">
+        <teiHeader><encodingDesc><tagsDecl>
+          <rendition xml:id="pothi-frame" scheme="css">border-inline-style:double;border-inline-color:red;padding-inline:0.4em</rendition>
+        </tagsDecl></encodingDesc></teiHeader>
+        <text><body>
+          <pb n="1r" facs="https://example.org/iiif/1/full/max/0/default.jpg"/>
+          <div rendition="#pothi-frame"><ab><lb/>श्रीगणेशाय नमः</ab></div>
+          <fw type="pageNum">१</fw>
+        </body></text>
+      </TEI>
+      """##
+    let page = try XCTUnwrap(TEIRenderer.pages(in: xml).first)
+    XCTAssertEqual(page.lines.count, 2)
+    let framedBox = Set(try XCTUnwrap(page.lines[0].boxes.first).split(whereSeparator: \.isWhitespace).map(String.init))
+    XCTAssertTrue(framedBox.contains("css:border-inline-style=double"))
+    XCTAssertTrue(framedBox.contains("css:border-inline-color=red"))
+    XCTAssertTrue(framedBox.contains("css:padding-inline=0.4em"))
+    XCTAssertEqual(page.lines[0].rend, "")
+    XCTAssertTrue(page.lines[1].boxes.isEmpty)
+  }
 }

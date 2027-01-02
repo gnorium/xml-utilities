@@ -826,15 +826,23 @@ public enum TEISearchNormalization {
           | (UInt32(utf8[i + 1] & 0x3F) << 6)
           | UInt32(utf8[i + 2] & 0x3F)
         step = 3
-      } else if (b0 & 0xF8) == 0xF0, i + 3 < count,
+      } else if (b0 & 0xF8) == 0xF0, b0 <= 0xF4, i + 3 < count,
         (utf8[i + 1] & 0xC0) == 0x80, (utf8[i + 2] & 0xC0) == 0x80, (utf8[i + 3] & 0xC0) == 0x80
       {
-        scalar =
+        let decoded =
           (UInt32(b0 & 0x07) << 18)
           | (UInt32(utf8[i + 1] & 0x3F) << 12)
           | (UInt32(utf8[i + 2] & 0x3F) << 6)
           | UInt32(utf8[i + 3] & 0x3F)
-        step = 4
+        if decoded >= 0x10000 && decoded <= 0x10FFFF {
+          scalar = decoded
+          step = 4
+        } else {
+          hasMalformed = true
+          rawOut.append(b0)
+          i += 1
+          continue
+        }
       } else {
         hasMalformed = true
         rawOut.append(b0)
@@ -873,14 +881,24 @@ public enum TEISearchNormalization {
             | (UInt32(utf8[idx + 1] & 0x3F) << 6)
             | UInt32(utf8[idx + 2] & 0x3F)
           step = 3
-        } else if (b0 & 0xF8) == 0xF0, idx + 3 < count,
+        } else if (b0 & 0xF8) == 0xF0, b0 <= 0xF4, idx + 3 < count,
           (utf8[idx + 1] & 0xC0) == 0x80, (utf8[idx + 2] & 0xC0) == 0x80, (utf8[idx + 3] & 0xC0) == 0x80
         {
+          let decoded =
+            (UInt32(b0 & 0x07) << 18)
+            | (UInt32(utf8[idx + 1] & 0x3F) << 12)
+            | (UInt32(utf8[idx + 2] & 0x3F) << 6)
+            | UInt32(utf8[idx + 3] & 0x3F)
+          if decoded >= 0x10000 && decoded <= 0x10FFFF {
+            out.append(b0)
+            out.append(utf8[idx + 1])
+            out.append(utf8[idx + 2])
+            out.append(utf8[idx + 3])
+            idx += 4
+            continue
+          }
           out.append(b0)
-          out.append(utf8[idx + 1])
-          out.append(utf8[idx + 2])
-          out.append(utf8[idx + 3])
-          idx += 4
+          idx += 1
           continue
         } else {
           out.append(b0)
@@ -1584,9 +1602,8 @@ public enum TEIRenderer {
           // hits a flex-item 0-height clamp, and no paragraph space is added.
           opensParagraph: keepOpensParagraph,
           sharesLine: line.sharesLine, joinsPrevious: line.joinsPrevious, element: line.element)
-        placed.boxes = line.boxes
-        placed.column = line.column
-        placed.columnRend = line.columnRend
+        placed.boxFrames = line.boxFrames
+        placed.columnPath = line.columnPath
         placed.part = line.part
         placed.zone = line.zone
         placed.gapZone = line.gapZone
@@ -1769,18 +1786,72 @@ public enum TEIRenderer {
     /// first line after one. A verse line, or a line after an `<lb/>`, has
     /// none.
     public internal(set) var opensParagraph: Bool
+    /// One enclosing box container around this line (`TEILine.boxFrames`),
+    /// carrying a monotonic instance identifier within the rendered page so
+    /// distinct box containers with identical renditions never merge while
+    /// lines sharing one enclosing box (such as a multi-column frame) keep a
+    /// single shared outer `.tei-box`.
+    public struct BoxFrame: Sendable, Equatable {
+      public let id: Int
+      public let rend: String
+
+      public init(id: Int, rend: String) {
+        self.id = id
+        self.rend = rend
+      }
+    }
+
+    /// One active column scope in this line's container ancestry
+    /// (`TEILine.columnPath`), ordered outermost to innermost.
+    public struct ColumnFrame: Sendable, Equatable {
+      public let groupID: Int
+      public let column: Int
+      public let rend: String
+      /// Number of enclosing `boxFrames` opened on or outside this column
+      /// scope's container element. Boxes at indices `< boxDepth` wrap the
+      /// `.tei-columns` container; boxes at indices `>= boxDepth` stay inside
+      /// the `.tei-column` cell.
+      public let boxDepth: Int
+
+      public init(groupID: Int, column: Int, rend: String, boxDepth: Int = 0) {
+        self.groupID = groupID
+        self.column = column
+        self.rend = rend
+        self.boxDepth = boxDepth
+      }
+    }
+
+    /// Structural column identity for comparing whether two lines belong to
+    /// the exact same active column scope path.
+    struct ColumnScopeKey: Hashable, Sendable {
+      struct Frame: Hashable, Sendable {
+        let groupID: Int
+        let column: Int
+      }
+      let frames: [Frame]
+    }
+
+    var columnScopeKey: ColumnScopeKey {
+      ColumnScopeKey(frames: columnPath.map { .init(groupID: $0.groupID, column: $0.column) })
+    }
+
+    /// The nested boxes it stands in, outermost to innermost, with per-container
+    /// instance identity.
+    public internal(set) var boxFrames: [BoxFrame] = []
     /// The nested boxes it stands in, outermost to innermost: each entry is the
     /// setting of an enclosing boxed container (e.g. a ruled `<div rendition="#frame-1">`
     /// wrapping a shaded `<ab rendition="#fill-1">`, or an `<epigraph rend="align(center)">`);
     /// empty elsewhere.
-    public internal(set) var boxes: [String] = []
+    public var boxes: [String] { boxFrames.map(\.rend) }
+    /// The active column container ancestry, outermost to innermost.
+    public internal(set) var columnPath: [ColumnFrame] = []
     /// Standard cb markers identify reading columns, without coordinates.
-    public internal(set) var column = 0
+    public var column: Int { columnPath.last?.column ?? 0 }
     /// The setting of the element its columns are set in (the `<note>` or
     /// the division holding the `<cb/>`): the columns' gap and the margins
     /// they stand within are that element's (`TEIRendition.columnGap`).
     /// Empty outside columns.
-    public internal(set) var columnRend = ""
+    public var columnRend: String { columnPath.last?.rend ?? "" }
     /// Which part of a paragraph run on across a page break it stands in,
     /// as TEI's `<p part="…">` has it: `I` initial, `M` medial, `F` final;
     /// empty for a paragraph whole on its page. A paragraph that runs on
@@ -4466,10 +4537,17 @@ public enum TEIRenderer {
       // Whether the next line opens a paragraph's space: at a paragraph's
       // or a stanza's start and after its end.
       var paragraphPending = false
-      // The stack of enclosing boxes the lines set now stand in (`TEILine.boxes`).
-      var boxStack: [String] = []
-      var currentColumn = 0
-      var currentColumnRend = ""
+      // The stack of enclosing boxes the lines set now stand in (`TEILine.boxFrames`).
+      var nextBoxID = 0
+      var boxStack: [TEILine.BoxFrame] = []
+      func pushBox(_ token: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        nextBoxID += 1
+        boxStack.append(.init(id: nextBoxID, rend: token))
+        return true
+      }
+      var nextColumnGroupID = 0
+      var columnStack: [TEILine.ColumnFrame] = []
       // Whether a line break (`<lb/>`, `<cb/>`, `<pb/>`) came since the last
       // line was set, and whether it fell inside a word.
       var lineBroken = true
@@ -4529,9 +4607,8 @@ public enum TEIRenderer {
           var line = TEILine(
             kind: currentKind, text: text, rend: currentRend, runs: runs, opensBlock: blockPending,
             opensParagraph: paragraphPending, sharesLine: !lineBroken, joinsPrevious: breakInWord)
-          line.boxes = boxStack
-          line.column = currentColumn
-          line.columnRend = currentColumn > 0 ? currentColumnRend : ""
+          line.boxFrames = boxStack
+          line.columnPath = columnStack
           if blockPending {
             blockPart = columnPart
             columnPart = ""
@@ -4626,9 +4703,8 @@ public enum TEIRenderer {
         closeAtBreak()
         var line = line
         line.opensParagraph = paragraphPending
-        line.boxes = boxStack
-        line.column = currentColumn
-        line.columnRend = currentColumn > 0 ? currentColumnRend : ""
+        line.boxFrames = boxStack
+        line.columnPath = columnStack
         paragraphPending = false
         lines.append(line)
         blockPending = true
@@ -4675,6 +4751,11 @@ public enum TEIRenderer {
         let preserved: Bool
         let language: String
         let segment: String
+        let declaresColumns: Bool
+        let boxDepth: Int
+        var savedColumnStack: [TEILine.ColumnFrame]
+        var savedColumnPart: String
+        var ownsColumnScope = false
         let onExit: (() -> Void)?
         var next = 0
       }
@@ -4693,10 +4774,16 @@ public enum TEIRenderer {
           inheriting: choice.map { effectiveLanguage(of: $0, inheriting: parentLanguage) } ?? parentLanguage)
         let own = element.isTEI ? element.attribute("corresp") : ""
         let segment = !own.isEmpty && !TEIParallel.inline.contains(element.name) ? own : stack.last?.segment ?? ""
+        let declaresColumns =
+          element.isTEI
+          && (element.attributes["style"] != nil || element.attributes["rendition"] != nil)
+          && setting(of: element).split(whereSeparator: \.isWhitespace).contains { $0.hasPrefix("css:column-gap=") }
         stack.append(Reading(
           owner: element, kind: kind, rend: rend, inlineRend: inlineRend, alternative: alternative,
           zone: zone, gloss: gloss, opened: opened ?? stack.last?.opened ?? 0, preserved: preserved,
-          language: language, segment: segment, onExit: onExit))
+          language: language, segment: segment, declaresColumns: declaresColumns,
+          boxDepth: boxStack.count, savedColumnStack: columnStack, savedColumnPart: columnPart,
+          onExit: onExit))
       }
 
       /// Whether any visible content (non-whitespace text, `<supplied>`, or
@@ -4770,6 +4857,13 @@ public enum TEIRenderer {
         guard index < owner.children.count else {
           stack.removeLast()
           frame.onExit?()
+          if frame.ownsColumnScope {
+            flush()
+            columnStack = frame.savedColumnStack
+            columnPart = frame.savedColumnPart
+            blockPending = true
+            lineBroken = true
+          }
           continue
         }
         stack[stack.count - 1].next += 1
@@ -4864,8 +4958,10 @@ public enum TEIRenderer {
                 inlineRend: inline.isEmpty ? inlineRend : joined(inline),
                 alternative: alternative, zone: initialZone, gloss: gloss, opened: opened)
             case "g" where TEIRenderer.ligatures.contains(String(element.attribute("ref").drop { $0 == "#" })):
+              let inline = TEIRendition.asInline(ownRend)
+              let extra = inline.isEmpty ? TEIRenderer.ligature : "\(inline) \(TEIRenderer.ligature)"
               descend(
-                element, kind: kind, rend: rend, inlineRend: joined(TEIRenderer.ligature),
+                element, kind: kind, rend: rend, inlineRend: joined(extra),
                 alternative: alternative, zone: initialZone, gloss: gloss, opened: opened)
             case "ab":
               let entry = lines.count
@@ -4873,8 +4969,7 @@ public enum TEIRenderer {
               let continued = TEIRendition.laterLine(cascaded)
               let type = TEIRenderer.typeSetting(of: ownRend)
               let boxed = TEIRendition.drawsBox(continued)
-              let boxToken = boxed ? boxRend(continued) : ""
-              if !boxToken.isEmpty { boxStack.append(boxToken) }
+              let pushedBox = pushBox(boxed ? boxRend(continued) : "")
               descend(
                 element, kind: kind,
                 rend: boxed ? TEIRendition.inside(box: continued) : continued,
@@ -4891,7 +4986,7 @@ public enum TEIRenderer {
                     lineBroken = true
                     breakReflow = false
                     reflowBreakOnNextLB = false
-                    if !boxToken.isEmpty { boxStack.removeLast() }
+                    if pushedBox { boxStack.removeLast() }
                   }
                 })
             case "sp":
@@ -4900,8 +4995,7 @@ public enum TEIRenderer {
               let continued = TEIRendition.laterLine(cascaded)
               let type = TEIRenderer.typeSetting(of: ownRend)
               let boxed = TEIRendition.drawsBox(continued)
-              let boxToken = boxed ? boxRend(continued) : ""
-              if !boxToken.isEmpty { boxStack.append(boxToken) }
+              let pushedBox = pushBox(boxed ? boxRend(continued) : "")
               descend(
                 element, kind: kind,
                 rend: boxed ? TEIRendition.inside(box: continued) : continued,
@@ -4910,7 +5004,7 @@ public enum TEIRenderer {
                 onExit: element.closedInFragment ? {
                   flush()
                   if !boxed { close(from: entry, continued) }
-                  if !boxToken.isEmpty { boxStack.removeLast() }
+                  if pushedBox { boxStack.removeLast() }
                 } : nil)
             case "note", "p", "lg", "l", "head", "div", "speaker", "stage", "fw", "item", "docTitle", "titlePart",
               "docImprint", "byline", "docAuthor", "docDate", "docEdition", "epigraph", "argument", "imprimatur",
@@ -4930,8 +5024,7 @@ public enum TEIRenderer {
               let epigraph = element.name == "epigraph"
               let bordered = !epigraph && TEIRendition.drawsBox(continued)
               let setsBox = epigraph || bordered
-              let boxToken = epigraph ? TEIRendition.laterLine(ownRend) : (bordered ? boxRend(continued) : "")
-              if !boxToken.isEmpty { boxStack.append(boxToken) }
+              let pushedBox = pushBox(epigraph ? TEIRendition.laterLine(ownRend) : (bordered ? boxRend(continued) : ""))
               let nextRend: String
               if epigraph {
                 nextRend = rend
@@ -4968,7 +5061,7 @@ public enum TEIRenderer {
                     if element.name == "p" || element.name == "lg" || element.name == "note" {
                       paragraphPending = true
                     }
-                    if !boxToken.isEmpty { boxStack.removeLast() }
+                    if pushedBox { boxStack.removeLast() }
                   }
                 } : nil)
             default:
@@ -5014,8 +5107,10 @@ public enum TEIRenderer {
               element, highlights: highlights, words: words, language: formulaLanguage, rootLanguage: rootLanguage)
             if !formula.text.isEmpty || !formula.math.content.isEmpty {
               begin(kind, rend)
+              let inline = TEIRendition.asInline(ownRend)
               var run = TEILine.Run(
-                text: formula.text, rend: inlineRend, kind: .math(formula.math), language: formulaLanguage)
+                text: formula.text, rend: inline.isEmpty ? inlineRend : joined(inline),
+                kind: .math(formula.math), language: formulaLanguage)
               run.segment = frame.segment
               runs.append(run)
             }
@@ -5062,8 +5157,10 @@ public enum TEIRenderer {
             // A ligature as typeset (user, 2026-10-31): its letters, drawn
             // with the face's ligature where the face has one (`ligature`,
             // web-components `TEIView`); its text the plain letters.
+            let inline = TEIRendition.asInline(ownRend)
+            let extra = inline.isEmpty ? TEIRenderer.ligature : "\(inline) \(TEIRenderer.ligature)"
             descend(
-              element, kind: kind, rend: rend, inlineRend: joined(TEIRenderer.ligature), alternative: alternative,
+              element, kind: kind, rend: rend, inlineRend: joined(extra), alternative: alternative,
               zone: initialZone, gloss: glossing(element), opened: opened)
           case "facsimile", "teiHeader", "tagsDecl", "rendition", "standOff":
             // Where the page's figures sit, not what it reads.
@@ -5132,15 +5229,14 @@ public enum TEIRenderer {
             paragraphPending = true
             let entry = lines.count
             let boxed = TEIRendition.drawsBox(setting)
-            let boxToken = boxed ? boxRend(setting) : ""
-            if !boxToken.isEmpty { boxStack.append(boxToken) }
+            let pushedBox = pushBox(boxed ? boxRend(setting) : "")
             descend(
               element, kind: .note(place: element.attribute("place")),
               rend: boxed ? TEIRendition.inside(box: setting) : setting,
               inlineRend: inlineRend, gloss: glossing(element), opened: entry) {
               flush()
               if !boxed { close(from: entry, setting) }
-              if !boxToken.isEmpty { boxStack.removeLast() }
+              if pushedBox { boxStack.removeLast() }
               blockPending = true
               paragraphPending = true
             }
@@ -5184,8 +5280,53 @@ public enum TEIRenderer {
             } else {
               columnPart = ""
             }
-            currentColumn += 1
-            currentColumnRend = rend
+            // Scope column numbering and column rendition to the enclosing
+            // column container so exiting `<div>`, `<note>`, `<p>`, `<lg>`,
+            // etc. restores the prior column state (returning trailing
+            // catchwords, signatures, and footers cleanly to column 0) while
+            // cross-column children such as `<entry>` or `<s>` keep the outer
+            // container's active column state until that container closes.
+            let activeOwner = stack.lastIndex(where: \.ownsColumnScope)
+            let searchStart = activeOwner.map { $0 + 1 } ?? 0
+            let declaredOwner = searchStart < stack.count
+              ? stack[searchStart...].lastIndex(where: \.declaresColumns)
+              : nil
+            let ownerIndex: Int
+            let opensNewScope: Bool
+            if let declaredOwner {
+              ownerIndex = declaredOwner
+              opensNewScope = true
+            } else if let activeOwner {
+              ownerIndex = activeOwner
+              opensNewScope = false
+            } else if let containerOwner = stack.lastIndex(where: {
+              $0.owner.isTEI && TEIRenderer.columnContainers.contains($0.owner.name)
+            }) {
+              ownerIndex = containerOwner
+              opensNewScope = true
+            } else {
+              ownerIndex = max(0, stack.count - 1)
+              opensNewScope = true
+            }
+            if opensNewScope {
+              if ownerIndex < stack.count {
+                stack[ownerIndex].ownsColumnScope = true
+                stack[ownerIndex].savedColumnStack = columnStack
+                stack[ownerIndex].savedColumnPart = columnPart
+              }
+              nextColumnGroupID += 1
+              let containerRend = ownerIndex < stack.count ? stack[ownerIndex].rend : rend
+              let containerBoxDepth = ownerIndex < stack.count ? stack[ownerIndex].boxDepth : boxStack.count
+              let colRend = ownRend.isEmpty
+                ? containerRend
+                : TEIRendition.cascade(containerRend, ownRend, .inline)
+              columnStack.append(
+                .init(groupID: nextColumnGroupID, column: 1, rend: colRend, boxDepth: containerBoxDepth))
+            } else if let active = columnStack.popLast() {
+              let nextRend = ownRend.isEmpty ? active.rend : TEIRendition.cascade(active.rend, ownRend, .inline)
+              columnStack.append(
+                .init(groupID: active.groupID, column: active.column + 1, rend: nextRend, boxDepth: active.boxDepth))
+            }
             blockPending = true
             lineBroken = true
             breakInWord = element.attribute("break") == "no"
@@ -5208,8 +5349,13 @@ public enum TEIRenderer {
             // page's own (`TEIPage.ink`, user, 2026-10-30); every other ink
             // and fill is drawn as encoded.
             flush()
-            currentColumn = 0
-            currentColumnRend = ""
+            columnStack = []
+            columnPart = ""
+            for idx in stack.indices {
+              stack[idx].ownsColumnScope = false
+              stack[idx].savedColumnStack = []
+              stack[idx].savedColumnPart = ""
+            }
             lineBroken = true
             breakReflow = false
             reflowBreakOnNextLB = false
@@ -5360,8 +5506,7 @@ public enum TEIRenderer {
             let epigraph = element.name == "epigraph"
             let bordered = !epigraph && TEIRendition.drawsBox(setting)
             let setsBox = epigraph || bordered
-            let boxToken = epigraph ? ownRend : (bordered ? boxRend(setting) : "")
-            if !boxToken.isEmpty { boxStack.append(boxToken) }
+            let pushedBox = pushBox(epigraph ? ownRend : (bordered ? boxRend(setting) : ""))
             // A block begins a line of its own; only furniture set beside
             // furniture (a page number, then a running head) shares one.
             if element.name != "fw" { lineBroken = true }
@@ -5399,7 +5544,7 @@ public enum TEIRenderer {
               }
               blockPending = true
               if isParagraph { paragraphPending = true }
-              if !boxToken.isEmpty { boxStack.removeLast() }
+              if pushedBox { boxStack.removeLast() }
               if element.name != "fw" { lineBroken = true }
             }
           case "table":
@@ -5484,8 +5629,7 @@ public enum TEIRenderer {
               rend, TEIRenderer.blockSetting(of: ownRend), .block(first: lines.count == opened && runs.isEmpty))
             let type = TEIRenderer.typeSetting(of: ownRend)
             let boxed = TEIRendition.drawsBox(setting)
-            let boxToken = boxed ? boxRend(setting) : ""
-            if !boxToken.isEmpty { boxStack.append(boxToken) }
+            let pushedBox = pushBox(boxed ? boxRend(setting) : "")
             descend(
               element, kind: kind, rend: boxed ? TEIRendition.inside(box: setting) : setting,
               inlineRend: type.isEmpty ? inlineRend : joined(type), alternative: alternative, zone: initialZone,
@@ -5499,7 +5643,7 @@ public enum TEIRenderer {
               lineBroken = true
               breakReflow = false
               reflowBreakOnNextLB = false
-              if !boxToken.isEmpty { boxStack.removeLast() }
+              if pushedBox { boxStack.removeLast() }
             }
           default:
             // Words, punctuation, sentences, glyphs, names, dates, numbers,
@@ -5737,23 +5881,23 @@ public enum TEIRenderer {
 
       // Per-column inline extents (0..1 surface fractions) from this block's non-shared lines,
       // used for multi-column blocks, narrowed boxes, or pages without a measured text block.
-      var colMinStart: [Int: Double] = [:]
-      var colMaxEnd: [Int: Double] = [:]
+      var colMinStart: [TEILine.ColumnScopeKey: Double] = [:]
+      var colMaxEnd: [TEILine.ColumnScopeKey: Double] = [:]
       for index in entry..<lines.count where !lines[index].sharesLine {
         guard let z = lines[index].zone else { continue }
         let p = z.percent
         guard p.width > 0, p.height > 0 else { continue }
         let start = (isVertical ? p.y : p.x) / 100
         let end = (isVertical ? (p.y + p.height) : (p.x + p.width)) / 100
-        let col = lines[index].column
+        let col = lines[index].columnScopeKey
         colMinStart[col] = min(colMinStart[col] ?? start, start)
         colMaxEnd[col] = max(colMaxEnd[col] ?? end, end)
       }
 
       func edges(
-        at crossCoord: Double, column: Int, lineStart: Double, lineEnd: Double
+        at crossCoord: Double, column: TEILine.ColumnScopeKey, lineStart: Double, lineEnd: Double
       ) -> (start: Double, end: Double)? {
-        if column == 0, let f = blockCorners {
+        if column.frames.isEmpty, let f = blockCorners {
           if isVertical {
             let leftX = min(f[0], f[6])
             let rightX = max(f[2], f[4])
@@ -5812,7 +5956,7 @@ public enum TEIRenderer {
         defer { prevRowIndex = index }
         guard let prevIndex = prevRowIndex else { continue }
         let prev = lines[prevIndex]
-        guard !cur.opensBlock, !cur.joinsPrevious, cur.column == prev.column,
+        guard !cur.opensBlock, !cur.joinsPrevious, cur.columnScopeKey == prev.columnScopeKey,
           !endsWithHyphen(prev.text),
           let prevZone = prev.zone, let curZone = cur.zone
         else { continue }
@@ -5824,7 +5968,7 @@ public enum TEIRenderer {
         let prevSpan = (isVertical ? pp.height : pp.width) / 100
         let curSpan = (isVertical ? cp.height : cp.width) / 100
         let prevMidCross = (isVertical ? (pp.x + pp.width / 2) : (pp.y + pp.height / 2)) / 100
-        guard let measure = edges(at: prevMidCross, column: prev.column, lineStart: prevStart, lineEnd: prevEnd) else {
+        guard let measure = edges(at: prevMidCross, column: prev.columnScopeKey, lineStart: prevStart, lineEnd: prevEnd) else {
           continue
         }
         let remaining: Double
@@ -5984,6 +6128,15 @@ public enum TEIRenderer {
       }.joined(separator: " ")
     }
 
+    /// TEI structural containers that can own a `<cb/>` column scope when no
+    /// enclosing ancestor explicitly declares `column-gap`.
+    private static let columnContainers: Set<String> = [
+      "div", "div1", "div2", "div3", "div4", "div5", "div6", "div7",
+      "note", "p", "ab", "lg", "sp", "entry", "superEntry", "list", "item",
+      "figure", "epigraph", "argument", "titlePage", "castList",
+      "front", "body", "back", "floatingText", "group", "text",
+    ]
+
     /// What a title page's parts can stand in as blocks of their own: a
     /// `docAuthor`, `docDate` or `docEdition` here starts its own line, and
     /// within a byline, an imprint or a title it is a phrase of it.
@@ -6057,11 +6210,12 @@ public enum TEIRenderer {
           }
           var emittedChildren = 0
           for childElement in element.elements {
-            let textInsertIndex = text.endIndex
+            let textInsertOffset = text.utf8.count
             guard let rendered = node(childElement, depth: depth + 1, language: nextLanguage) else { continue }
             if emittedChildren > 0 && !separators.isEmpty {
               let sep = separators[min(emittedChildren - 1, separators.count - 1)]
-              text.insert(contentsOf: sep, at: textInsertIndex)
+              let insertIndex = text.utf8.index(text.startIndex, offsetBy: textInsertOffset)
+              text.insert(contentsOf: sep, at: insertIndex)
               lowered.append(
                 .token(
                   name: "mo",

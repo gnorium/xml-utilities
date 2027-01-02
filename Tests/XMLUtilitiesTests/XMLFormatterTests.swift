@@ -356,10 +356,21 @@ final class XMLFormatterTests: XCTestCase {
     // Combining marks immediately after `-->`, `]]>`, `?>`, and attribute quotes.
     let commentAndPI = "<div><!--note-->\u{0301}<?pi x?>\u{093E}<p><![CDATA[c]]>\u{0301}</p></div>"
     let formattedMisc = XMLFormatter.formatted(commentAndPI)
-    XCTAssertTrue(formattedMisc.contains("<!--note-->"), formattedMisc)
-    XCTAssertTrue(formattedMisc.contains("<?pi x?>"), formattedMisc)
-    XCTAssertTrue(formattedMisc.contains("<![CDATA[c]]>"), formattedMisc)
-    XCTAssertTrue(formattedMisc.contains("</p>"), formattedMisc)
+    // Compare UTF-8 slices directly: Swift `String.contains` matches grapheme clusters
+    // and fuses `>` with a following combining mark (`\u{0301}`, `\u{093E}`).
+    func hasUTF8(_ haystack: String, _ needle: String) -> Bool {
+      let h = Array(haystack.utf8)
+      let n = Array(needle.utf8)
+      guard !n.isEmpty, h.count >= n.count else { return false }
+      for i in 0...(h.count - n.count) where Array(h[i..<(i + n.count)]) == n {
+        return true
+      }
+      return false
+    }
+    XCTAssertTrue(hasUTF8(formattedMisc, "<!--note-->"), formattedMisc)
+    XCTAssertTrue(hasUTF8(formattedMisc, "<?pi x?>"), formattedMisc)
+    XCTAssertTrue(hasUTF8(formattedMisc, "<![CDATA[c]]>"), formattedMisc)
+    XCTAssertTrue(hasUTF8(formattedMisc, "</p>"), formattedMisc)
 
     let quotedAttrCombining = "<div><p rend=\"a\"\u{0301} n='1'\u{093E}>ok</p></div>"
     let formattedAttr = XMLFormatter.formatted(quotedAttrCombining)

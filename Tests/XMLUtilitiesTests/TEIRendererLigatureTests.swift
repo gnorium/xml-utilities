@@ -29,4 +29,34 @@ final class TEIRendererLigatureTests: XCTestCase {
     XCTAssertEqual(TEIRenderer.presentationForms.count, 7)
     XCTAssertNil(TEIRenderer.presentationForms["ct"])
   }
+
+  func testLigaturePreservesOwnInlineRenditionAcrossDirectAndSyntheticElements() throws {
+    let lines = TEIRenderer.lines(
+      in: ##"<body><ab><lb/><w>Mo<g ref="#slongt" rend="color(red)" style="margin-inline-start:2em">ſt</g></w> <w><g ref="#ff" rend="italic" style="letter-spacing:0.05em">ff</g>o</w></ab></body>"##)
+    XCTAssertEqual(lines.map(\.text), ["Moſt ffo"])
+    let slongt = try XCTUnwrap(lines[0].runs.first { $0.text == "ſt" })
+    let slongtTokens = Set(slongt.rend.split(separator: " ").map(String.init))
+    XCTAssertTrue(slongtTokens.contains("ligature"))
+    XCTAssertTrue(slongtTokens.contains("color(red)"))
+    XCTAssertFalse(slongt.rend.contains("margin-inline-start"))
+
+    let ff = try XCTUnwrap(lines[0].runs.first { $0.text == "ff" })
+    let ffTokens = Set(ff.rend.split(separator: " ").map(String.init))
+    XCTAssertTrue(ffTokens.contains("ligature"))
+    XCTAssertTrue(ffTokens.contains("italic"))
+    XCTAssertTrue(ffTokens.contains("css:letter-spacing=0.05em"))
+
+    // Page-spanning synthetic `<g>` also retains its inline rendition.
+    let multiPage = ##"""
+      <TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+        <pb n="1" facs="https://example.org/p1"/><p><g ref="#slongt" rend="color(red)">ſ<pb n="2" facs="https://example.org/p2"/>t</g></p>
+      </body></text></TEI>
+      """##
+    let pages = TEIRenderer.pages(in: multiPage)
+    XCTAssertEqual(pages.count, 2)
+    let page2Run = try XCTUnwrap(pages[1].lines.first?.runs.first { $0.text == "t" })
+    let page2Tokens = Set(page2Run.rend.split(separator: " ").map(String.init))
+    XCTAssertTrue(page2Tokens.contains("ligature"))
+    XCTAssertTrue(page2Tokens.contains("color(red)"))
+  }
 }
